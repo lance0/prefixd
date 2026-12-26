@@ -36,14 +36,13 @@ to announce a FlowSpec rule with a mandatory TTL. No detector speaks BGP.
 **Status:** pre-1.0. The `/v1/` API is stable within 0.x: a breaking change is
 called out in its release's upgrade notes
 ([API versioning](docs/reference/api-versioning.md)). The latest release,
-[v0.31.1](https://github.com/lance0/prefixd/releases/tag/v0.31.1), fixes
-detector rules that missed their attack, open attacks missing from the dashboard
-and lost alerts. From 0.31.0 it has no database migration, but some settings and
-detector reports need a check first: follow the
-[0.31.0 → 0.31.1 upgrade guide](docs/how-to/upgrading.md#v0310--0311). From
-0.30.0 the upgrade is one-way and needs a short stop of every controller that
-shares a database: follow the
-[0.30.0 → 0.31.1 upgrade guide](docs/how-to/upgrading.md#v0300--0311).
+[v0.32.0](https://github.com/lance0/prefixd/releases/tag/v0.32.0), adds
+blackholes at transit providers, a record of attacks sent by customers, Grafana
+Alerting webhooks and pause buttons in the dashboard. It needs PostgreSQL 16 or
+later. The upgrade from 0.31.1 is one-way and needs a short stop of every
+controller that shares a database: follow the
+[0.31.1 → 0.32.0 upgrade guide](docs/how-to/upgrading.md#v0311--0320). From an
+older release, upgrade to 0.31.1 first.
 rustbgpd v0.88.0 is the minimum; Compose pins v0.90.3.
 
 ## Choose your path

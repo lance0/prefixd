@@ -498,7 +498,8 @@ describe("the settings before the confirmation", () => {
       expect(screen.getByText(/could not be read again/)).toBeInTheDocument()
       answer.resolve(without("transit-a"))
       expect(await screen.findByRole("alert")).toHaveTextContent("transit-a is not in the configuration any more.")
-      expect(screen.queryByText(/could not be read again/)).not.toBeInTheDocument()
+      // The note goes in a later render than the new settings come.
+      await waitFor(() => expect(screen.queryByText(/could not be read again/)).not.toBeInTheDocument())
     })
 
     it.each([
