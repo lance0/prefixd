@@ -1,5 +1,5 @@
 use super::*;
-use crate::domain::{AttackPolicy, EventOutcome, RenewalBatch, RenewalPolicy, next_deadline};
+use crate::domain::{AttackPolicy, RenewalBatch, RenewalPolicy, next_deadline};
 use std::collections::HashSet;
 
 impl MockRepository {
@@ -15,10 +15,7 @@ impl MockRepository {
             e.action == "ban"
                 && e.ban_admission_pop.as_ref() == Some(&settings.pop)
                 && e.ingested_at > after
-                && matches!(
-                    e.outcome.outcome,
-                    EventOutcome::Mitigated | EventOutcome::Extended | EventOutcome::DryRun
-                )
+                && e.outcome.outcome.holds_rules()
                 && attacks.get(&e.event_id).is_some_and(|a| {
                     a.mode == settings.mode
                         && a.ended.is_none()

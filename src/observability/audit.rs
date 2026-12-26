@@ -198,18 +198,28 @@ impl AuditEntry {
                 ..
             } => (*actor_type, actor_id, Some((m.triggering_event_id, source))),
         };
+        let mut action_params = m.action_params.clone();
+        if let (Some(rule), Some(stored)) = (&mut action_params.blackhole, &m.upstreams) {
+            // Markers are internal, and the audit log is readable by operators.
+            rule.large_communities
+                .retain(|community| !stored.has_marker(*community));
+        }
         let mut details = serde_json::json!({
             "pop": m.pop,
             "customer_id": m.customer_id,
             "victim_ip": m.victim_ip,
             "scope": m.match_criteria,
             "action_type": m.action_type,
-            "action_params": m.action_params,
+            "action_params": action_params,
             "ttl_seconds": (m.expires_at - m.created_at).as_secs(),
             "expires_at": m.expires_at,
             "origin_mode": m.origin_mode.map(crate::config::OperationMode::as_str),
             "reason": m.reason,
         });
+        if let Some(stored) = &m.upstreams {
+            let names: Vec<_> = stored.providers.iter().map(|p| &p.name).collect();
+            details["upstreams"] = serde_json::json!(names);
+        }
         if !m.match_criteria.dst_prefix.is_empty() {
             details["destination_owned"] = serde_json::json!(m.customer_id.is_some());
         }

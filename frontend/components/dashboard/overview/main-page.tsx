@@ -37,7 +37,7 @@ function subjectOf(id: string, { rules, ended, needs, attacks, attackOf, ruleOf 
   const place = { victim_ip: address, vector, pop }
   const key = attackKey(place)
 
-  return { id, key, address, vector, need, attack: attack ?? attackOf(place), rule: rule ?? (need ? null : ruleOf({ key })) }
+  return { id, key, address, vector, need, attack: rule ? attackOf(rule.mitigation) : attack ?? attacks.find((one) => one.key === key) ?? null, rule: rule ?? (need ? null : ruleOf({ key })) }
 }
 
 /**

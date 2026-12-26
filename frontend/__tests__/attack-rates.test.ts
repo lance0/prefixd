@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import type { Event } from "@/lib/api"
+import type { Event, Mitigation } from "@/lib/api"
 import { assignSlots, attackRates, MINUTE, rateNow, type Attack } from "@/lib/attack-rates"
 import { highestTotal, layersOf, markersOf, rateTicks, seriesOf, stack } from "@/lib/rates-chart"
 import { ENDED, ruleRow, type RuleRow } from "@/lib/rule-row"
@@ -27,6 +27,25 @@ describe("the reported rate of each attack", () => {
     // What was reported before the hour is not a rate of this hour.
     expect(attacks[2]).toMatchObject({ last: old, peak: null, reports: 0, isUnrated: true, detectors: [old.source] })
     expect(Math.max(...attacks[2].bps)).toBe(0)
+  })
+
+  it("knows the rules of its open reports, also when only what the controller holds open changes", () => {
+    const old = report("203.0.113.1", 40, 5e9, { outcome_mitigation_ids: ["old"] })
+    const reports = page([report("203.0.113.1", 1, 1e9, { source: "other", outcome: "paused" }), old])
+    const { attacks: [without] } = attackRates(reports, end, HOUR, [])
+    const { attacks: [held] } = attackRates(reports, end, HOUR, [old])
+    expect(without).toMatchObject({ open: true, rules: [], everyRule: ["old"] })
+    expect(held).toMatchObject({ open: true, rules: ["old"], everyRule: ["old"] })
+  })
+
+  it("finds the attack of a rule by its kind, then by the reports: an open one first, then the highest rate", () => {
+    const named = (vector: string, ids: string[], ago: number, bps: number) => report("203.0.113.1", ago, bps, { event_id: vector, vector, outcome_mitigation_ids: ids })
+    const { attackOf } = attackRates(page([
+      named("ntp", ["hand", "own"], 1, 1e9), named("dns", ["hand"], 1, 3e9), named("syn_flood", ["hand"], 1, 2e9), named("icmp_flood", ["hand", "past"], 30, 9e9),
+    ]), end, HOUR, [])
+    // SAFETY: it reads only these fields.
+    const vectorOf = (mitigation_id: string, vector = "unknown") => attackOf({ mitigation_id, vector, victim_ip: "203.0.113.1", pop: "iad1" } as Mitigation)?.vector ?? null
+    expect([vectorOf("hand"), vectorOf("own"), vectorOf("own", "syn_flood"), vectorOf("past"), vectorOf("none")]).toEqual(["dns", "ntp", "syn_flood", "icmp_flood", null])
   })
 
   it("holds the highest report of the last two minutes and is 0 only where nothing was reported", () => {

@@ -991,6 +991,13 @@ impl AppConfig {
                     ) {
                         check.fail(&path("prefixd.yaml"), error);
                     }
+                    if !loaded.blackhole.upstreams.is_empty()
+                        && loaded.http.auth.mode == AuthMode::None
+                    {
+                        check.warnings.push(
+                            "blackhole.upstreams with auth mode none: anyone who can reach the API can blackhole a customer address at the transit providers".into(),
+                        );
+                    }
                     settings = Some(loaded);
                 }
                 Err(error) => check.fail(&path("prefixd.yaml"), format!("{error:#}")),
@@ -2019,6 +2026,18 @@ mod tests {
             );
             assert_eq!(warnings(&settings), vec![expected; usize::from(outside)]);
         }
+        // Without authentication, startup and the check tell what that allows.
+        settings.blackhole.upstreams[0].prefixes = vec!["203.0.113.0/24".parse().unwrap()];
+        assert_eq!(warnings(&settings), Vec::<String>::new());
+        settings.http.auth.mode = AuthMode::None;
+        let open = warnings(&settings);
+        assert_eq!(open.len(), 1, "{open:?}");
+        assert!(open[0].contains("auth mode none: anyone"), "{open:?}");
+        assert!(!open[0].contains("64500"), "{open:?}");
+        let started = AppConfig::load(directory.path()).unwrap().warnings;
+        assert!(started.contains(&open[0]), "{started:?}");
+        settings.blackhole.upstreams.clear();
+        assert_eq!(warnings(&settings), Vec::<String>::new());
         assert!(
             CHECK_SKIPPED
                 .iter()

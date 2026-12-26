@@ -483,8 +483,8 @@ running through a controller restart. The [Wanguard recipe](wanguard.md)
 does not retry.
 
 A retried ban counts as recorded intent only when curl completes with `409`,
-the JSON code is `duplicate_event`, `event_outcome.outcome` is `mitigated`, `extended` or
-`dry_run`, and every listed mitigation ID is a complete UUID. The list must not
+the JSON code is `duplicate_event`, `event_outcome.outcome` is `mitigated`, `extended`,
+`covered` or `dry_run`, and every listed mitigation ID is a complete UUID. The list must not
 be empty. It logs `INTENT_RECORDED`, which does not prove current enforcement;
 refused, interrupted, differently coded or incomplete responses remain errors.
 A `duplicate_event` whose outcome is `paused` with an empty mitigation ID list
@@ -702,6 +702,7 @@ instead of `SUCCESS (<code>, status=...)`. Read the response body:
 |------|------|---------|------------|
 | 202 | `accepted` with `mitigation_id` | mitigation created | `announcement_outcome` and speaker export state |
 | 202 | `extended` with `mitigation_id` | existing mitigation extended | — |
+| 202 | `covered` with `mitigation_id` | a live [blackhole at transit providers](../../reference/api.md#blackhole-at-transit-providers) covers the host already; nothing changed, and prefixd does not confirm the drop | its end: an unban does not stop it |
 | 202 | `warning` and `mitigation_id` | Some rules were not confirmed as created or extended. FastNetMon maps no destination ports, so destination splits and policy omissions do not occur here | The script logs `SUCCESS` and does not retry; check active rules before creating missing ones by hand or sending a new event ID |
 | 202 | `awaiting_corroboration` without `mitigation_id` | Group below the effective source count or confidence threshold; `reason` names the failed comparisons | Check `correlation.yaml`, confidence sent by the detector and the group window |
 | 202 | `accepted_no_mitigation` | victim not in the effective inventory | `/etc/prefixd/inventory.yaml` in the controller |

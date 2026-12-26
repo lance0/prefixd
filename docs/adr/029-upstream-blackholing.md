@@ -3,8 +3,9 @@
 ## Status
 
 Accepted 2026-10-24, with the decisions recorded below. Proposed
-2026-10-20. Only the configuration list and storage of the 2026-12-25 amendment
-are implemented; no request can create an upstream blackhole yet. Extends [ADR 027](027-blackhole-mitigations.md).
+2026-10-20. Of the 2026-12-25 amendment, the configuration list, storage and creation by an
+Admin through the API are implemented; delivery lines, health, alerts and changing a live
+blackhole are not. Extends [ADR 027](027-blackhole-mitigations.md).
 The existing unleased local blackhole opt-in remains as documented there.
 This design requires owner-scoped leased injection for every enforced
 upstream blackhole, including manual actions, before it can ship.
@@ -334,8 +335,7 @@ router, so the attack stops before it fills the link. prefixd makes one route wi
 internal large-community marker per provider; the edge router drops traffic locally and
 passes it only to marked providers. An upstream route lasts at most one hour and is offline
 for everyone through those providers. prefixd sees only that it reached the edge router.
-The configuration list and its storage exist; no request can create an upstream blackhole
-yet.
+The API can create one; prefixd does not show, alert on or change its delivery yet.
 
 For example, `203.0.113.20` for Transit A and B is one route to `198.51.100.9` with both markers.
 
@@ -456,6 +456,7 @@ FlowSpec-only.
 Manual `action: blackhole` create takes optional `upstreams` names (empty local). Blackhole
 create/change refuse unknown fields with `400`; `upstreams`/`confirm_untested_providers` with
 another action, unknown or duplicate provider names are `400`; clients compare returned names.
+An empty list on another action names no provider and equals an omitted field.
 Reason, `confirm_victim_ip` and positive TTL stay required. Upstream TTL is at most
 `min(blackhole.max_ttl_seconds, 3600)`.
 An untested provider for the victim's family warns red and needs `confirm_untested_providers`
@@ -487,8 +488,10 @@ local route and exports to routers that are up.
 
 Saved plus failed speaker add returns `202`, `announcement_outcome: "unconfirmed"`, "saved,
 add not confirmed"; reconciliation replaces a recognized route via `AddLeasedPath`, never an
-unrecognized one. Lost COMMIT returns `503` with commit unknown, not "saved"; refresh before
-retry. Late older adds can revert markers until repair; terminal cleanup removes them from
+unrecognized one. Lost COMMIT returns `503` `creation_unknown`, not "saved", and tells the
+client to look for the mitigation before it retries. Every manual creation answers so, FlowSpec
+included: it is one route with one failure. Detector bans keep `storage_unavailable`, because
+their resend has an event ID. Late older adds can revert markers until repair; terminal cleanup removes them from
 history.
 
 ### Detectors, covered outcome and unban
@@ -501,11 +504,18 @@ lost-rule selection, unban and held-rule selection, event filters, CLI, dashboar
 reference, FastNetMon retry and mocks. Observing uses `ObservedEffect::Covered` with unchanged
 expiry; the same migration extends the observed effect CHECK.
 
-A detector unban never withdraws or defers such a row: it answers `rule_kept` with the row in
-`kept_mitigation_ids`, third reason "rule has providers; only an operator or end stops it".
-It always stores the ADR 045 decision (kept, deferred and deferred operation IDs) even with
-`reports_end` off in `unban_kept_ids`; replay is identical. `unban_kept_ids` is also the ADR
-045 version marker, so partial storage changes replay for other rules.
+A detector unban never withdraws or defers such a row; only an operator, the safelist or its
+end stops it. Every unban for the victim on the POP lists the live row in
+`kept_mitigation_ids`, whatever its source or vector, also when that source never reported the
+victim. So any source that may send an unban for the address can learn that the rule exists.
+With nothing withdrawn or deferred the answer is `rule_kept`; an unban that also ends rules of
+its own keeps its status and lists the row next to them. A pending withdrawal wins: that row is
+not kept.
+
+An unban that keeps such a row always stores the ADR 045 decision (kept, deferred and deferred
+operation IDs) in `unban_kept_ids`, even with `reports_end` off; its replay is identical.
+`unban_kept_ids` is also the ADR 045 version marker, so partial storage changes replay for other
+rules. Every other unban is stored as before.
 
 ### Status, warning and health
 
@@ -585,7 +595,7 @@ providers and one unselected peer, IPv4 and IPv6. FRR is CI; Junos is a dated ma
 | Create with providers over 3600 s refused with `max_ttl_seconds` above 3600; untested create/add needs exact names per family, `400` lists them | Raise cap: accepted; remove family check: IPv4 accepted from IPv6 date |
 | `none`, `credentials` (login and API token) and `mtls` modes: Operator/ingest `403` on create/change, Operator withdraws, warning under `none`; unknown field, provider fields on other action and unknown provider are `400` | Remove role check: succeeds; remove warning: log missing; drop unknown-field refusal: typo creates local |
 | Covered ban changes no rule field (end, updated_at, hold, lease bound), does not raise `attack.unprotected`, resend duplicate FastNetMon accepts, response/outcome `covered`; observing effect `covered` passes CHECK | Remove `covered` from coverage: unprotected/retry fails; remove from CHECK: write fails |
-| Unban keeps row with `rule_kept`; ADR 045 decision stored; replay same with `reports_end` on/off | Store only kept IDs: replay differs with `reports_end` off |
+| Unban of any source or vector keeps the row with `rule_kept`; one that also ends its own rule lists both; a pending withdrawal wins; ADR 045 decision stored; replay same with `reports_end` on/off | Store only kept IDs: replay differs with `reports_end` off |
 | Marker conflict with live or pending row refuses startup naming row; `--check` sees no DB; safelist withdraws; inventory/prefix loss warns and blocks change | Remove conflict check: starts; remove safelist recheck: stays; remove inventory block: change succeeds |
 | Restart/takeover repair same markers; upgrade from the previous schema with live local and pending works; older binary refuses the new schema; every read returns providers, missing column errors | Drop history/upstreams from read: treated local; omit migration: old binary starts; remove one SELECT column: defaults local |
 | Saved add failure is `202` unconfirmed; lost COMMIT is `503` unknown; never "sent" | Return `202` on commit loss or `503` when saved: both wrong |

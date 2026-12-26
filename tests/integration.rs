@@ -20468,6 +20468,99 @@ async fn prefixdctl_lists_gets_and_withdraws_a_blackhole() {
     server.abort();
 }
 
+/// Neither format of any command prints the marker of a transit provider (ADR 029).
+#[tokio::test]
+async fn prefixdctl_never_prints_a_provider_marker() {
+    let mut settings = test_settings();
+    settings.mode = prefixd::config::OperationMode::Enforced;
+    settings.blackhole.enabled = true;
+    settings.blackhole.next_hop_ipv4 = Some("192.0.2.66".parse().unwrap());
+    settings.blackhole.upstreams = vec![prefixd::config::UpstreamConfig {
+        name: "transit-a".into(),
+        marker: "64500:4142001:1".into(),
+        prefixes: vec!["203.0.113.0/24".parse().unwrap()],
+        edge_routers: vec!["198.51.100.9".parse().unwrap()],
+        tested_ipv4: Some("2026-12-01".parse().unwrap()),
+        tested_ipv6: None,
+    }];
+    let repo = Arc::new(MockRepository::new());
+    let app = create_test_router(
+        AppState::new(
+            settings,
+            test_inventory(),
+            test_playbooks(),
+            repo.clone(),
+            Arc::new(MockAnnouncer::new()),
+            ".".into(),
+        )
+        .unwrap(),
+    );
+    let request = serde_json::json!({
+        "victim_ip": "203.0.113.10", "confirm_victim_ip": "203.0.113.10",
+        "action": "blackhole", "ttl_seconds": 600, "reason": "attack",
+        "upstreams": ["transit-a"],
+    });
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/mitigations")
+                .header("content-type", "application/json")
+                .body(Body::from(request.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let rows = repo.list_mitigations_by_ip("203.0.113.10", 10).await;
+    let row = rows.unwrap().pop().unwrap();
+    let route = row.action_params.blackhole.as_ref().unwrap();
+    assert_eq!(route.large_communities, [[64500, 4_142_001, 1]]);
+    let id = row.mitigation_id.to_string();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for format in ["table", "json"] {
+        for command in [
+            &["mitigations", "list"][..],
+            &["mitigations", "get", &id],
+            &["audit", "list"],
+            &["status"],
+            &[
+                "mitigations",
+                "withdraw",
+                &id,
+                "--reason",
+                "over",
+                "--operator",
+                "cli",
+            ],
+            &["mitigations", "get", &id],
+            &["audit", "list"],
+        ] {
+            let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixdctl"))
+                .args(["--api", &api, "--format", format])
+                .args(command)
+                .env_remove("PREFIXD_TOKEN")
+                .env_remove("PREFIXD_TOKEN_FILE")
+                .env_remove("PREFIXD_SESSION_COOKIE")
+                .output()
+                .await
+                .unwrap();
+            let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+            // The second round withdraws a rule that is over, which fails.
+            let over = format == "json" && command.contains(&"withdraw");
+            assert_eq!(output.status.success(), !over, "{command:?}: {text}");
+            assert!(!text.is_empty(), "{format} {command:?}");
+            assert!(!text.contains("4142001"), "{format} {command:?}: {text}");
+            if command.starts_with(&["audit"]) && format == "json" {
+                assert!(text.contains("transit-a"), "{text}");
+            }
+        }
+    }
+    server.abort();
+}
+
 /// The controller's own cursors walk every listing to the same rows as one page.
 #[tokio::test]
 async fn prefixdctl_all_follows_the_controllers_cursors() {

@@ -305,7 +305,7 @@ pub async fn run_observer(state: Arc<AppState>) {
 
 /// Handle what is queued now, for tests that need no worker.
 #[cfg(test)]
-pub(in crate::api::handlers) async fn drain(state: &Arc<AppState>) {
+pub(crate) async fn drain(state: &Arc<AppState>) {
     let mut jobs = state.observer.queued.lock().await;
     let mut kept = None;
     while let Ok(job) = jobs.try_recv() {

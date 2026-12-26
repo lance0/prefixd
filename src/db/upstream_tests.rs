@@ -214,6 +214,13 @@ async fn a_query_without_the_column_is_an_error() {
 async fn a_malformed_value_fails_every_read_and_names_the_row() {
     let (_container, pool) = postgres().await;
     let (repo, row) = stored(&pool).await;
+    let logs = crate::test_support::CapturedLogs::default();
+    let _guard = crate::test_support::capture(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish(),
+    );
     let write = async |value: serde_json::Value| {
         sqlx::query("UPDATE mitigations SET upstreams = $1")
             .bind(value)
@@ -225,6 +232,9 @@ async fn a_malformed_value_fails_every_read_and_names_the_row() {
         serde_json::json!({"providers": []}),
         serde_json::json!({"providers": [{"name": "transit-a", "marker": "64500:900"}]}),
         serde_json::json!({"providers": [{"name": "transit-a", "marker": "64500:900:1"}], "x": 1}),
+        // serde quotes a string where it expects a list.
+        serde_json::json!({"providers": [{"name": "transit-a", "marker": "64500:900:1"}],
+            "earlier_large_communities": ["64500:4142001:1"]}),
     ] {
         write(malformed.clone()).await.unwrap();
         for (name, rows) in reads(&repo, &row).await {
@@ -236,8 +246,37 @@ async fn a_malformed_value_fails_every_read_and_names_the_row() {
                 )),
                 "{name}: {malformed}: {error}"
             );
+            assert!(!error.contains("4142001"), "{name}: {error}");
         }
     }
+
+    // The same for the frozen route, which has the markers too.
+    write(serde_json::to_value(&row.upstreams).unwrap())
+        .await
+        .unwrap();
+    let mut route = serde_json::to_value(&row.action_params).unwrap();
+    route["blackhole"]["large_communities"] = serde_json::json!(["64500:4142001:1"]);
+    sqlx::query("UPDATE mitigations SET action_params_json = $1")
+        .bind(route.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Also when the list of providers is gone, so that nothing says there were any.
+    for upstreams in [None, Some(serde_json::to_value(&row.upstreams).unwrap())] {
+        sqlx::query("UPDATE mitigations SET upstreams = $1")
+            .bind(upstreams)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (name, rows) in reads(&repo, &row).await {
+            let error = rows.expect_err(name).to_string();
+            assert!(error.contains("invalid action_params_json"), "{error}");
+            assert!(!error.contains("4142001"), "{name}: {error}");
+        }
+    }
+    let logs = logs.text();
+    assert!(logs.contains(&row.mitigation_id.to_string()), "{logs}");
+    assert!(!logs.contains("4142001"), "{logs}");
 
     // The table refuses what is not an object, JSON null included, and
     // providers on any other action.

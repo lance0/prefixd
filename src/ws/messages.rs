@@ -130,6 +130,7 @@ mod tests {
             deferred_by: None,
             correlation: None,
             blackhole: None,
+            upstreams: Vec::new(),
             export_evidence: None,
         }
     }

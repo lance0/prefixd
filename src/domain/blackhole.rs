@@ -153,15 +153,54 @@ pub struct UnreachedRouter {
     pub router: IpAddr,
 }
 
+/// Where a stored blackhole route cannot be read. serde quotes the value that it
+/// does not accept, which can be the marker of a provider.
+pub(crate) fn stored_route_error(error: &serde_json::Error) -> String {
+    format!("invalid value at column {}", error.column())
+}
+
 impl UpstreamIntent {
-    /// The stored object. Anything else is an error, never a local row.
-    pub(super) fn from_stored(value: serde_json::Value) -> std::result::Result<Self, String> {
-        let stored: Self = serde_json::from_value(value).map_err(|error| error.to_string())?;
+    /// Freezes the selected providers and puts their markers on the route.
+    /// `None` without a provider: the blackhole is local.
+    pub(crate) fn select(
+        upstreams: &[&crate::config::UpstreamConfig],
+        rule: &mut BlackholeRule,
+    ) -> Result<Option<Self>> {
+        if upstreams.is_empty() {
+            return Ok(None);
+        }
+        let mut providers = upstreams
+            .iter()
+            .map(|upstream| {
+                Ok(UpstreamProvider {
+                    name: upstream.name.clone(),
+                    marker: LargeCommunity::try_from(upstream.marker.clone())
+                        .map_err(|error| PrefixdError::Config(error.into()))?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        providers.sort_by(|a, b| a.name.cmp(&b.name));
+        rule.large_communities
+            .extend(providers.iter().map(|provider| provider.marker.0));
+        // The order in which the speaker reports them.
+        rule.large_communities.sort_unstable();
+        Ok(Some(Self {
+            providers,
+            earlier_large_communities: Vec::new(),
+            withdrawn_not_established: Vec::new(),
+        }))
+    }
+
+    /// The stored object. Anything else is an error, never a local row. The
+    /// error is logged, so it never quotes the value: that can be a marker.
+    pub(super) fn from_stored(value: serde_json::Value) -> std::result::Result<Self, &'static str> {
+        let stored: Self =
+            serde_json::from_value(value).map_err(|_| "not an object of the expected form")?;
         if stored.providers.is_empty() {
-            return Err("no provider".into());
+            return Err("no provider");
         }
         if !stored.providers.is_sorted_by(|a, b| a.name < b.name) {
-            return Err("providers are not sorted by unique name".into());
+            return Err("providers are not sorted by unique name");
         }
         Ok(stored)
     }

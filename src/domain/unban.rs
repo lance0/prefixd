@@ -45,6 +45,22 @@ pub struct UnbanDecision {
     pub refusal: Option<PrefixdError>,
 }
 
+/// Adds the victim's live rules with transit providers to what an unban keeps:
+/// only an operator or their end stops them (ADR 029). Then the decision is
+/// always stored the ADR 045 way, also with `reports_end` off, so that its
+/// replay does not read the rules of that day.
+pub(crate) fn keep_provider_rules(kept: &mut Option<Vec<Uuid>>, providers: &[Uuid]) {
+    if providers.is_empty() {
+        return;
+    }
+    let kept = kept.get_or_insert_default();
+    for id in providers {
+        if !kept.contains(id) {
+            kept.push(*id);
+        }
+    }
+}
+
 impl UnbanTerms<'_> {
     /// The open attacks that count now, or `None` with `reports_end` off for every
     /// source. The caller holds the guard while it reads what the policy selects:

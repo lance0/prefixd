@@ -176,11 +176,7 @@ impl AttackRow {
         if !self.answered() {
             return AttackCoverage::Unknown;
         }
-        let holds = matches!(
-            self.outcome,
-            EventOutcome::Mitigated | EventOutcome::Extended | EventOutcome::DryRun
-        );
-        if !holds || self.rules_live == 0 {
+        if !self.outcome.holds_rules() || self.rules_live == 0 {
             AttackCoverage::None
         } else if self.rules_live == self.rules_linked && self.rules_refused == 0 {
             AttackCoverage::All

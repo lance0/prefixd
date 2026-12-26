@@ -256,7 +256,7 @@ fn judge_playbook(
 fn apply(row: &mut ObservedRule, Applied { effect, rule }: Applied) {
     row.result = ObservedResult::WouldApply;
     row.effect = Some(effect);
-    if effect == ObservedEffect::Extend {
+    if effect != ObservedEffect::Create {
         row.live_mitigation_id = Some(rule.mitigation_id);
     } else if rule.action_type == ActionType::Blackhole {
         row.reason = Some("blackhole quotas were not checked".into());
@@ -453,6 +453,12 @@ fn extend(
         ));
     }
     let mut rule = owner.clone();
+    if rule.covers_ban(ban.observing.at)? {
+        return Ok(Applied {
+            effect: ObservedEffect::Covered,
+            rule,
+        });
+    }
     extend_detector_rule(
         state,
         &mut rule,

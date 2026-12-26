@@ -124,6 +124,17 @@ pub(super) fn public_database_error() -> String {
     PrefixdError::DatabaseBudgetExceeded.public_message()
 }
 
+/// The client must look before it retries: nobody knows whether the row exists.
+fn assert_unknown_creation(status: StatusCode, answer: &Value) {
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+    assert_eq!(answer["code"], "creation_unknown", "{answer}");
+    assert_eq!(
+        answer["error"],
+        "The database did not confirm the save, so the mitigation may exist and be active; look for it in the mitigations and the audit log before you retry."
+    );
+    assert!(answer.get("mitigation_id").is_none(), "{answer}");
+}
+
 async fn table_counts(pool: &PgPool) -> (i64, i64, i64) {
     sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM mitigations),
@@ -1207,9 +1218,7 @@ async fn manual_admission_commit_outlives_budget_and_a_lost_reply_is_unknown() {
         let (status, answer) = tokio::time::timeout(EVENT_WAIT, &mut call)
             .await
             .expect("terminated COMMIT returns");
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
-        assert_eq!(answer["error"], public_database_error(), "{answer}");
-        assert!(!answer.to_string().contains("database error"), "{answer}");
+        assert_unknown_creation(status, &answer);
         wait_backend_gone(&pool, pid).await;
         let (id, status) = row_for(&pool, host).await.unwrap();
         assert_eq!(status, "active");
@@ -1274,7 +1283,7 @@ async fn manual_admission_commit_outlives_budget_and_a_lost_reply_is_unknown() {
             .unwrap();
         let host = "203.0.113.73";
         let (logs, _capture) = capture_timeouts();
-        let mut call = std::pin::pin!(post(&app, "/v1/mitigations", flowspec_body(host)));
+        let mut call = std::pin::pin!(post(&app, "/v1/mitigations", blackhole_body(host)));
         let pid = tokio::select! {
             result = &mut call => panic!("COMMIT never waited: {result:?}"),
             pid = lock_waiter(&pool, "COMMIT%") => pid,
@@ -1288,8 +1297,7 @@ async fn manual_admission_commit_outlives_budget_and_a_lost_reply_is_unknown() {
         let (status, answer) = tokio::time::timeout(EVENT_WAIT, &mut call)
             .await
             .expect("terminated COMMIT returns");
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
-        assert_eq!(answer["error"], public_database_error(), "{answer}");
+        assert_unknown_creation(status, &answer);
         wait_backend_gone(&pool, pid).await;
         barrier.rollback().await.unwrap();
         let text = logs.text();

@@ -7,14 +7,15 @@ use uuid::Uuid;
 
 use crate::bgp::{AddOutcome, FlowSpecAnnouncer, RetryPolicy};
 use crate::config::{
-    BlackholeConfig, Inventory, OperationMode, PlaybookAction, Playbooks, Settings,
+    BlackholeConfig, Inventory, MAX_UPSTREAM_TTL_SECONDS, OperationMode, PlaybookAction, Playbooks,
+    Settings, UpstreamConfig,
 };
 use crate::db::RepositoryTrait;
 use crate::domain::{
     ActionType, AttackVector, BlackholeAnnouncement, BlackholeRule, LeaseKeeper, Mitigation,
-    MitigationIntent, MitigationRoute, PolicyDecisionRecord, VerifiedSpeakerBinding,
-    announce_blackhole, complete_local_withdrawal, find_mitigation_owner, refuse_untracked_route,
-    request_withdrawal_at,
+    MitigationIntent, MitigationRoute, PolicyDecisionRecord, UpstreamIntent,
+    VerifiedSpeakerBinding, announce_blackhole, complete_local_withdrawal, find_mitigation_owner,
+    refuse_untracked_route, request_withdrawal_at,
 };
 use crate::error::{ConflictCause, GuardrailError, PrefixdError, Result};
 use crate::fence::Turn;
@@ -592,10 +593,12 @@ pub async fn admit_blackhole(
     clock: &dyn crate::clock::Clock,
     turn: &Turn,
 ) -> Result<BlackholeAdmission> {
+    // Detectors never select a provider (ADR 029).
     admit_blackhole_with(
         repo,
         settings,
         inventory,
+        &[],
         intent,
         vector,
         policy_decision,
@@ -618,6 +621,7 @@ pub(crate) async fn admit_manual_blackhole(
     repo: &dyn RepositoryTrait,
     settings: &Settings,
     inventory: &Inventory,
+    upstreams: &[&UpstreamConfig],
     intent: MitigationIntent,
     vector: AttackVector,
     actor: &CreationActor,
@@ -631,6 +635,7 @@ pub(crate) async fn admit_manual_blackhole(
         repo,
         settings,
         inventory,
+        upstreams,
         intent,
         vector,
         None,
@@ -653,6 +658,7 @@ async fn admit_blackhole_with(
     repo: &dyn RepositoryTrait,
     settings: &Settings,
     inventory: &Inventory,
+    upstreams: &[&UpstreamConfig],
     mut intent: MitigationIntent,
     vector: AttackVector,
     policy_decision: Option<Box<PolicyDecisionRecord>>,
@@ -671,12 +677,30 @@ async fn admit_blackhole_with(
         ));
     }
     let address = check_intent(config, &intent)?;
+    let max = config.max_ttl_seconds.min(MAX_UPSTREAM_TTL_SECONDS);
+    if !upstreams.is_empty() && intent.ttl_seconds > max {
+        return Err(PrefixdError::GuardrailViolation(
+            GuardrailError::TtlOutOfBounds {
+                ttl: intent.ttl_seconds,
+                min: 1,
+                max,
+            },
+        ));
+    }
     let victim = address.to_string();
     let Some(owner) = inventory.lookup_ip(&victim) else {
         return Err(PrefixdError::GuardrailViolation(GuardrailError::NotOwned {
             ip: victim,
         }));
     };
+    for upstream in upstreams {
+        if !upstream.prefixes.iter().any(|net| net.contains(&address)) {
+            return Err(refused(format!(
+                "{victim} is outside the prefixes that provider {} accepts",
+                upstream.name
+            )));
+        }
+    }
     if repo.is_safelisted(&victim).await? {
         return Err(PrefixdError::GuardrailViolation(
             GuardrailError::Safelisted { ip: victim },
@@ -702,6 +726,7 @@ async fn admit_blackhole_with(
         ));
     }
     let mut rule = BlackholeRule::from_config(config, prefix)?;
+    let upstreams = UpstreamIntent::select(upstreams, &mut rule)?;
     let enforced = settings.mode == OperationMode::Enforced;
     if enforced {
         let speaker = announcer.blackhole().ok_or_else(|| {
@@ -743,6 +768,7 @@ async fn admit_blackhole_with(
     }
     mitigation.activate_at(now);
     mitigation.origin_mode = Some(settings.mode);
+    mitigation.upstreams = upstreams;
     repo.admit_mitigation(
         &mitigation,
         &settings.quotas,

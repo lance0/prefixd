@@ -327,6 +327,10 @@ initial withdrawal COMMIT reply was lost. Check the mitigation's
 `"withdrawal": "not_saved"` means that attempt saved nothing and sent no
 delete. Stored-data decode failures keep `500`; check the controller logs.
 
+A `503` with code `creation_unknown` means the same for a new manual mitigation:
+the database did not confirm the save. The mitigation may exist and be active, so
+look for the victim in the mitigations and the audit log before you create it again.
+
 ---
 
 ### Possible late FlowSpec add

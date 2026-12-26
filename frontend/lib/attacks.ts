@@ -38,6 +38,13 @@ export function ruleOrigin(
   return reportsCover(reports, Date.parse(rule.created_at) - ONE_REQUEST_MS) ? "hand" : "unknown"
 }
 
+/**
+ * Whether a rule was added by hand, so that it names no kind of attack. A detector can report
+ * `unknown` too, but its rule has a decision, or its playbook in the reason. As `manual` in
+ * src/api/handlers/observe.rs.
+ */
+export const namesNoAttack = ({ vector, policy_decision, reason }: Pick<Mitigation, "vector" | "policy_decision" | "reason">) => vector === "unknown" && !policy_decision && !reason.includes("(playbook: ")
+
 export interface WaitingAttack {
   /** What is missing. */
   problem: string
@@ -219,7 +226,7 @@ export const reportedAttacks = (events: Event[], now: number, held: Event[]) => 
 /** The open attacks that come from addresses, by key. */
 export const sendingAttacks = (events: Event[], now: number, held: Event[]) => new Set(openReports(events, now, held).flatMap((ban) => (isOutgoing(ban) ? [attackKey(ban)] : [])))
 
-const MADE_A_RULE: ReadonlySet<string> = new Set(["mitigated", "extended", "dry_run"])
+const MADE_A_RULE: ReadonlySet<string> = new Set(["mitigated", "extended", "covered", "dry_run"])
 
 /**
  * Whether the rule of a report can be missing only because the rules were read before it: the
@@ -259,14 +266,19 @@ export function mergeRefusals(reports: Event[], refusals: ReportPage & { receive
 const ON_PURPOSE: ReadonlySet<string> = new Set(["no_playbook", "awaiting_corroboration", "not_owned", "safelisted"])
 
 /** The latest report of each open attack that should have a rule and has none. */
-export function refusedAttacks(events: Event[], liveRules: Place[], now: number, held: Event[]): Event[] {
+export function refusedAttacks(events: Event[], liveRules: (Place & Partial<Pick<Mitigation, "mitigation_id">>)[], now: number, held: Event[]): Event[] {
   const isHeld = new Set(held)
   const found = new Map<string, Event>()
+  const liveIds = new Set(liveRules.map(({ mitigation_id }) => mitigation_id))
+  // The rule that a report names need not name the kind of attack: one added by hand does not.
+  const ruled = new Set<string>()
 
   // The oldest come first, so the latest one stays.
   for (const report of openReports(events, now, held)) {
     const key = attackKey(report)
     const earlier = found.get(key)
+
+    if (report.outcome_mitigation_ids?.some((id) => liveIds.has(id))) ruled.add(key)
 
     if (isHeld.has(report) ? !ON_PURPOSE.has(report.outcome ?? "") : REFUSED.has(report.outcome ?? "")) found.set(key, report)
     // A later report of another detector does not settle what the controller still holds open.
@@ -274,7 +286,7 @@ export function refusedAttacks(events: Event[], liveRules: Place[], now: number,
   }
 
   // In a conflict another rule for the address can have the traffic already.
-  return [...found.values()].filter((report) => !liveRules.some((rule) => (report.outcome === "conflict" ? rule.victim_ip === report.victim_ip && rule.pop === report.pop : sameAttack(rule, report))))
+  return [...found.values()].filter((report) => !ruled.has(attackKey(report)) && !liveRules.some((rule) => (report.outcome === "conflict" ? rule.victim_ip === report.victim_ip && rule.pop === report.pop : sameAttack(rule, report))))
 }
 
 /** One line of the Now page: a live rule, or a waiting attack that has none. */
@@ -284,6 +296,10 @@ export interface NowRow {
   pop: string | null
   /** False for a waiting attack. */
   isRule: boolean
+  /** The keys of the attacks whose open reports name this rule. Without one, it is there for its own kind of attack. */
+  attacks?: string[]
+  /** As `namesNoAttack` says. */
+  isUnnamed?: boolean
   origin: ReturnType<typeof ruleOrigin>
   group: RuleGroup
 }
@@ -322,9 +338,10 @@ const addressesOf = (keys: Iterable<string>) => new Set(Array.from(keys, (key) =
 
 /** `reported`, `sending` and `due` hold keys. An attack whose detectors are silent still counts while it has a rule or waits for one. */
 export function countAttacks({ rows, reported, sending, due }: { rows: NowRow[]; reported: ReadonlySet<string>; sending: ReadonlySet<string>; due: ReadonlySet<string> }): AttackCounts {
-  const live = rows.filter(({ group }) => group !== "ended").map((row) => ({ ...row, key: attackKey({ victim_ip: row.address, vector: row.vector, pop: row.pop }) }))
-  const on = new Set([...live.flatMap(({ key, origin }) => (origin === "detector" ? [key] : [])), ...reported])
-  const ruled = new Set(live.flatMap(({ key, isRule }) => (isRule ? [key] : [])))
+  const live = rows.filter(({ group }) => group !== "ended").map(({ address, vector, pop, attacks = [], ...row }) => ({ ...row, attacks, key: attackKey({ victim_ip: address, vector, pop }) }))
+  // A rule that names no attack is there for those that are reported, so it is not one more.
+  const on = new Set([...live.flatMap(({ key, attacks, isUnnamed, origin }) => (origin === "detector" && !(isUnnamed && attacks.some((attack) => reported.has(attack))) ? [key] : [])), ...reported])
+  const ruled = new Set(live.flatMap(({ key, attacks, isRule }) => (isRule ? [key, ...attacks] : [])))
   const open = [...on].filter((key) => !ruled.has(key))
   const without = open.filter((key) => !due.has(key)).length
 

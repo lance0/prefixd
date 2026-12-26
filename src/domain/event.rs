@@ -387,6 +387,9 @@ pub enum EventOutcome {
     /// Only extended mitigations that already existed; as for `Mitigated`, the
     /// linked mitigation is authoritative.
     Extended,
+    /// Only blackholes with transit providers that already existed (ADR 029). They
+    /// changed in nothing, also not in their end.
+    Covered,
     /// Created or extended simulated mitigations in dry-run mode; nothing was announced.
     DryRun,
     /// Every rule was refused by a guardrail.
@@ -431,11 +434,21 @@ pub enum EventOutcome {
 }
 
 impl EventOutcome {
-    pub const ALL: [Self; 18] = [
+    /// Whether the event links rules that its attack holds: created, extended
+    /// or already there. `rule_outcomes_sql` is the same list for queries.
+    pub fn holds_rules(self) -> bool {
+        matches!(
+            self,
+            Self::Mitigated | Self::Extended | Self::Covered | Self::DryRun
+        )
+    }
+
+    pub const ALL: [Self; 19] = [
         Self::AttackAlreadyEnded,
         Self::OutgoingOnly,
         Self::Mitigated,
         Self::Extended,
+        Self::Covered,
         Self::DryRun,
         Self::GuardrailRejected,
         Self::Safelisted,
@@ -456,6 +469,7 @@ impl EventOutcome {
         match self {
             Self::Mitigated => "mitigated",
             Self::Extended => "extended",
+            Self::Covered => "covered",
             Self::DryRun => "dry_run",
             Self::GuardrailRejected => "guardrail_rejected",
             Self::Safelisted => "safelisted",

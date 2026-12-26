@@ -611,11 +611,22 @@ impl MockRepository {
             })
             .map(|ban| ban.event_id)
             .collect();
+        let providers: Vec<_> = (mitigations.iter())
+            .filter(|rule| {
+                rule.pop == unban.pop
+                    && rule.upstreams.is_some()
+                    && crate::domain::same_victim(&rule.victim_ip, &unban.victim_ip)
+                    && is_live(rule, &withdrawals, now)
+            })
+            .map(|rule| rule.mitigation_id)
+            .collect();
         let Some(policy) = policy else {
+            let mut kept = None;
+            crate::domain::keep_provider_rules(&mut kept, &providers);
             return UnbanSelection {
                 rules,
                 ending,
-                kept: None,
+                kept,
             };
         };
         let ban =
@@ -657,12 +668,7 @@ impl MockRepository {
                 && !rules.contains(&id)
                 && current.iter().any(|ban| {
                     over(ban)
-                        && matches!(
-                            ban.outcome.outcome,
-                            crate::domain::EventOutcome::Mitigated
-                                | crate::domain::EventOutcome::Extended
-                                | crate::domain::EventOutcome::DryRun
-                        )
+                        && ban.outcome.outcome.holds_rules()
                         && lists(ban, &id)
                         && (retry || is_open(ban))
                 })
@@ -689,10 +695,12 @@ impl MockRepository {
             })
             .map(|(_, id)| *id)
             .collect();
+        let mut kept = Some(kept);
+        crate::domain::keep_provider_rules(&mut kept, &providers);
         UnbanSelection {
             rules,
             ending,
-            kept: Some(kept),
+            kept,
         }
     }
 
@@ -2221,12 +2229,7 @@ impl RepositoryTrait for MockRepository {
             event.ban_admission_pop.as_deref() == Some(pop)
                 && event.ingested_at > now - policy.max_age
                 && policy.sources.contains(&event.source)
-                && matches!(
-                    event.outcome.outcome,
-                    crate::domain::EventOutcome::Mitigated
-                        | crate::domain::EventOutcome::Extended
-                        | crate::domain::EventOutcome::DryRun
-                )
+                && event.outcome.outcome.holds_rules()
                 && (attacks.get(&event.event_id)).is_some_and(|attack| {
                     attack.mode == policy.mode
                         && Self::attack_end(attack, event, &events, &unbans).is_none()

@@ -8,7 +8,7 @@ import { HOUR, useAttackRates, useTick, type AttackRatesView } from "@/hooks/use
 import { addressesInNeed, type NowView } from "@/hooks/use-now"
 import type { Event, HealthResponse, Mitigation } from "@/lib/api"
 import { assignSlots, attackKey, rateNow, type Attack, type Slot } from "@/lib/attack-rates"
-import { countAttacks, needWords, nowTitle, placeOf, reportedAttacks, reportsCover, RECENT_REPORT_MS, ruleIsDue, ruleOrigin, sendingAttacks, type AttackCounts, type NowRow, type Place, type ReportPage } from "@/lib/attacks"
+import { countAttacks, namesNoAttack, needWords, nowTitle, placeOf, reportedAttacks, reportsCover, RECENT_REPORT_MS, ruleIsDue, ruleOrigin, sendingAttacks, type AttackCounts, type NowRow, type ReportPage } from "@/lib/attacks"
 import { controllerNow } from "@/lib/controller-clock"
 import { highestTotal } from "@/lib/rates-chart"
 import { byUrgency, ENDED, noRuleWords, ruleRow, type Names, type RuleRow } from "@/lib/rule-row"
@@ -54,7 +54,7 @@ export interface OverviewData {
   /** The attacks of the last hour: open ones first, then by the order of the chart. */
   attacks: Attack[]
   slotOf: (attack: Pick<Attack, "key">) => Slot
-  attackOf: (rule: Place) => Attack | null
+  attackOf: (rule: Mitigation) => Attack | null
   /** The live rule for an attack. */
   ruleOf: (attack: Pick<Attack, "key">) => RuleRow | null
   /** The attacks without a live rule whose rule can be newer than the list of rules, by key. */
@@ -164,7 +164,7 @@ export function useOverview(): OverviewData {
   const names = useNames()
   const { formatClock } = useTimeFormat()
   const { status, waiting, refused, healthIsCurrent, context: { speakerEvidence: { speaker, controllerPop }, health: detail } } = view
-  const { attacks: found, page, held, span: [, end] } = rates
+  const { attacks: found, attackOf, page, held, span: [, end] } = rates
   // Not `end`, which stands still when no reports arrive.
   const tick = useTick()
 
@@ -174,9 +174,17 @@ export function useOverview(): OverviewData {
     const sorted = rows.toSorted(byUrgency)
     // The first one is the one that is listed first, which needs a person most.
     const byAttack = new Map(sorted.toReversed().map((row) => [attackKey(row.mitigation), row]))
+    const byId = new Map(sorted.map((row, index) => [row.id, index]))
+
+    // The rule that the reports name comes first: one that was added by hand does not name the kind of attack.
+    for (const { key, rules: ids } of found) {
+      const named = ids.flatMap((id) => byId.get(id) ?? [])
+
+      if (named.length > 0) byAttack.set(key, sorted[Math.min(...named)])
+    }
 
     return { rules: sorted, ruleOf: ({ key }: Pick<Attack, "key">) => byAttack.get(key) ?? null }
-  }, [rows])
+  }, [rows, found])
 
   const ended = useMemo(() => past
     .map((mitigation) => ruleRow(mitigation, ENDED, names))
@@ -184,17 +192,15 @@ export function useOverview(): OverviewData {
     .filter((row) => row.end > tick - HOUR)
     .toSorted((a, b) => b.end - a.end), [past, names, tick])
 
-  const { attacks, attackOf, slotOf, total, highest } = useMemo(() => {
+  const { attacks, slotOf, total, highest } = useMemo(() => {
     slots = assignSlots(slots, found.filter(({ peak }) => peak !== null))
     const colors = slots
     const place = ({ key }: Attack) => colors.get(key) ?? colors.size
-    const byKey = new Map(found.map((attack) => [attack.key, attack]))
     const open = found.filter((attack) => attack.open)
 
     return {
       slotOf: ({ key }: Pick<Attack, "key">): Slot => colors.get(key) ?? null,
       attacks: found.toSorted((a, b) => Number(b.open) - Number(a.open) || place(a) - place(b) || (b.peak ?? 0) - (a.peak ?? 0) || a.key.localeCompare(b.key)),
-      attackOf: (rule: Place) => byKey.get(attackKey(rule)) ?? null,
       total: open.length === 0 || open.some(({ isUnrated }) => !isUnrated) ? found.reduce((sum, attack) => sum + rateNow(attack), 0) : null,
       highest: highestTotal(found),
     }
@@ -223,8 +229,10 @@ export function useOverview(): OverviewData {
   const isDue = ({ key, open, last }: Attack) => open && view.rulesAskedAt !== null && ruleIsDue(last, view.rulesAskedAt) && !ruleOf({ key })
   const due = useSteadySet(attacks.filter(isDue).map(({ key }) => key))
 
+  const attacksOf = useMemo(() => Map.groupBy(found.flatMap(({ key, rules: ids }) => ids.map((id) => ({ id, key }))), ({ id }) => id), [found])
+
   const lines: NowRow[] = [
-    ...rules.map(({ mitigation, state }) => ({ address: mitigation.victim_ip, vector: mitigation.vector, pop: mitigation.pop, isRule: true, origin: originOf(mitigation, page), group: state.group })),
+    ...rules.map(({ mitigation, state }) => ({ attacks: attacksOf.get(mitigation.mitigation_id)?.map(({ key }) => key), isUnnamed: namesNoAttack(mitigation), address: mitigation.victim_ip, vector: mitigation.vector, pop: mitigation.pop, isRule: true, origin: originOf(mitigation, page), group: state.group })),
     ...waiting.map(({ group }): NowRow => ({ address: group.victim_ip, vector: group.vector, pop: placeOf(group, reported).pop, isRule: false, origin: "detector", group: "needs_you" })),
     ...refused.map(({ victim_ip, vector, pop }): NowRow => ({ address: victim_ip, vector, pop, isRule: false, origin: "detector", group: "needs_you" })),
   ]

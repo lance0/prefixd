@@ -213,11 +213,12 @@ describe("event outcomes", () => {
 
   it("has words for every outcome, offers each in the filter, and reads an unknown one as not recorded", async () => {
     expect(EVENT_OUTCOMES.map((outcome) => outcomeOf({ outcome }).tone)).toEqual([
-      "muted", "muted", "muted", "bad", "warn", "warn", "warn", "warn", "muted", "bad", "bad", "muted", "muted", "muted", "muted", "muted", "warn", "muted",
+      "muted", "muted", "muted", "muted", "bad", "warn", "warn", "warn", "warn", "muted", "bad", "bad", "muted", "muted", "muted", "muted", "muted", "warn", "muted",
     ])
     // The rule stays installed until the hold ends, so a deferral is neither a failure nor a withdrawal.
     expect(outcomeOf({ outcome: "unban_deferred" })).toMatchObject({ label: "Withdrawal held back", tone: "muted" })
     expect(outcomeOf({ outcome: "attack_already_ended" })).toMatchObject({ label: "Attack already ended", tone: "muted", sentence: "The attack had already ended, so this report added no rule." })
+    expect(outcomeOf({ outcome: "covered" })).toMatchObject({ label: "Already blackholed", tone: "muted" })
     expect(outcomeOf({ outcome: "something_new" as "failed" })).toBe(OUTCOMES.not_recorded)
     // A rule that was added is no proof of enforcement, so nothing here may look good.
     expect(Object.values(OUTCOMES).map(({ tone }) => tone)).not.toContain("ok")

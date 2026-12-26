@@ -164,6 +164,8 @@ export function observedWords(record: Pick<ObservedRule, "result" | "action_type
     case "would_apply":
       if (record.effect === "extend") return `Would have extended a rule${record.effective_action_type ? `: ${actionWords(record.effective_action_type, record.effective_rate_bps)}` : ""}`
 
+      if (record.effect === "covered") return "Would have changed nothing: a blackhole with transit providers covers the address already"
+
       return action === "police" && rate !== null ? `Would have limited it to ${formatBps(rate)}`
         : action === "discard" ? "Would have dropped it" : action === "blackhole" ? "Would have blackholed the address" : "Would have made a rule"
     case "refused":
