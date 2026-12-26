@@ -57,12 +57,11 @@ release. If a tag can't release, fix forward with the next patch version.
    PR. After that PR merges and its `main` CI and Interop pass,
    [dry-run](#dry-run) the release workflow on `main`.
 
-   The release PR also adds `X.Y.Z` to
-   [`release/upgrades.json`](../../release/upgrades.json) with every qualified
-   source version. For each source, name the
-   [upgrade guide](../how-to/upgrading.md) heading, the migration kind (`none`
-   or `one_way`) and the source schema version. List only direct upgrades. An
-   omitted source is not qualified.
+   For each direct path in [`release/upgrades.json`](../../release/upgrades.json),
+   check the [guide](../how-to/upgrading.md) heading `### vX.Y.Z → next` (use the
+   target version for `next`), `migration.kind` (`none` or `one_way`), the source
+   schema and `compose` (`images_only` or `files`). Cover every Upgrade notes
+   anchor since that source in `points` or explain its omission in `not_shown`.
 
    CI checks the policy's schema, image repositories and rustbgpd minimum on
    every code change. It verifies every declared `unpublished` entry on every

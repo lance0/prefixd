@@ -59,43 +59,36 @@
           "points": [
             {
               "when": "check",
-              "note": "556fa955b66eed3d",
               "text": "Check that the bundled database runs PostgreSQL 16 or 18.",
               "guide": "docs/how-to/upgrading.md#postgresql-16-minimum"
             },
             {
               "when": "check",
-              "note": "08afa3857f46eec9",
               "text": "Check the configuration for POP and customer IDs longer than 255 bytes.",
               "guide": "docs/how-to/upgrading.md#length-limits-for-customer-ids-and-the-pop"
             },
             {
               "when": "before",
-              "note": "4cc771973d8ffcd0",
               "text": "Review overlapping customer networks and wait for affected host rules to end before changing ownership.",
               "guide": "docs/how-to/upgrading.md#inventory-ownership-by-longest-prefix"
             },
             {
               "when": "before",
-              "note": "a428a87b0704c737",
               "text": "Update health clients for operations.incidents and adjust webhook and log alerts for separate detector incidents.",
               "guide": "docs/how-to/upgrading.md#separate-detector-incidents-and-migration-041"
             },
             {
               "when": "before",
-              "note": "8383b53b9af94632",
               "text": "Update SQL reports that read mitigations.unban_hold_until.",
               "guide": "docs/how-to/upgrading.md#unban-hold-and-migration-040"
             },
             {
               "when": "before",
-              "note": "2ed2d2fc6f27d2fc",
               "text": "Handle creation_unknown by checking for the mitigation before retrying and remove unknown blackhole fields.",
               "guide": "docs/how-to/upgrading.md#changed-answers-when-creating-mitigations-by-hand"
             },
             {
               "when": "before",
-              "note": "254f497a7c098398",
               "text": "Replace copied event cleanup jobs and review custom vacuum settings before migrating events.",
               "guide": "docs/how-to/upgrading.md#attacks-sent-by-customers-and-migration-042"
             },
@@ -106,20 +99,14 @@
             },
             {
               "when": "after",
-              "text": "Install the updated alert rules and check their routing.",
-              "guide": "docs/how-to/upgrading.md#leased-mitigation-outage-alert"
-            },
-            {
-              "when": "after",
-              "note": "f39b3821b37f12fa",
               "text": "Move rustbgpd to 0.90.2 when a BGP session restart is safe.",
               "guide": "docs/how-to/upgrading.md#move-rustbgpd-to-0902"
             }
           ],
           "not_shown": {
-            "66e836a6c861ab0c": "Migration 043 needs no separate operator action.",
-            "7a921b3aeb1bcd86": "The image-only path excludes GoBGP and directs it to the network service guide.",
-            "5254f40c17a54535": "Migration 045 changes no rule and runs during the shared database stop."
+            "address-lookups-and-migration-043": "Migration 043 needs no separate operator action.",
+            "gobgp-network-service": "The image-only path excludes GoBGP and directs it to the network service guide.",
+            "transit-providers-and-migration-045": "Migration 045 changes no rule and runs during the shared database stop."
           }
         }
       ]
