@@ -221,11 +221,11 @@ Access**, select the old account, and choose **Change password** to set its new
 password. Sign out, sign in as the old account, then select `recovery` under
 **Settings → Access** and delete it.
 
-On a bare-metal installation, run the same command as the service user with
-`DATABASE_URL` set from `/etc/default/prefixd`:
+On a bare-metal installation, root reads `DATABASE_URL` from
+`/etc/default/prefixd` and runs the same command as the service user:
 
 ```bash
-sudo -u rustbgpd sh -c 'set -a; . /etc/default/prefixd; exec /usr/local/bin/prefixdctl operators create --username recovery --role admin'
+sudo sh -c 'set -a; . /etc/default/prefixd; exec runuser -u rustbgpd -- /usr/local/bin/prefixdctl operators create --username recovery --role admin'
 ```
 
 With directory sign-in (OIDC), the directory owns the password; reset it

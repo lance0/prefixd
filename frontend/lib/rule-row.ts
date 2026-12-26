@@ -125,6 +125,9 @@ type AddedBy = Pick<Mitigation, "vector" | "policy_decision" | "correlation" | "
  * the reason; a detector rule without a decision keeps today's text. As
  * `manual` in src/api/handlers/observe.rs. A withdrawal replaces the reason, so
  * a detector rule is then known by its group of reports.
+ * ponytail: a withdrawn detector rule from before 0.31 with no named attack and
+ * no group looks the same as one added by hand. Telling them apart needs a
+ * stored creator.
  */
 export const addedByHand = ({ vector, policy_decision, correlation, reason }: AddedBy) =>
   vector === "unknown" && !policy_decision && !correlation && !reason.includes("(playbook: ")
