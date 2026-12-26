@@ -3,10 +3,12 @@
 import unittest
 
 import rtbh_frr as router
+import test_rtbh_frr as views
 from rtbh_prefixd_frr import (
     BOTH,
     A,
     B,
+    PrefixdLab,
     change_request,
     check_change_reply,
     check_conflict,
@@ -356,6 +358,28 @@ class UpstreamTests(unittest.TestCase):
         ):
             with self.assertRaises(AssertionError):
                 check_continuity(defect, always=("edge",), gaining=(A,))
+
+    def test_change_sample_needs_an_installed_discard_and_a_valid_path(self):
+        class Fake:
+            def edge_discard_views(self, prefix):
+                return self.edge
+
+            def bgp(self, node, prefix):
+                return self.table
+
+        lab = Fake()
+        for large in ((views.MARKER_A,), (views.MARKER_A, views.MARKER_B)):
+            bgp = views.discard_bgp(large=large)
+            lab.edge = (bgp, views.discard_rib(), views.KERNEL_DISCARD)
+            self.assertTrue(PrefixdLab.route_present(lab, "edge", views.V4))
+            for lost in ((bgp, {}, []), (bgp, views.discard_rib(), []), ({}, {}, [])):
+                lab.edge = lost
+                self.assertFalse(PrefixdLab.route_present(lab, "edge", views.V4))
+        lab.table = {"paths": [views.path()]}
+        self.assertTrue(PrefixdLab.route_present(lab, A, views.V4))
+        for table in ({}, {"paths": [views.path(valid=False)]}):
+            lab.table = table
+            self.assertFalse(PrefixdLab.route_present(lab, A, views.V4))
 
     def test_new_end_window_and_after_end_check(self):
         check_end_kept(100, 120, 110)
