@@ -68,7 +68,9 @@ export function useSettingsAgain() {
 /** Another number of minutes than those. */
 export type End = number | "other" | null
 
-export const minuteWords = (seconds: number) => (seconds === 3600 ? "1 hour" : `${seconds / 60} minute${seconds === 60 ? "" : "s"}`)
+const count = (number: number, unit: string) => `${number} ${unit}${number === 1 ? "" : "s"}`
+
+export const timeWords = (seconds: number) => (seconds === 3600 ? "1 hour" : seconds % 60 === 0 ? count(seconds / 60, "minute") : count(seconds, "second"))
 
 export const familyOf = (address: string) => (address.includes(":") ? "IPv6" : "IPv4")
 
@@ -161,9 +163,12 @@ export function EndChoice({ legend, value, minutes, onChange, over = 0, most, ke
   const id = useId()
   const [low, high] = [Math.floor(over / 60) + 1, Math.floor(most / 60)]
 
+  // Without a full minute in between, the most is the only end there is.
+  const ends = low <= high ? ENDS.filter((seconds) => seconds > over && seconds <= most) : most > over ? [most] : []
+
   const options: { value: Exclude<End, null>; label: ReactNode }[] = [
     ...(keep ? [{ value: 0, label: keep }] : []),
-    ...ENDS.flatMap((seconds) => (seconds > over && seconds <= most ? [{ value: seconds, label: minuteWords(seconds) }] : [])),
+    ...ends.map((seconds) => ({ value: seconds, label: timeWords(seconds) })),
     ...(low <= high ? [{ value: "other" as const, label: "Other" }] : []),
   ]
 
@@ -211,12 +216,13 @@ export function Consequence({ children }: { children: ReactNode }) {
 export function UntestedProviders({ names, address, confirmed, onChange }: { names: string[]; address: string; confirmed: string[]; onChange: (names: string[]) => void }) {
   const id = useId()
 
-  return names.map((name) => (
+  // A name can have a space, and an id cannot.
+  return names.map((name, index) => (
     <div key={name} className="flex gap-2.5 rounded-xl bg-destructive/10 p-4">
       <TriangleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-destructive" />
       <div className="grid min-w-0 gap-2.5">
-        <p id={`${id}-${name}`} className="text-pretty wrap-anywhere"><strong className="font-medium text-destructive">{name} was never tested with {familyOf(address)}.</strong> It can ignore the route, or drop more than this address.</p>
-        <Tick checked={confirmed.includes(name)} describedBy={`${id}-${name}`} onChange={(checked) => onChange(checked ? [...confirmed, name] : confirmed.filter((other) => other !== name))}>Use {name} without a test</Tick>
+        <p id={`${id}-${index}`} className="text-pretty wrap-anywhere"><strong className="font-medium text-destructive">{name} was never tested with {familyOf(address)}.</strong> It can ignore the route, or drop more than this address.</p>
+        <Tick checked={confirmed.includes(name)} describedBy={`${id}-${index}`} onChange={(checked) => onChange(checked ? [...confirmed, name] : confirmed.filter((other) => other !== name))}>Use {name} without a test</Tick>
       </div>
     </div>
   ))

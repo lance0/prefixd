@@ -7,7 +7,7 @@ import { BlackholeDialog } from "@/components/dashboard/blackhole-dialog"
 import { RulesView } from "@/components/dashboard/rules-view"
 import { DEFAULT_REQUEST_TIMEOUT_MS, FENCE_LOST_MESSAGE, STANDBY_MESSAGE, type Mitigation } from "@/lib/api"
 import { addByHand } from "./support/list-page"
-import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, timeoutWithTestClock, useFakeController } from "./support/fake-controller"
+import { deferred, json, operatorResponse, renderApp, settle, signIn, timeoutWithTestClock, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 
@@ -185,11 +185,12 @@ describe("blackhole creation", () => {
   })
 
   it("shows the controller's refusal and keeps the dialog open", async () => {
-    controller.route("POST", "/v1/mitigations", () => failure(403, "forbidden"))
+    controller.route("POST", "/v1/mitigations", () => json({ code: "forbidden", error: "forbidden" }, 403))
     const close = vi.fn()
     renderApp(<BlackholeDialog open onOpenChange={close} />, { withoutAuth: true })
     await send()
-    expect(await screen.findByRole("alert")).toHaveTextContent("API error 403")
+    expect(await screen.findByRole("alert")).toHaveTextContent("forbidden")
+    expect(screen.getByRole("button", { name: "Blackhole it" })).toBeEnabled()
     expect(close).not.toHaveBeenCalled()
   })
 
@@ -214,6 +215,7 @@ describe("blackhole creation", () => {
 
   it("reads the error field without raw JSON and lets the code choose the message", async () => {
     controller.route("POST", "/v1/mitigations", () => json({
+      code: "quota_exceeded",
       error: "quota exceeded: active (8/8)",
       details: { reason: "submitted value 203.0.113.10" },
       echo: "submitted value 203.0.113.10",
@@ -227,29 +229,28 @@ describe("blackhole creation", () => {
 
     cleanup()
 
-    controller.route("POST", "/v1/mitigations", () => json({ code: "rate_limited", error: "quota exceeded: active (8/8)" }, 422))
+    controller.route("POST", "/v1/mitigations", () => json({ code: "rate_limited", error: "quota exceeded: active (8/8)" }, 429))
     renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
     await send()
     expect(await screen.findByRole("alert")).toHaveTextContent("Too many requests")
   })
 
-  it("reports mutation_outcome_unknown as unknown and other 500s as refusals", async () => {
-    controller.route("POST", "/v1/mitigations", () => json({ code: "mutation_outcome_unknown", error: "commit reply lost" }, 500))
+  it.each<[string, () => Response]>([
+    ["mutation_outcome_unknown", () => json({ code: "mutation_outcome_unknown", error: "commit reply lost" }, 500)],
+    ["internal_error", () => json({ code: "internal_error", error: "commit reply lost" }, 500)],
+    ["a 500 without a code", () => json({ error: "commit reply lost" }, 500)],
+    ["a refusal code with another status", () => json({ code: "standby", error: "commit reply lost" }, 500)],
+    ["an HTML 503", () => new Response("<html><body>Service Unavailable</body></html>", { status: 503, headers: { "content-type": "text/html" } })],
+    ["a 422 with an unreadable body", () => new Response("{", { status: 422, headers: { "content-type": "application/json" } })],
+  ])("does not offer to send again after %s", async (_, answer) => {
+    controller.route("POST", "/v1/mitigations", answer)
     renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
     await send()
     expect(await screen.findByRole("alert")).toHaveTextContent("Nobody knows whether this was saved.")
-
-    cleanup()
-
-    for (const body of [{ error: "commit reply lost" }, { code: "internal_error", error: "commit reply lost" }]) {
-      controller.route("POST", "/v1/mitigations", () => json(body, 500))
-      renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
-      await send()
-      const alert = await screen.findByRole("alert")
-      expect(alert).not.toHaveTextContent("Nobody knows")
-      expect(alert).toHaveTextContent("commit reply lost")
-      cleanup()
-    }
+    expect(screen.queryByRole("button", { name: "Blackhole it" })).not.toBeInTheDocument()
+    fireEvent.submit(screen.getByRole("dialog").querySelector("form")!)
+    await settle()
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(1)
   })
 
   it("asks for everything again after Back and Cancel", async () => {

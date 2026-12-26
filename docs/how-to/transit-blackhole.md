@@ -118,8 +118,9 @@ You can do all of this [in the dashboard](#in-the-dashboard) or with the API and
    on, [add a provider or set a later end](#change-a-running-blackhole) on the running
    rule; otherwise create a new blackhole after the old one ended.
 
-> This address is offline for its users too. Less traffic in your detector does not prove
-> that the attack has ended: the traffic can be gone before your detector sees it.
+> Where a provider drops this traffic, the address is offline for its users too. Less
+> traffic in your detector does not prove that the attack has ended: the traffic can be
+> gone before your detector sees it.
 
 ### In the dashboard
 

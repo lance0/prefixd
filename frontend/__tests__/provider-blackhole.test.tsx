@@ -221,6 +221,45 @@ describe("a blackhole at transit providers", () => {
     expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled()
   })
 
+  it.each([
+    ["at the own routers", [], {}],
+    ["at a provider", ["transit-a"], { upstreams: ["transit-a"], confirm_untested_providers: [] }],
+  ])("offers the maximum itself %s when it is below a minute", async (_, names, sent) => {
+    configure({ enabled: true, leased: true, max_ttl_seconds: 30, upstreams: PROVIDERS })
+    controller.route("POST", CREATE, () => json(rule(), 201))
+    renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    await screen.findByRole("group", { name: "Transit providers" })
+    type(/^Address/, HOST)
+    names.forEach((name) => click("checkbox", name))
+    expect(screen.getAllByRole("radio").map((radio) => radio.closest("label")?.textContent)).toEqual(["30 seconds"])
+    expect(screen.queryByText(/^At most/)?.textContent ?? null).toBe(names.length > 0 ? "At most 30 seconds with a provider. You can move the end later." : null)
+    click("radio", "30 seconds")
+    type(/^Reason/, "attack")
+    click("button", "Continue")
+    await settle()
+    expect(screen.getByRole("dialog")).toHaveTextContent(/until \d\d:\d\d UTC \(30 seconds\)/)
+    type(/to confirm/, HOST)
+    click("button", "Blackhole it")
+    await waitFor(() => expect(bodies(CREATE)).toEqual([{ action: "blackhole", victim_ip: HOST, confirm_victim_ip: HOST, reason: "attack", ttl_seconds: 30, ...sent }]))
+  })
+
+  it("ties each warning to its answer when a name has a space", async () => {
+    configure({ enabled: true, leased: true, max_ttl_seconds: 3600, upstreams: ["transit east", "transit west"].map((name) => ({ name, tested_ipv4: null, tested_ipv6: null })) })
+    renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    await screen.findByRole("group", { name: "Transit providers" })
+    type(/^Address/, HOST)
+    click("checkbox", /^transit east/)
+    click("checkbox", /^transit west/)
+    click("radio", "10 minutes")
+    type(/^Reason/, "attack")
+    click("button", "Continue")
+    await settle()
+
+    for (const name of ["transit east", "transit west"]) {
+      expect(screen.getByRole("checkbox", { name: `Use ${name} without a test` })).toHaveAccessibleDescription(`${name} was never tested with IPv4. It can ignore the route, or drop more than this address.`)
+    }
+  })
+
   it("still reaches the own routers when the settings cannot be read, and says what is missing", async () => {
     controller.route("GET", "/v1/config/settings", () => failure(500))
     controller.route("POST", CREATE, () => json(rule(), 201))
@@ -280,6 +319,23 @@ describe("a change of a live blackhole", () => {
     expect(await screen.findAllByText("The blackhole was changed")).not.toHaveLength(0)
   })
 
+  it("offers the maximum itself for the first provider when it is below a minute", async () => {
+    configure({ enabled: true, leased: true, max_ttl_seconds: 30, upstreams: PROVIDERS })
+    controller.route("POST", CHANGE, () => json(rule()))
+    await openChange()
+    // 20 minutes are left, so only the first provider can make it shorter.
+    expect(screen.getAllByRole("radio").map((radio) => radio.closest("label")?.textContent)).toEqual([expect.stringMatching(/^Keep/)])
+    click("checkbox", /^transit-a/)
+    expect(screen.getAllByRole("radio").map((radio) => radio.closest("label")?.textContent)).toEqual(["30 seconds"])
+    click("radio", "30 seconds")
+    expect(within(screen.getByRole("dialog")).getByRole("status")).toHaveTextContent("With a provider a blackhole lasts at most 30 seconds.")
+    type(/^Reason/, "transit is full")
+    click("button", "Continue")
+    await settle()
+    click("button", "Save change")
+    await waitFor(() => expect(bodies(CHANGE)).toEqual([{ upstreams: ["transit-a"], ttl_seconds: 30, expected_updated_at: "2026-12-26T00:00:00.000001Z", reason: "transit is full" }]))
+  })
+
   it("keeps the providers of the rule and offers only a later end", async () => {
     controller.route("POST", CHANGE, () => json(rule()))
     hold(rule({ upstreams: [{ name: "transit-a", selected: true, state: "sent_to_edge_router" }] }))
@@ -328,8 +384,11 @@ describe("a change of a live blackhole", () => {
     expect(bodies(CHANGE).map((body) => body.expected_updated_at)).toEqual(["2026-12-26T00:00:00.000001Z", "2026-12-26T00:00:09.000002Z"])
   })
 
-  it("does not offer to send again when nobody knows whether it was saved", async () => {
-    controller.route("POST", CHANGE, () => json({ code: "creation_unknown", error: "commit reply lost" }, 503))
+  it.each<[string, () => Response]>([
+    ["creation_unknown", () => json({ code: "creation_unknown", error: "commit reply lost" }, 503)],
+    ["an HTML 503", () => new Response("<html></html>", { status: 503, headers: { "content-type": "text/html" } })],
+  ])("does not offer to send again after %s", async (_, answer) => {
+    controller.route("POST", CHANGE, answer)
     await openChange()
     click("checkbox", /^transit-a/)
     click("radio", "1 hour")
@@ -567,6 +626,7 @@ describe("the state of the transit providers", () => {
     await waitFor(() => expect(section).toHaveTextContent("Could not be read now"))
     expect(within(section).getAllByRole("listitem").map((line) => line.textContent)).toEqual(["transit-a Unknown", "transit-b Unknown", "transit-c Unknown", "transit-d Not selectedThe attack can still fill this link."])
     expect(section.querySelector("[data-tone='ok']")).toBeNull()
+    expect(section).toHaveTextContent("Where a provider drops this traffic, the address is offline for its users too. Less traffic in your detector does not prove that the attack has ended.")
   })
 
   it("is unknown when the controller sends none", async () => {
@@ -581,7 +641,7 @@ describe("the state of the transit providers", () => {
     const section = screen.getByRole("region", { name: "Transit providers" })
     expect(within(section).getAllByRole("listitem").map((line) => line.textContent)).toEqual(["transit-a Not sent", "transit-b Not selected"])
     expect(section).toHaveTextContent("nothing was sent to a provider")
-    expect(section).not.toHaveTextContent("This address is offline")
+    expect(section).not.toHaveTextContent("offline for its users")
   })
 
   it("is being checked until the first answer is there", async () => {

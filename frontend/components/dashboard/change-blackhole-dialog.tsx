@@ -9,10 +9,10 @@ import { toast } from "@/components/ui/toast"
 import { useConfigSettings } from "@/hooks/use-api"
 import { useEverySecond } from "@/hooks/use-controller-now"
 import { usePermissions } from "@/hooks/use-permissions"
-import { ApiError, apiErrorMessage, apiErrorRefused, changeUpstreams, getMitigation, readBlackholeSettings, requestOutcomeUnknown, type Mitigation } from "@/lib/api"
+import { ApiError, apiErrorMessage, apiErrorRefused, changeUpstreams, getMitigation, readBlackholeSettings, type Mitigation } from "@/lib/api"
 import { controllerNow } from "@/lib/controller-clock"
 import { Field, Submitting } from "./form-parts"
-import { Consequence, END_GONE, EndChoice, EndTime, goneOf, goneWords, listWords, minuteWords, OutcomeUnknown, PROVIDER_MAX_SECONDS, ProviderChoice, Refusal, secondsOf, SettingsNotRead, untestedOf, UntestedProviders, useSettingsAgain, type End } from "./provider-form"
+import { Consequence, END_GONE, EndChoice, EndTime, goneOf, goneWords, listWords, OutcomeUnknown, PROVIDER_MAX_SECONDS, ProviderChoice, Refusal, secondsOf, SettingsNotRead, timeWords, untestedOf, UntestedProviders, useSettingsAgain, type End } from "./provider-form"
 
 const EMPTY = { added: [] as string[], end: null as End, minutes: "", reason: "" }
 
@@ -162,7 +162,7 @@ export function ChangeBlackholeDialog({ mitigation, onChanged }: { mitigation: M
       if (error instanceof ApiError && error.status === 409) {
         await showConflict(error)
         await onChanged()
-      } else if (requestOutcomeUnknown(error) || !apiErrorRefused(error)) {
+      } else if (!apiErrorRefused(error)) {
         setIsUnknown(true)
         await onChanged()
       } else {
@@ -181,8 +181,8 @@ export function ChangeBlackholeDialog({ mitigation, onChanged }: { mitigation: M
   }
 
   const address = <span className="font-mono">{shown.victim_ip}</span>
-  const until = seconds ? <><EndTime seconds={seconds} /> ({minuteWords(seconds)})</> : end
-  const earlier = <>It ends at <EndTime seconds={seconds ?? 0} /> instead of {end}. With a provider a blackhole lasts at most 1 hour.</>
+  const until = seconds ? <><EndTime seconds={seconds} /> ({timeWords(seconds)})</> : end
+  const earlier = <>It ends at <EndTime seconds={seconds ?? 0} /> instead of {end}. With a provider a blackhole lasts at most {timeWords(most)}.</>
 
   return (
     <Dialog
@@ -216,7 +216,7 @@ export function ChangeBlackholeDialog({ mitigation, onChanged }: { mitigation: M
               over={over}
               most={most}
               keep={isFirst ? undefined : `Keep ${end}`}
-              help={isEarlier ? undefined : "Counted from now, at most 1 hour with a provider."}
+              help={isEarlier ? undefined : `Counted from now, at most ${timeWords(most)} with a provider.`}
             />
             {isEarlier ? <p role="status" className="text-pretty text-warning">{earlier}</p> : null}
             <Field id="cb-reason" label="Reason">

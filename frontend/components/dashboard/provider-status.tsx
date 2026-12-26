@@ -69,7 +69,7 @@ function Lines({ row, level }: { row: RuleRow; level?: "h2" }) {
       </ul>
       <p className="mt-1.5 text-xs text-pretty text-muted-foreground">
         {isDryRun ? "Added in dry run: nothing was sent to a provider, and this takes no address offline."
-          : isLive ? "This address is offline for its users too. Less traffic in your detector does not prove that the attack has ended."
+          : isLive ? "Where a provider drops this traffic, the address is offline for its users too. Less traffic in your detector does not prove that the attack has ended."
           : "prefixd confirms a withdrawal only at its own speaker. An edge router or a provider can still have the route, so test the address itself."}
       </p>
     </section>

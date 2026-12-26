@@ -15,9 +15,9 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { useConfigSettings } from "@/hooks/use-api"
 import { confirmLeave } from "@/hooks/use-unsaved-changes"
-import { ApiError, apiErrorMessage, createBlackhole, readBlackholeSettings, requestOutcomeUnknown } from "@/lib/api"
+import { ApiError, apiErrorMessage, apiErrorRefused, createBlackhole, readBlackholeSettings } from "@/lib/api"
 import { Field, Submitting } from "./form-parts"
-import { Consequence, END_GONE, EndChoice, EndTime, goneOf, goneWords, listWords, minuteWords, OutcomeUnknown, PROVIDER_MAX_SECONDS, ProviderChoice, Refusal, secondsOf, SettingsNotRead, untestedOf, UntestedProviders, useSettingsAgain, type End } from "./provider-form"
+import { Consequence, END_GONE, EndChoice, EndTime, goneOf, goneWords, listWords, OutcomeUnknown, PROVIDER_MAX_SECONDS, ProviderChoice, Refusal, secondsOf, SettingsNotRead, timeWords, untestedOf, UntestedProviders, useSettingsAgain, type End } from "./provider-form"
 
 interface BlackholeDialogProps {
   open: boolean
@@ -129,7 +129,8 @@ export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
     } catch (error_) {
       const error = error_ instanceof Error ? error_ : new Error("Failed to create blackhole")
 
-      if (requestOutcomeUnknown(error)) return setIsUnknown(true)
+      // Only a refusal of the controller proves that nothing was saved.
+      if (!apiErrorRefused(error)) return setIsUnknown(true)
       setError(apiErrorMessage(error))
 
       // Its list is another one than the one here, so nobody has confirmed the right one yet.
@@ -179,7 +180,7 @@ export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
             ) : settingsError && !config ? (
               <p role="status" className="text-pretty text-warning">The settings could not be read, so transit providers cannot be shown. This form reaches only your own routers.</p>
             ) : null}
-            <EndChoice legend="Ends in" value={form.end} minutes={form.minutes} onChange={(end, minutes) => change({ end, minutes })} most={most} help={isSent ? "At most 1 hour with a provider. You can move the end later." : undefined} />
+            <EndChoice legend="Ends in" value={form.end} minutes={form.minutes} onChange={(end, minutes) => change({ end, minutes })} most={most} help={isSent ? `At most ${timeWords(most)} with a provider. You can move the end later.` : undefined} />
             <Field id="bh-reason" label="Reason">
               <Input id="bh-reason" required placeholder="For example: the attack fills transit" value={form.reason} onChange={(e) => change({ reason: e.target.value })} />
             </Field>
@@ -198,8 +199,8 @@ export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
             {seconds === null ? null : <Consequence>
               <p className="font-medium">
                 {isSent
-                  ? <>{address} will be unreachable from everywhere for traffic through {listWords(form.providers)}, until <EndTime seconds={seconds} /> ({minuteWords(seconds)}).</>
-                  : <>Your own routers are asked to drop all traffic to {address}, until <EndTime seconds={seconds} /> ({minuteWords(seconds)}).</>}
+                  ? <>{address} will be unreachable from everywhere for traffic through {listWords(form.providers)}, until <EndTime seconds={seconds} /> ({timeWords(seconds)}).</>
+                  : <>Your own routers are asked to drop all traffic to {address}, until <EndTime seconds={seconds} /> ({timeWords(seconds)}).</>}
               </p>
               <p>Good traffic is lost too.{isSent ? " Your own routers get the route as well." : ""}</p>
               <p className="text-muted-foreground">{isSent ? "prefixd sends the route to your edge routers. It cannot see whether a provider drops anything." : "prefixd cannot see whether a router drops anything."}</p>
