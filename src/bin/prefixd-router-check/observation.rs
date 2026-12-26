@@ -3,14 +3,16 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use roxmltree::Node;
 
-use super::netconf::{BASE, JUNOS, Reply, Session, reply};
-use super::{Check, Config, State};
+use super::netconf::{BASE, JUNOS, Reply, Session, reply, reply_in};
+use super::{Check, Config, Fault, State};
 
 const ROUTING: &str = "http://xml.juniper.net/junos/25.4R0/junos-routing";
 const FILTER: &str = "http://xml.juniper.net/junos/25.4R0/junos-filter";
 const BAD: &str = "incomplete_evidence";
-const TABLES: [&str; 2] = ["inetflow.0", "inet6flow.0"];
-const FILTERS: [&str; 2] = ["__flowspec_default_inet__", "__flowspec_default_inet6__"];
+pub(super) const RIGHTS: &str = "<get-authorization-information/>";
+pub(super) const SOFTWARE: &str = "<get-software-information/>";
+pub(super) const TABLES: [&str; 2] = ["inetflow.0", "inet6flow.0"];
+pub(super) const FILTERS: [&str; 2] = ["__flowspec_default_inet__", "__flowspec_default_inet6__"];
 const READS: [&str; 8] = [
     "<get-instance-information><extensive/></get-instance-information>",
     "<get-firewall-information/>",
@@ -22,37 +24,52 @@ const READS: [&str; 8] = [
     "<get-firewall-filter-information><filtername>__flowspec_default_inet6__</filtername></get-firewall-filter-information>",
 ];
 
-type Tag<'a> = Node<'a, 'a>;
-fn require(ok: bool) -> Check<()> {
-    ok.then_some(()).ok_or(BAD)
+pub(super) type Tag<'a> = Node<'a, 'a>;
+pub(super) fn require(ok: bool) -> Check<()> {
+    ok.then_some(()).ok_or(BAD.into())
 }
-fn one<T>(mut items: impl Iterator<Item = T>) -> Check<T> {
+// Name the element behind a failure, unless a deeper one is already named.
+fn at<T>(element: &'static str, result: Check<T>) -> Check<T> {
+    result.map_err(|fault| match fault.element {
+        "" => Fault { element, ..fault },
+        _ => fault,
+    })
+}
+pub(super) fn one<T>(mut items: impl Iterator<Item = T>) -> Check<T> {
     let item = items.next().ok_or(BAD)?;
     require(items.next().is_none())?;
     Ok(item)
 }
-fn child<'a>(n: Tag<'a>, name: &str) -> Check<Tag<'a>> {
-    one(n.children().filter(|c| c.has_tag_name(name)))
+pub(super) fn child<'a>(n: Tag<'a>, name: &'static str) -> Check<Tag<'a>> {
+    at(name, one(n.children().filter(|c| c.has_tag_name(name))))
 }
-fn text<'a>(n: Tag<'a>, name: &str) -> Check<&'a str> {
-    let value = one(child(n, name)?.children())?;
-    value
+pub(super) fn text<'a>(n: Tag<'a>, name: &'static str) -> Check<&'a str> {
+    let value = at(name, one(child(n, name)?.children()))?;
+    let trimmed = value
         .text()
         .map(str::trim)
-        .filter(|s| value.is_text() && !s.is_empty())
-        .ok_or(BAD)
+        .filter(|s| value.is_text() && !s.is_empty());
+    at(name, trimmed.ok_or(BAD.into()))
 }
-fn number(n: Tag<'_>, name: &str) -> Check<usize> {
-    text(n, name)?.parse().map_err(|_| BAD)
+pub(super) fn number(n: Tag<'_>, name: &'static str) -> Check<usize> {
+    at(name, text(n, name)?.parse().map_err(|_| BAD.into()))
 }
-fn named<'a>(n: Tag<'a>, tag: &str, field: &str, value: &str) -> Check<Tag<'a>> {
-    one(n
-        .children()
-        .filter(|c| c.has_tag_name(tag) && text(*c, field) == Ok(value)))
+pub(super) fn named<'a>(
+    n: Tag<'a>,
+    tag: &'static str,
+    field: &'static str,
+    value: &str,
+) -> Check<Tag<'a>> {
+    at(
+        tag,
+        one(n
+            .children()
+            .filter(|c| c.has_tag_name(tag) && text(*c, field) == Ok(value))),
+    )
 }
 
-pub(super) fn authorize(info: &Reply) -> Check<()> {
-    reply(info, BASE, "authorization-information", |root| {
+pub(super) fn authorize(info: &Reply, junos: &str) -> Check<()> {
+    reply_in(info, [junos, BASE], "authorization-information", |root| {
         let entry = child(
             child(root, "user-permission-list")?,
             "user-permission-entry",
@@ -73,7 +90,7 @@ pub(super) fn authorize(info: &Reply) -> Check<()> {
 pub(super) fn version(info: &Reply) -> Check<()> {
     reply(info, BASE, "software-information", |n| {
         if text(n, "product-model")? != "vmx" || text(n, "junos-version")? != "25.4R1.12" {
-            return Err("unqualified_build");
+            return Err("unqualified_build".into());
         }
         Ok(())
     })
@@ -82,20 +99,27 @@ pub(super) fn version(info: &Reply) -> Check<()> {
 #[derive(PartialEq, Debug)]
 pub(super) struct Epoch {
     boot: [u64; 3],
-    endpoints: [String; 2],
-    peer_id: Ipv4Addr,
-    flaps: usize,
+    peer: Peer,
     counts: [[usize; 2]; 2],
+}
+
+/// The router's session with the speaker. Two equal ones around a read show
+/// that the session stayed up and that its counts did not move.
+#[derive(PartialEq, Debug)]
+pub(super) struct Peer {
+    endpoints: [String; 2],
+    pub id: Ipv4Addr,
+    flaps: usize,
+    /// Received and active routes of each family.
+    pub counts: [Check<[usize; 2]>; 2],
 }
 
 pub(super) fn epoch(clock: &Reply, bgp: &Reply, cfg: &Config) -> Check<Epoch> {
     let boot = reply(clock, JUNOS, "system-uptime-information", |n| {
         let stamp = |k| {
-            child(child(n, k)?, "date-time")?
-                .attribute((JUNOS, "seconds"))
-                .ok_or(BAD)?
-                .parse()
-                .map_err(|_| BAD)
+            let time = child(child(n, k)?, "date-time")?;
+            let seconds = time.attribute((JUNOS, "seconds")).ok_or(BAD)?;
+            Check::Ok(seconds.parse().map_err(|_| BAD)?)
         };
         Ok([
             stamp("system-booted-time")?,
@@ -103,7 +127,17 @@ pub(super) fn epoch(clock: &Reply, bgp: &Reply, cfg: &Config) -> Check<Epoch> {
             stamp("last-configured-time")?,
         ])
     })?;
-    reply(bgp, ROUTING, "bgp-information", |root| {
+    let peer = peer(bgp, [JUNOS, ROUTING], cfg).map_err(|fault| match fault.code {
+        "session_down" | "not_covered" => "peer_unavailable".into(),
+        _ => fault,
+    })?;
+    let count = |i: usize| peer.counts[i].map_err(|_| Fault::from(BAD));
+    let counts = [count(0)?, count(1)?];
+    Ok(Epoch { boot, peer, counts })
+}
+
+pub(super) fn peer(bgp: &Reply, spaces: [&str; 2], cfg: &Config) -> Check<Peer> {
+    reply_in(bgp, spaces, "bgp-information", |root| {
         let address = |s: &str| {
             let (host, port) = s.split_once('+')?;
             port.parse::<std::num::NonZeroU16>().ok()?;
@@ -113,42 +147,48 @@ pub(super) fn epoch(clock: &Reply, bgp: &Reply, cfg: &Config) -> Check<Epoch> {
             n.has_tag_name("bgp-peer")
                 && text(*n, "peer-address").ok().and_then(address) == Some(cfg.peer)
         }))
-        .map_err(|_| "peer_unavailable")?;
-        if text(p, "peer-state")? != "Established"
-            || address(text(p, "local-address")?) != Some(cfg.local)
+        .map_err(|_| "session_down")?;
+        if text(p, "peer-state")? != "Established" {
+            return Err("session_down".into());
+        }
+        if address(text(p, "local-address")?) != Some(cfg.local)
             || text(p, "peer-cfg-rti")? != "master"
             || text(p, "peer-fwd-rti")? != "master"
             || text(p, "peer-type")? != "External"
         {
-            return Err("peer_unavailable");
+            return Err("not_covered".into());
         }
-        let mut counts = [[0; 2]; 2];
-        for (i, family) in ["inet-flow", "inet6-flow"].iter().enumerate() {
-            for field in ["nlri-type-session", "peer-end-of-rib-received"] {
-                require(text(p, field)?.split_whitespace().any(|s| s == *family))?;
+        let counts = |i: usize, family: &str| {
+            for (field, missing) in [
+                ("nlri-type-session", "not_negotiated"),
+                ("peer-end-of-rib-received", "loading"),
+            ] {
+                let named = text(p, field).is_ok_and(|t| t.split_whitespace().any(|s| s == family));
+                at(field, named.then_some(()).ok_or(missing.into()))?;
             }
             let rib = named(p, "bgp-rib", "name", TABLES[i])?;
-            require(text(rib, "bgp-rib-state")? == "BGP restart is complete")?;
-            counts[i] = [
+            if text(rib, "bgp-rib-state")? != "BGP restart is complete" {
+                return Err("loading".into());
+            }
+            Ok([
                 number(rib, "received-prefix-count")?,
                 number(rib, "active-prefix-count")?,
-            ];
-        }
-        Ok(Epoch {
-            boot,
+            ])
+        };
+        Ok(Peer {
             endpoints: [
                 text(p, "peer-address")?.into(),
                 text(p, "local-address")?.into(),
             ],
-            peer_id: text(p, "peer-id")?.parse().map_err(|_| BAD)?,
+            id: text(p, "peer-id")?.parse().map_err(|_| BAD)?,
             flaps: number(p, "flap-count")?,
-            counts,
+            counts: [counts(0, "inet-flow"), counts(1, "inet6-flow")],
         })
     })
 }
 
 #[derive(Debug, PartialEq)]
-enum Programming {
+pub(super) enum Programming {
     Settled,
     QueuedAdd,
     QueuedChange,
@@ -195,6 +235,16 @@ fn selector(s: &str, family: usize) -> Check<Selector> {
     };
     let ip: IpAddr = addr.parse().map_err(|_| BAD)?;
     require(ip.is_ipv6() == (family == 1) && ip.to_string() == addr)?;
+    let (protocol, port) = terms(rest, family)?;
+    Ok(Selector {
+        host: ip,
+        protocol,
+        port,
+    })
+}
+
+// The part of a match after the source, in the spellings that were captured.
+pub(super) fn terms(rest: &str, family: usize) -> Check<(Option<u8>, Option<u16>)> {
     let (proto, port) = match rest.split_once(",dstport=") {
         Some((proto, raw)) => {
             let port = raw.parse::<u16>().map_err(|_| BAD)?;
@@ -209,22 +259,23 @@ fn selector(s: &str, family: usize) -> Check<Selector> {
         ",proto=58" if family == 1 && port.is_none() => Some(58),
         ",proto=6" => Some(6),
         ",proto=17" => Some(17),
-        _ => return Err(BAD),
+        _ => return Err(BAD.into()),
     };
-    Ok(Selector {
-        host: ip,
-        protocol,
-        port,
-    })
+    Ok((protocol, port))
+}
+
+/// Whether one path is from the speaker. The gateway identifies the transport
+/// peer. Its BGP identifier can be a different address, including on an IPv6
+/// FlowSpec path.
+pub(super) fn from_peer(path: Tag<'_>, peer: IpAddr, id: Ipv4Addr) -> Check<bool> {
+    Ok(text(path, "gateway")?.parse() == Ok(peer) && text(path, "peer-id")?.parse() == Ok(id))
 }
 
 fn route(rt: Tag<'_>, peer: IpAddr, peer_id: Ipv4Addr) -> Check<Route> {
     let path = child(rt, "rt-entry")?;
     require(number(rt, "rt-entry-count")? == 1 && text(path, "protocol-name")? == "BGP")?;
-    // The gateway identifies the transport peer. Its BGP identifier can
-    // be a different address, including on an IPv6 FlowSpec path.
-    if text(path, "gateway")?.parse() != Ok(peer) || text(path, "peer-id")?.parse() != Ok(peer_id) {
-        return Err("ambiguous_origin");
+    if !from_peer(path, peer, peer_id)? {
+        return Err("ambiguous_origin".into());
     }
     let communities = child(path, "communities")?;
     require(communities.children().filter(Node::is_element).count() == 1)?;
@@ -234,9 +285,17 @@ fn route(rt: Tag<'_>, peer: IpAddr, peer_id: Ipv4Addr) -> Check<Route> {
         "traffic-rate:0:125000" => (Some(1), "rate-limit 1000kbps,count"),
         "traffic-rate:0:625000" => (Some(5), "rate-limit 5000kbps,count"),
         "traffic-rate:0:1250000" => (Some(10), "rate-limit 10000kbps,count"),
-        _ => return Err(BAD),
+        _ => return Err(BAD.into()),
     };
-    let term = text(rt, "rt-prefix-length")?;
+    Ok(Route {
+        state: programming(rt, path, kernel_line(rt)?, action)?,
+        term: text(rt, "rt-prefix-length")?.into(),
+        police_mbps,
+    })
+}
+
+/// What the kernel table holds for a route.
+pub(super) fn kernel_line<'a>(rt: Tag<'a>) -> Check<Option<&'a str>> {
     let tsi = rt.children().filter(|n| n.has_tag_name("tsi"));
     require(
         tsi.clone()
@@ -244,23 +303,33 @@ fn route(rt: Tag<'_>, peer: IpAddr, peer_id: Ipv4Addr) -> Check<Route> {
     )?;
     // A route that is advertised again carries another block about that. Only
     // the block about the kernel table says what is programmed.
-    let mut programming = tsi
+    let mut lines = tsi
         .filter_map(|n| n.text())
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.starts_with("Page "));
-    let krt = programming.next();
-    require(programming.next().is_none())?;
+    let line = lines.next();
+    at("tsi", require(lines.next().is_none()))?;
+    Ok(line)
+}
+
+pub(super) fn programming(
+    rt: Tag<'_>,
+    path: Tag<'_>,
+    krt: Option<&str>,
+    action: &str,
+) -> Check<Programming> {
+    let term = text(rt, "rt-prefix-length")?;
     let active = path
         .children()
         .filter(|n| n.has_tag_name("current-active"))
         .count();
-    let state = if text(path, "rt-entry-state")?.starts_with("Hidden ") {
+    if text(path, "rt-entry-state")?.starts_with("Hidden ") {
         require(
             active == 0
                 && krt.is_none()
                 && text(path, "hidden-reason")? == "Rejected by import policy",
         )?;
-        Programming::Refused
+        Ok(Programming::Refused)
     } else {
         require(
             active == 1
@@ -269,24 +338,19 @@ fn route(rt: Tag<'_>, peer: IpAddr, peer_id: Ipv4Addr) -> Check<Route> {
                 && !path.children().any(|n| n.has_tag_name("hidden-reason")),
         )?;
         match krt {
-            Some("KRT queued (pending) add") => Programming::QueuedAdd,
-            Some("KRT queued (pending) change") => Programming::QueuedChange,
+            Some("KRT queued (pending) add") => Ok(Programming::QueuedAdd),
+            Some("KRT queued (pending) change") => Ok(Programming::QueuedChange),
             Some(line)
                 if line.strip_prefix("KRT in dfwd;\nAction(s): ") == Some(action)
                     && term
                         .strip_prefix("term:")
                         .is_some_and(|t| t.parse::<u32>().is_ok()) =>
             {
-                Programming::Settled
+                Ok(Programming::Settled)
             }
-            _ => return Err("inconsistent_programming"),
+            _ => Err("inconsistent_programming".into()),
         }
-    };
-    Ok(Route {
-        state,
-        term: term.into(),
-        police_mbps,
-    })
+    }
 }
 
 fn routes(
@@ -359,7 +423,7 @@ fn filter(wire: &Reply, family: usize, targeted: bool) -> Check<Entries> {
                         "1M" => 1,
                         "5M" => 5,
                         "10M" => 10,
-                        _ => return Err(BAD),
+                        _ => return Err(BAD.into()),
                     };
                     require(
                         entries
@@ -400,8 +464,8 @@ pub(super) fn sample(data: &[Reply], guard: &Epoch, cfg: &Config) -> Snapshot {
             )
         })?;
         let start = 2 + 3 * i;
-        let paths = routes(&data[start], i, counts, false, cfg.peer, guard.peer_id)?;
-        let hidden = routes(&data[start + 1], i, counts, true, cfg.peer, guard.peer_id)?;
+        let paths = routes(&data[start], i, counts, false, cfg.peer, guard.peer.id)?;
+        let hidden = routes(&data[start + 1], i, counts, true, cfg.peer, guard.peer.id)?;
         require(
             paths
                 .iter()
@@ -439,7 +503,7 @@ impl Snapshot {
     pub(super) fn lookup(&self, key: Selector) -> (State, &'static str) {
         let f = match &self.0[key.family()] {
             Ok(f) => f,
-            Err(reason) => return (State::Unknown, reason),
+            Err(fault) => return (State::Unknown, fault.code),
         };
         // Only two less-specific forms are admitted. Neither term numbers nor
         // counter order establish which action a packet would encounter first.
@@ -494,13 +558,13 @@ async fn guard(s: &mut Session, cfg: &Config) -> Check<Epoch> {
 }
 
 pub async fn observe(s: &mut Session, cfg: &Config) -> Check<Snapshot> {
-    if authorize(&s.read("<get-authorization-information/>").await?).is_err() {
+    if authorize(&s.read(RIGHTS).await?, JUNOS).is_err() {
         eprintln!(
             "Warning: login may have more than read access or lacks the qualified restrictions."
         );
-        return Err("unverified_permissions");
+        return Err("unverified_permissions".into());
     }
-    version(&s.read("<get-software-information/>").await?)?;
+    version(&s.read(SOFTWARE).await?)?;
     let initial = guard(s, cfg).await?;
     let mut previous = None;
     for _ in 0..2 {
@@ -510,9 +574,9 @@ pub async fn observe(s: &mut Session, cfg: &Config) -> Check<Snapshot> {
         }
         let current = sample(&data, &initial, cfg);
         if guard(s, cfg).await? != initial || previous.as_ref().is_some_and(|p| p != &current) {
-            return Err("observation_changed");
+            return Err("observation_changed".into());
         }
         previous = Some(current);
     }
-    previous.ok_or(BAD)
+    previous.ok_or(BAD.into())
 }

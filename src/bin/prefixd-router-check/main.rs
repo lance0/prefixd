@@ -1,10 +1,13 @@
-//! A one-shot router observation. The reader never connects to the controller.
+//! Reads routers once or, with `--watch`, again and again. The reader never
+//! connects to the controller.
 mod netconf;
 mod observation;
 #[path = "../shared/router_rules.rs"]
 mod router_rules;
+mod table;
 #[cfg(test)]
 mod tests;
+mod watch;
 
 use std::{io::Read, net::IpAddr, path::PathBuf, process::ExitCode, time::Duration};
 
@@ -20,14 +23,27 @@ use tokio::time::timeout;
 #[derive(Parser)]
 struct Args {
     /// Router and SSH settings (JSON).
-    #[arg(long)]
-    config: PathBuf,
+    #[arg(long, required_unless_present = "watch")]
+    config: Option<PathBuf>,
     /// JSON rule file (1 to 512) or - for prefixdctl mitigations list --router-check.
-    #[arg(long)]
-    rules: PathBuf,
+    #[arg(long, required_unless_present = "watch")]
+    rules: Option<PathBuf>,
     #[arg(long)]
     json: bool,
+    /// Keep reading every router in --config-dir and write its report to --out-dir.
+    #[arg(long, requires_all = ["config_dir", "out_dir"], conflicts_with_all = ["config", "rules", "json"])]
+    watch: bool,
+    /// Folder with one settings file per router (NAME.json).
+    #[arg(long, requires = "watch")]
+    config_dir: Option<PathBuf>,
+    /// Folder for reports only. The reader empties it when it starts.
+    #[arg(long, requires = "watch")]
+    out_dir: Option<PathBuf>,
 }
+
+/// Longest time to connect, and to read everything.
+const CONNECT: Duration = Duration::from_secs(10);
+const READ: Duration = Duration::from_secs(20);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,14 +54,30 @@ struct Config {
     known_hosts: String,
     peer: IpAddr,
     local: IpAddr,
-    profile: String,
+    /// Only for the one-shot check, which knows one build.
+    profile: Option<String>,
+    /// Only for `--watch`: the shortest time between two reads.
+    min_wait_seconds: Option<u64>,
 }
 
 impl Config {
     fn valid(&self) -> bool {
+        self.profile.as_deref() == Some("vjunos-router-25.4R1.12")
+            && self.min_wait_seconds.is_none()
+            && self.usable()
+    }
+
+    fn valid_to_watch(&self) -> bool {
+        self.profile.is_none()
+            && self
+                .min_wait_seconds
+                .is_none_or(|s| watch::WAIT.contains(&s))
+            && self.usable()
+    }
+
+    fn usable(&self) -> bool {
         let safe = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
-        self.profile == "vjunos-router-25.4R1.12"
-            && self.peer != self.local
+        self.peer != self.local
             && self.peer.is_ipv4()
             && self.local.is_ipv4()
             && !self.user.is_empty()
@@ -109,7 +141,28 @@ struct Row {
     reason: &'static str,
 }
 
-type Check<T> = Result<T, &'static str>;
+/// Why a read failed: a fixed code and, where known, the element that was
+/// missing or wrong. It never holds a value the router sent.
+#[derive(Clone, Copy, Debug)]
+struct Fault {
+    code: &'static str,
+    element: &'static str,
+}
+
+impl From<&'static str> for Fault {
+    fn from(code: &'static str) -> Self {
+        Self { code, element: "" }
+    }
+}
+
+// The one-shot check compares two reads by their code alone.
+impl PartialEq for Fault {
+    fn eq(&self, other: &Self) -> bool {
+        self.code == other.code
+    }
+}
+
+type Check<T> = Result<T, Fault>;
 
 fn input<T: serde::de::DeserializeOwned>(path: PathBuf) -> Option<T> {
     decode(std::fs::File::open(path).ok()?)
@@ -137,7 +190,7 @@ fn verdicts(
         let (state, reason) = match (request, result) {
             _ if rule.is_some_and(|r| r.expires_at <= checked_at) => (State::Unknown, "expired"),
             (None, _) => (State::Unsupported, "outside_profile"),
-            (_, Err(reason)) => (State::Unknown, *reason),
+            (_, Err(fault)) => (State::Unknown, fault.code),
             (Some(key), Ok(snapshot)) => snapshot.lookup(key),
         };
         code = code.max(match state {
@@ -176,7 +229,7 @@ fn report(
                     Ok([discard, police]) => {
                         eprintln!("IPv{version} skipped: discard={discard} police={police}")
                     }
-                    Err(reason) => eprintln!("IPv{version} skipped: unknown ({reason})"),
+                    Err(fault) => eprintln!("IPv{version} skipped: unknown ({})", fault.code),
                 }
             }
         }
@@ -214,28 +267,41 @@ async fn main() -> ExitCode {
         Err(e) if !e.use_stderr() => e.exit(),
         Err(_) => {
             eprintln!("Usage: prefixd-router-check --config FILE --rules FILE [--json]");
+            eprintln!("       prefixd-router-check --watch --config-dir DIR --out-dir DIR");
             return ExitCode::from(3);
         }
     };
-    exit_code(check(args).await)
+    match (&args.config_dir, &args.out_dir) {
+        (Some(config), Some(out)) => match watch::watch(config, out).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(problem) => {
+                eprintln!("{problem}");
+                ExitCode::from(3)
+            }
+        },
+        _ => exit_code(check(args).await),
+    }
 }
 
 fn exit_code(result: Check<ExitCode>) -> ExitCode {
     match result {
         Ok(code) => code,
-        Err(reason) => {
-            eprintln!("{reason}");
+        Err(fault) => {
+            eprintln!("{}", fault.code);
             ExitCode::from(3)
         }
     }
 }
 
 async fn check(args: Args) -> Check<ExitCode> {
-    let cfg = input::<Config>(args.config)
+    let (Some(config), Some(rules)) = (args.config, args.rules) else {
+        return Err("Invalid configuration".into());
+    };
+    let cfg = input::<Config>(config)
         .filter(Config::valid)
         .ok_or("Invalid configuration")?;
     let live: Option<LiveRules> =
-        if args.rules.as_os_str() == "-" {
+        if rules.as_os_str() == "-" {
             Some(decode(std::io::stdin().lock()).ok_or(
                 "Expected a live rule list from prefixdctl mitigations list --router-check",
             )?)
@@ -252,7 +318,7 @@ async fn check(args: Args) -> Check<ExitCode> {
             prefixd::time::rfc3339(list.listed_at)
         );
         if list.rules.is_empty() {
-            return Err("no live rules to check");
+            return Err("no live rules to check".into());
         }
         list.rules
             .iter()
@@ -266,7 +332,7 @@ async fn check(args: Args) -> Check<ExitCode> {
             })
             .collect()
     } else {
-        input::<Vec<Rule>>(args.rules)
+        input::<Vec<Rule>>(rules)
             .filter(|r| (1..=512).contains(&r.len()))
             .ok_or("Invalid rule file")?
             .iter()
@@ -283,12 +349,12 @@ async fn check(args: Args) -> Check<ExitCode> {
         return report(
             &requests,
             Some(list),
-            &Err("outside_profile"),
+            &Err("outside_profile".into()),
             [received, Timestamp::now()],
             emit,
         );
     }
-    let mut connection = timeout(Duration::from_secs(10), netconf::Session::connect(&cfg))
+    let mut connection = timeout(CONNECT, netconf::Session::connect(&cfg))
         .await
         .ok()
         .and_then(Result::ok)
@@ -297,12 +363,9 @@ async fn check(args: Args) -> Check<ExitCode> {
     if let Some(list) = &live {
         list.check_time(started)?;
     }
-    let result = timeout(
-        Duration::from_secs(20),
-        observation::observe(&mut connection, &cfg),
-    )
-    .await
-    .unwrap_or(Err("timeout"));
+    let result = timeout(READ, observation::observe(&mut connection, &cfg))
+        .await
+        .unwrap_or(Err("timeout".into()));
     report(
         &requests,
         live.as_ref(),

@@ -1,15 +1,15 @@
-use super::netconf::{Reply, frame};
+use super::netconf::{JUNOS, Reply, frame};
 use super::observation::{authorize, epoch, sample, version};
 use super::*;
 
 // Trimmed NETCONF replies from the Junos qualification runs. Standalone
 // replays use message-id 1. No credentials or unrelated filter data.
-fn fixture(name: &str) -> Reply {
+pub fn fixture(name: &str) -> Reply {
     let bytes = std::fs::read_to_string(format!("tests/fixtures/junos/{name}.xml")).unwrap();
     Reply { bytes, id: 1 }
 }
 
-fn config() -> Config {
+pub fn config() -> Config {
     serde_json::from_str(r#"{"router":"192.0.2.1","peer":"198.51.100.10","local":"198.51.100.9","user":"observer","key":"/key","known_hosts":"/pins","profile":"vjunos-router-25.4R1.12"}"#).unwrap()
 }
 
@@ -566,9 +566,9 @@ fn session_build_and_grant_are_required() {
         .replace("<junos-version>25.4R1.12", "<junos-version>26.1");
     assert!(version(&info).is_err());
     let mut auth = fixture("auth");
-    authorize(&auth).unwrap();
+    authorize(&auth, JUNOS).unwrap();
     auth.bytes = auth.bytes.replace(">view<", ">all<");
-    assert!(authorize(&auth).is_err());
+    assert!(authorize(&auth, JUNOS).is_err());
 }
 
 #[tokio::test]
@@ -582,11 +582,14 @@ async fn cutoff_and_resource_limits() {
     );
     for name in ["cutoff", "mid-cutoff"] {
         let b = std::fs::read(format!("tests/fixtures/junos/{name}.txt")).unwrap();
-        assert_eq!(frame(&mut b.as_slice()).await, Err("incomplete_read"));
+        assert_eq!(
+            frame(&mut b.as_slice()).await,
+            Err("incomplete_read".into())
+        );
     }
     assert_eq!(
         frame(&mut vec![b'x'; 4 * 1024 * 1024 + 1].as_slice()).await,
-        Err("size_limit")
+        Err("size_limit".into())
     );
     for (tag, n) in [("x", 35), ("rt", 4097), ("policer", 4097)] {
         let body = if tag == "x" {
@@ -601,7 +604,23 @@ async fn cutoff_and_resource_limits() {
         );
         // Fail at the offending opening tag even if the server never
         // sends the frame terminator.
-        assert_eq!(frame(&mut info.bytes.as_bytes()).await, Err("xml_limit"));
+        assert_eq!(
+            frame(&mut info.bytes.as_bytes()).await,
+            Err("xml_limit".into())
+        );
+    }
+    // One XML declaration may come first, after the line break of the last reply.
+    let declared = format!(
+        "\n<?xml version=\"1.0\"?>{}]]>]]>",
+        fixture("software").bytes
+    );
+    let bytes = frame(&mut declared.as_bytes()).await.unwrap();
+    version(&Reply { bytes, id: 1 }).unwrap();
+    for bad in ["<a/><?xml version=\"1.0\"?>]]>]]>", "<?other?><a/>]]>]]>"] {
+        assert_eq!(
+            frame(&mut bad.as_bytes()).await,
+            Err("invalid_reply".into())
+        );
     }
     let mut info = fixture("software");
     info.bytes
