@@ -155,9 +155,9 @@ If the write fails, the controller exits. The row counts if it differs from the 
 the copy. If the table is missing at the old schema, the new version was
 never ready. If it is missing at a newer schema or cannot be read, the command does not go
 back. Before this row, a controller writes only what the old version also writes from the
-same files at its next start: configured safelist entries, the speaker target and
-missing origin labels. This is the only loss, and the reason why no list of "work" is
-needed.
+same files at its next start: configured safelist entries, the end of open attacks they
+cover, the speaker target, and missing origin labels with their audit entry. This is the
+only loss, and the reason why no list of "work" is needed.
 
 **Failed** means: the container exited twice, or there is no progress for 60 seconds. A
 higher schema version or a working migration session is progress. Three minutes after the
