@@ -886,7 +886,7 @@ impl ReconciliationLoop {
     }
 
     /// The tick between two passes, for tests elsewhere.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-utils"))]
     pub(crate) async fn expiry_tick(&self) -> anyhow::Result<()> {
         let tick = self.expire_due_now(&mut HashSet::new()).await?;
         tick.failure.map_or(Ok(()), Err)

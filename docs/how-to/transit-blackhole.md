@@ -166,11 +166,11 @@ Real providers and other routers were not tested.
 ### Graceful Restart on or off
 
 rustbgpd turns Graceful Restart on for a neighbor unless you set
-`graceful_restart = false`. Its restart time is `gr_restart_time`, 120 seconds by default.
+`graceful_restart = false`, as the shipped example file does. Its restart time is `gr_restart_time`, 120 seconds by default.
 
 | | Graceful Restart on | Off, or a short `gr_restart_time` |
 | --- | --- | --- |
-| The connection to the edge router breaks | An address that you unblock stays blocked for up to the hold time plus the restart time: 30 + 120 = 150 seconds with the default values | It stays blocked for up to the hold time, plus the short restart time if there is one |
+| The connection to the edge router breaks | An address that you unblock stays blocked for up to the hold time plus the restart time: for example 30 + 120 = 150 seconds | It stays blocked for up to the hold time, plus the short restart time if there is one |
 | rustbgpd restarts | The edge router keeps blackholes and FlowSpec rules meanwhile | The edge router drops **all** blackholes and FlowSpec rules of this session until rustbgpd is back and prefixd has added them again. The attack comes through in that time |
 
 Choose what hurts more: an address that stays offline for two minutes longer, or no

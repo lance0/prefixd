@@ -395,6 +395,15 @@ mod tests {
             other.row.as_mut().unwrap().local = local;
             assert_eq!(seen(&other), Path::Unknown(cause));
         }
+        for (status, cause) in [
+            (ExportObservation::NotObserved, Cause::NotChecked),
+            (ExportObservation::NoLocalRoute, Cause::RouteMissing),
+            (ExportObservation::Error, Cause::ReadFailed),
+        ] {
+            let mut other = good.clone();
+            other.status = status;
+            assert_eq!(seen(&other), Path::Unknown(cause), "{status:?}");
+        }
     }
 
     /// The store keeps the rows of a failed read, but not as an answer.
