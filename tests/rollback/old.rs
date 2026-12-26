@@ -408,66 +408,11 @@ struct OldProcess {
     _config: tempfile::TempDir,
 }
 
-#[derive(Debug)]
-enum OldStartup {
-    Started,
-    Exited(Option<std::process::ExitStatus>),
-    TimedOut,
-}
-
 impl OldProcess {
     async fn start(database_url: &str) -> Self {
-        for attempt in 1..=5 {
-            let port = free_port();
-            let config = tempfile::tempdir().expect("temp config directory");
-            write_config(config.path(), port);
-            let mut process = Self::spawn(database_url, port, config);
-            let mut receiver = process.log_rx.clone();
-            let outcome = tokio::time::timeout(Duration::from_secs(20), async {
-                loop {
-                    if process
-                        .logs()
-                        .iter()
-                        .any(|line| line.contains("HTTP server starting"))
-                    {
-                        break OldStartup::Started;
-                    }
-                    if let Some(child) = process.child.as_mut()
-                        && let Ok(Some(status)) = child.try_wait()
-                    {
-                        break OldStartup::Exited(Some(status));
-                    }
-                    if receiver.changed().await.is_err() {
-                        break OldStartup::Exited(None);
-                    }
-                }
-            })
-            .await
-            .unwrap_or(OldStartup::TimedOut);
-            let reason = match &outcome {
-                OldStartup::Started => unreachable!(),
-                OldStartup::Exited(status) => format!("exited: {status:?}"),
-                OldStartup::TimedOut => "timed out".to_owned(),
-            };
-            match outcome {
-                OldStartup::Started => return process,
-                _ => {
-                    process.stop().await;
-                    let logs = process.logs_text();
-                    if logs.contains("Address already in use") && attempt < 5 {
-                        continue;
-                    }
-                    panic!(
-                        "v0.29.1 prefixd did not start on port {port} \
-                         (attempt {attempt}, {reason}):\n{logs}"
-                    );
-                }
-            }
-        }
-        unreachable!("the old controller start retried five times");
-    }
-
-    fn spawn(database_url: &str, port: u16, config: tempfile::TempDir) -> Self {
+        let port = free_port();
+        let config = tempfile::tempdir().expect("temp config directory");
+        write_config(config.path(), port);
         let mut command = Command::new(old_binary());
         command
             .arg("--config")

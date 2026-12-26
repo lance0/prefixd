@@ -161,25 +161,39 @@ impl Controller {
     }
 
     pub async fn wait_for(&mut self, deadline: Instant, what: &str, needle: &str) -> String {
+        self.wait_for_log(deadline, what, |text| {
+            text.lines()
+                .find(|line| line.contains(needle))
+                .map(str::to_owned)
+        })
+        .await
+    }
+
+    pub async fn address(&mut self, deadline: Instant) -> SocketAddr {
+        self.wait_for_log(deadline, "listener bind", parse_listener)
+            .await
+    }
+
+    async fn wait_for_log<T>(
+        &mut self,
+        deadline: Instant,
+        what: &str,
+        find: impl Fn(&str) -> Option<T>,
+    ) -> T {
         let mut version = self.log.version.subscribe();
         loop {
             let found = {
                 let text = self.log.text.lock().unwrap();
-                text.lines()
-                    .find(|line| line.contains(needle))
-                    .map(str::to_owned)
+                find(&text)
             };
-            if let Some(line) = found {
-                return line;
+            if let Some(value) = found {
+                return value;
             }
             let outcome = tokio::select! {
                 biased;
                 status = self.child.wait() => WatchOutcome::Exited(status.expect("wait for controller")),
                 _ = sleep_until(deadline) => WatchOutcome::TimedOut,
-                changed = version.changed() => {
-                    let _ = changed;
-                    WatchOutcome::Changed
-                }
+                _ = version.changed() => WatchOutcome::Changed,
             };
             match outcome {
                 WatchOutcome::Changed => {}
@@ -192,44 +206,6 @@ impl Controller {
                 }
                 WatchOutcome::TimedOut => {
                     panic!("controller timed out before {what}\n{}", self.output())
-                }
-            }
-        }
-    }
-
-    pub async fn address(&mut self, deadline: Instant) -> SocketAddr {
-        let mut version = self.log.version.subscribe();
-        loop {
-            let found = {
-                let text = self.log.text.lock().unwrap();
-                parse_listener(&text)
-            };
-            if let Some(address) = found {
-                return address;
-            }
-            let outcome = tokio::select! {
-                biased;
-                status = self.child.wait() => WatchOutcome::Exited(status.expect("wait for controller")),
-                _ = sleep_until(deadline) => WatchOutcome::TimedOut,
-                changed = version.changed() => {
-                    let _ = changed;
-                    WatchOutcome::Changed
-                }
-            };
-            match outcome {
-                WatchOutcome::Changed => {}
-                WatchOutcome::Exited(status) => {
-                    self.drain().await;
-                    panic!(
-                        "controller exited before listener bind: {status}\n{}",
-                        self.output()
-                    );
-                }
-                WatchOutcome::TimedOut => {
-                    panic!(
-                        "controller timed out before listener bind\n{}",
-                        self.output()
-                    )
                 }
             }
         }
