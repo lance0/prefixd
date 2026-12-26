@@ -999,6 +999,24 @@ describe("bulk withdrawal confirmation", { timeout: 10_000 }, () => {
     await waitFor(() => expect(trigger).toHaveFocus())
   })
 
+  it.each([
+    ["all", [], "A new report can add a rule for these addresses again. To prevent that, an admin can first protect the addresses or pause automation."],
+    ["some", ["203.0.113.10/32"], "A new report can add a rule for some of these addresses again."],
+    ["none", ["203.0.113.0/24"], null],
+  ])("says that new reports can add rules again for %s of the addresses", async (_, prefixes, sentence) => {
+    const owned = targets.map((rule) => ({ ...rule, customer_id: "cust_a" }))
+    serveMitigations(owned, owned[0])
+    controller.route("GET", "/v1/health/detail", () => json({ status: "healthy", pop: "test-pop", bgp_sessions: {}, gobgp: { status: "connected" }, automation: { state: "active" } }))
+    controller.route("GET", "/v1/safelist", () => json(prefixes.map((prefix) => ({ prefix, reason: null, added_by: "alice", added_at: createdAt, expires_at: null }))))
+    await renderView("list")
+    const { dialog } = await openBulk(2)
+    await waitFor(() => expect(controller.calls("GET", "/v1/safelist")).not.toHaveLength(0))
+    await settle()
+
+    if (sentence) expect(dialog).toHaveTextContent(sentence)
+    else expect(dialog).not.toHaveTextContent("A new report")
+  })
+
   it("keeps the count visible and the confirm button reachable with a long target list", async () => {
     const many = Array.from({ length: 12 }, (_, index) =>
       makeTarget(`long-${index}`, `203.0.113.${30 + index}`)

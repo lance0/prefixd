@@ -14,12 +14,14 @@ import { detailsOrTitle } from "@/components/dashboard/details"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { useEvents } from "@/hooks/use-api"
+import { useEvents, useHealthDetail, useSafelist } from "@/hooks/use-api"
 import { formatRoutingScope, type Mitigation } from "@/lib/api"
 import { reportOf } from "@/lib/attacks"
 import { controllerNow } from "@/lib/controller-clock"
+import { parseNetwork } from "@/lib/destination"
 import { formatBps, formatPps } from "@/lib/format"
 import { durationWords, ruleWords, timeLeftWords } from "@/lib/rule-words"
+import { protectionOf } from "@/lib/safelist"
 
 interface WithdrawConfirmDialogProps {
   open: boolean
@@ -170,6 +172,33 @@ export function withdrawTitle(rule: Mitigation | null | undefined): string {
   return `Withdraw the rule for ${rule.victim_ip === "any" ? `traffic from ${rule.src_prefix}` : rule.victim_ip}?`
 }
 
+/**
+ * A withdrawal doesn't stop the next report, whoever added the rule: a new report gets what its playbook says
+ * (`admit_ban` in src/api/handlers.rs). It gets nothing during a pause, for a protected address or for one that no
+ * customer has, and says nothing about a rule without a destination. What can't be read now is not claimed.
+ */
+export function AddedAgain({ rules }: { rules: Mitigation[] }) {
+  const { data: health, error, isStale } = useHealthDetail()
+  const { data: safelist, isOld } = useSafelist()
+
+  if (!health || error || isStale || health.automation?.state !== "active" || !safelist || isOld) return null
+
+  const open = rules.filter((rule) => {
+    const network = parseNetwork(rule.dst_prefix || rule.victim_ip)
+
+    return network && rule.pop === health.pop && rule.customer_id !== null && protectionOf(safelist, network).kind !== "all"
+  })
+
+  if (open.length === 0) return null
+  const [these, protect] = rules.length > 1 ? ["these addresses", "the addresses"] : open[0].victim_ip.includes("/") ? ["this network", "the network"] : ["this address", "the address"]
+
+  return (
+    <p className="text-pretty">
+      A new report can add a rule for {open.length < rules.length ? "some of " : ""}{these} again. To prevent that, an admin can first protect {protect} or pause automation.
+    </p>
+  )
+}
+
 /** What stops when one rule is withdrawn, and what is not known about it. */
 export function WithdrawnRule({ rule }: { rule: Mitigation }) {
   const { data } = useEvents({ limit: 100 })
@@ -186,6 +215,7 @@ export function WithdrawnRule({ rule }: { rule: Mitigation }) {
           ? `The attack was last reported ${durationWords(now - Date.parse(report.ingested_at))} ago${size ? ` at ${size}` : ""}, so expect that traffic again.`
           : "If the attack goes on, expect that traffic again."}
       </p>
+      <AddedAgain rules={[rule]} />
       {rule.upstreams && rule.origin_mode !== "dry-run" ? <p>prefixd confirms the withdrawal only at its own speaker. An edge router or a provider can keep the route longer, so test the address itself.</p> : null}
       {rule.vpn_scope ? <p className="wrap-anywhere">{formatRoutingScope(rule.vpn_scope)}</p> : null}
       <p>
