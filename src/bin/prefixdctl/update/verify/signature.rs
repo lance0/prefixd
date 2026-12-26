@@ -87,13 +87,18 @@ async fn image(cmd: Command, step: Step<'_>) -> Result<Vec<u8>, CommandError> {
     if let Step::Version { offline } = step {
         let mut inspect = docker();
         inspect.args(["image", "inspect", "--format", "{{.Id}}", IMAGE]);
-        if !offline && capture(inspect).await.is_err() {
+        let cached = match offline {
+            true => Ok(Vec::new()),
+            false => capture(inspect).await,
+        };
+        if cached == Err(CommandError::Exited(1)) {
             eprintln!("cosign: pulling Docker image {IMAGE} (about 70 MB)");
             let mut pull = docker();
             pull.args(["pull", IMAGE]);
             super::capture_with(pull, std::time::Duration::from_secs(300), None).await?;
         } else {
             eprintln!("cosign: Docker {IMAGE}");
+            cached?;
         }
     }
     let cid = config.path().join("cid");
@@ -149,10 +154,10 @@ async fn image(cmd: Command, step: Step<'_>) -> Result<Vec<u8>, CommandError> {
                 "docker daemon",
                 "docker api",
                 "error response from daemon",
-                "docker: ",
             ]
             .iter()
             .any(|message| text.contains(message))
+            || text.lines().any(|line| line.starts_with("docker: "))
         {
             return Err(CommandError::Unavailable);
         }
@@ -259,7 +264,7 @@ async fn check_version(home: &Path, offline: bool) -> Result<Verifier, Failure> 
     let path = std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths)
             .map(|dir| dir.join(format!("cosign{}", std::env::consts::EXE_SUFFIX)))
-            .find(|file| !matches!(file.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+            .find(|file| file.symlink_metadata().is_ok())
     });
     let verifier = match path {
         Some(path) => {
@@ -533,7 +538,8 @@ esac
             .unwrap();
             fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
             let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .env("PATH", bin.path())
+                // An entry that is no folder is skipped, as the shell does.
+                .env("PATH", std::env::join_paths([&*exe, bin.path()]).unwrap())
                 .env(CHILD, "1")
                 .args(["offline_source_reuses_the_target_verifier", "--nocapture"])
                 .output()
