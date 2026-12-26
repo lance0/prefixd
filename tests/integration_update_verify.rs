@@ -84,6 +84,156 @@ fn rejects_non_increasing_versions_and_missing_signature_or_verifier() {
     );
 }
 
+#[cfg(unix)]
+mod verifier {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const IMAGE: &str = "ghcr.io/sigstore/cosign/cosign@sha256:7d08ec40d6f6fd9ced81a498c367ee6d4dd90d73218f58a791f78661bdbef769";
+
+    fn fake(dir: &Path, program: &str, version: &str, action: &str) {
+        let path = dir.join(program);
+        fs::write(
+            &path,
+            format!(
+                r#"#!/bin/sh
+echo "$*" >> "$0.log"
+[ -z "$PREFIXD_TOKEN$DATABASE_URL" ] || exit 99
+case " $* " in
+  *" version --json "*) echo '{{"gitVersion":"{version}"}}' ;;
+  *" initialize "*|*" verify-blob "*) {action} ;;
+  *) exit 125 ;;
+esac
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn run(cmd: &mut Command, dir: &Path, code: i32, source: &str) -> Value {
+        let result = cmd.env("PATH", dir).args(["-f", "json"]).output().unwrap();
+        let err = String::from_utf8(result.stderr).unwrap();
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(result.status.code(), Some(code), "{report} {err}");
+        assert!(err.contains(source), "{err} {report}");
+        assert!(!err.contains(SECRET) && !report.to_string().contains(SECRET));
+        report
+    }
+
+    #[test]
+    fn path_version_is_authoritative() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        fake(dir, "docker", "v3.1.6", "exit 0");
+        for (version, status) in [("v3.1.6", "verified"), ("v3.1.5", "not verified")] {
+            fake(dir, "cosign", version, "exit 0");
+            let r = run(&mut offline(Path::new(RELEASE)), dir, 8, "PATH");
+            assert_eq!(r["signature"], status);
+            assert!(!dir.join("docker.log").exists());
+        }
+    }
+
+    #[test]
+    fn offline_image_checks_version_and_restricts_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        fake(dir, "docker", "v3.1.5", "exit 0");
+        let check = || run(&mut offline(Path::new(RELEASE)), dir, 8, IMAGE);
+        assert_eq!(check()["signature"], "not verified");
+        fake(dir, "docker", "v3.1.6", "exit 0");
+        assert_eq!(check()["signature"], "verified"); // no independent tags
+        let log = fs::read_to_string(dir.join("docker.log")).unwrap();
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(lines.len(), 3, "{log}");
+        let user = format!(
+            "--user {}:{}",
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw()
+        );
+        for line in &lines {
+            for arg in [
+                "run --rm",
+                "--pull=never",
+                "--network none",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--read-only",
+                &user,
+                IMAGE,
+            ] {
+                assert!(line.contains(arg), "{arg}: {line}");
+            }
+            assert!(!line.contains("docker.sock") && !line.contains(RELEASE));
+            assert!(!line.contains(TRUST) && !line.contains(" -v "));
+        }
+        let blob = lines[2];
+        assert_eq!(blob.matches("--mount").count(), 1);
+        assert!(blob.contains(",readonly") && blob.contains("verify-blob"));
+        assert_eq!(blob.matches("--certificate-").count(), 7);
+        assert!(blob.contains("--trusted-root") && blob.contains("trusted_root.json"));
+    }
+
+    #[test]
+    fn online_only_initialization_has_network() {
+        let dir = tempfile::tempdir().unwrap();
+        fake(dir.path(), "docker", "v3.1.6", "exit 1");
+        let r = run(&mut verify("0.29.1"), dir.path(), 8, IMAGE);
+        assert!(r["reason"].as_str().unwrap().contains("trusted root"));
+        let log = fs::read_to_string(dir.path().join("docker.log")).unwrap();
+        let (version, init) = log.trim().split_once('\n').unwrap();
+        assert!(version.contains("--pull=missing") && version.contains("--network none"));
+        assert!(init.ends_with(" initialize") && !init.contains("--network none"));
+        assert!(init.contains("--mount") && !init.contains(",readonly"));
+    }
+
+    #[test]
+    fn docker_failures_are_not_refusals() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        for action in [
+            "exit 125",
+            "exit 126",
+            "exit 127",
+            "exit 137",
+            "kill -TERM $$",
+            "exit 1",
+        ] {
+            fake(dir, "docker", "v3.1.6", action);
+            let code = if action == "exit 1" { 7 } else { 8 };
+            let r = run(&mut offline(Path::new(RELEASE)), dir, code, IMAGE);
+            assert_eq!(r["signature"], "not verified");
+            assert_eq!(r["plan"], serde_json::json!([]));
+        }
+        fake(dir, "docker", "v3.1.6", "exit 0");
+        let path = dir.join("docker");
+        fs::write(&path, "#!/bin/sh\nexit 125\n").unwrap();
+        for cmd in [&mut offline(Path::new(RELEASE)), &mut verify("0.29.1")] {
+            let r = run(cmd, dir, 8, IMAGE);
+            assert!(r["reason"].as_str().unwrap().contains("docker pull"));
+        }
+    }
+
+    #[test]
+    #[ignore = "exercises the real 20-second command timeout"]
+    fn docker_timeout_removes_the_named_container() {
+        let dir = tempfile::tempdir().unwrap();
+        fake(dir.path(), "docker", "v3.1.6", "exec /bin/sleep 60");
+        let r = run(&mut offline(Path::new(RELEASE)), dir.path(), 8, IMAGE);
+        assert_eq!(r["signature"], "not verified");
+        let log = fs::read_to_string(dir.path().join("docker.log")).unwrap();
+        let line = log.lines().find(|l| l.contains("verify-blob")).unwrap();
+        let name = line
+            .split_once("--name ")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap();
+        assert!(log.lines().any(|l| l == format!("rm -f {name}")));
+    }
+}
+
 #[test]
 fn cannot_bootstrap_trust_from_a_release() {
     let dir = tempfile::tempdir().unwrap();

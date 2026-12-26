@@ -42,9 +42,9 @@ pub(crate) struct Args {
     /// Independent JSON object mapping release tags to full source commit IDs
     #[arg(long, requires = "bundle_dir")]
     tags: Option<PathBuf>,
-    /// Online only: the private home `cosign initialize` populated.
+    /// Online only: the checked verifier and its initialized trust directory.
     #[arg(skip)]
-    trust_home: Option<PathBuf>,
+    trust: Option<std::sync::Arc<signature::Trust>>,
 }
 
 #[derive(Serialize)]
@@ -121,6 +121,7 @@ impl Failure {
 // Never relay child output or stderr: even a diagnostic can include credentials.
 #[derive(Debug, PartialEq, Eq)]
 enum CommandError {
+    Missing,
     Unavailable,
     Output,
     TimedOut,
@@ -135,7 +136,10 @@ async fn capture(mut cmd: Command) -> Result<Vec<u8>, CommandError> {
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|_| CommandError::Unavailable)?;
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => CommandError::Missing,
+            _ => CommandError::Unavailable,
+        })?;
     let mut pipe = child
         .stdout
         .take()
@@ -214,8 +218,7 @@ struct Evidence {
     bundle: Vec<u8>,
     root: Option<Vec<u8>>,
     commit: Option<String>,
-    // Online: verify with this home's initialized trusted root.
-    home: Option<PathBuf>,
+    trust: Option<std::sync::Arc<signature::Trust>>,
 }
 
 impl Evidence {
@@ -238,11 +241,11 @@ impl Evidence {
                 bundle,
                 root: Some(root),
                 commit,
-                home: None,
+                trust: None,
             });
         }
-        let home = args
-            .trust_home
+        let trust = args
+            .trust
             .clone()
             .ok_or(Operational("Sigstore trust was not initialized"))?;
         let http = release_http()?;
@@ -266,7 +269,7 @@ impl Evidence {
             bundle,
             root: None,
             commit,
-            home: Some(home),
+            trust: Some(trust),
         })
     }
 }
@@ -333,11 +336,8 @@ async fn check(
     controller: &crate::Client,
 ) -> Result<(), Failure> {
     versions(args)?;
-    // Lives until the last verification, including the source release.
-    let mut trust = None;
     if args.bundle_dir.is_none() {
-        let dir = trust.insert(signature::initialize().await?);
-        args.trust_home = Some(signature::home(dir.path()));
+        args.trust = Some(std::sync::Arc::new(signature::initialize().await?));
     }
     let args = &*args;
     let manifest = authenticate(args, &args.to, report).await?;

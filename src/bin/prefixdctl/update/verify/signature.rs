@@ -4,6 +4,11 @@ use super::{
 };
 
 const ISSUER: &str = "https://token.actions.githubusercontent.com";
+const VERSION: &str = "v3.1.6";
+const IMAGE: &str = "ghcr.io/sigstore/cosign/cosign@sha256:7d08ec40d6f6fd9ced81a498c367ee6d4dd90d73218f58a791f78661bdbef769";
+const IMAGE_UNAVAILABLE: Failure = Incomplete(
+    "cannot run the pinned cosign image; install cosign 3.1.6 or check Docker and run docker pull with the reported digest while connected",
+);
 const REQUIRED: Failure = Incomplete("install cosign 3.1.6; no other version is accepted");
 const TRUST_UNAVAILABLE: Failure = Incomplete(
     "cannot load the Sigstore trusted root; retry or verify offline with --trusted-root",
@@ -23,22 +28,123 @@ fn cosign(home: &Path) -> Command {
     cmd
 }
 
-pub(super) fn home(dir: &Path) -> PathBuf {
-    dir.join("home")
+pub(super) struct Trust {
+    home: tempfile::TempDir,
+    verifier: Verifier,
+}
+
+#[derive(Clone, Copy)]
+enum Verifier {
+    Path,
+    Image,
+}
+
+enum Step<'a> {
+    Version { offline: bool, home: &'a Path },
+    Initialize(&'a Path),
+    Verify(&'a Path),
+}
+
+impl Verifier {
+    async fn run(self, cmd: Command, step: Step<'_>) -> Result<Vec<u8>, CommandError> {
+        match self {
+            Self::Path => capture(cmd).await,
+            Self::Image => image(cmd, step).await,
+        }
+    }
+
+    fn failure(self, error: CommandError) -> Failure {
+        match self {
+            Self::Path => operational(error),
+            Self::Image => IMAGE_UNAVAILABLE,
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn image(cmd: Command, step: Step<'_>) -> Result<Vec<u8>, CommandError> {
+    use rustix::process::{getegid, geteuid};
+
+    // A fresh Docker config also excludes proxy settings injected by the client.
+    let config = match step {
+        Step::Version { home, .. } | Step::Initialize(home) | Step::Verify(home) => home,
+    };
+    let docker = || {
+        let mut docker = Command::new("docker");
+        docker.env_clear().env("DOCKER_CONFIG", config);
+        if let Some(path) = std::env::var_os("PATH") {
+            docker.env("PATH", path);
+        }
+        docker
+    };
+    let name = format!("prefixd-cosign-{}", uuid::Uuid::new_v4());
+    let mut run = docker();
+    run.args(["run", "--rm", "--name", &name, "--user"])
+        .arg(format!("{}:{}", geteuid().as_raw(), getegid().as_raw()))
+        .args([
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--read-only",
+            "--env",
+            "HOME=/work",
+        ]);
+    // Pull only at the online version check. Every later invocation uses
+    // exactly that local digest, even if the registry becomes unavailable.
+    run.arg(if matches!(step, Step::Version { offline: false, .. }) {
+        "--pull=missing"
+    } else {
+        "--pull=never"
+    });
+    if !matches!(step, Step::Initialize(_)) {
+        run.args(["--network", "none"]);
+    }
+    if let Step::Initialize(dir) | Step::Verify(dir) = step {
+        let source = dir.canonicalize().map_err(|_| CommandError::Unavailable)?;
+        let source = source
+            .to_str()
+            .filter(|s| !s.contains([',', '"']))
+            .ok_or(CommandError::Unavailable)?;
+        let mode = if matches!(step, Step::Verify(_)) {
+            ",readonly"
+        } else {
+            ""
+        };
+        run.arg("--mount")
+            .arg(format!("type=bind,src={source},dst=/work{mode}"));
+    }
+    run.arg(IMAGE).args(cmd.as_std().get_args());
+    let result = capture(run).await;
+    // Killing the client does not stop a container owned by the daemon.
+    if matches!(
+        result,
+        Err(CommandError::TimedOut | CommandError::Crashed | CommandError::Output)
+    ) {
+        let mut remove = docker();
+        remove.args(["rm", "-f", &name]);
+        let _ = capture(remove).await;
+    }
+    result
+}
+
+#[cfg(not(unix))]
+async fn image(_: Command, _: Step<'_>) -> Result<Vec<u8>, CommandError> {
+    Err(CommandError::Unavailable)
 }
 
 fn trusted_root(home: &Path) -> PathBuf {
     home.join(".sigstore/root/tuf-repo-cdn.sigstore.dev/targets/trusted_root.json")
 }
 
-fn private_home(dir: &Path) -> Result<PathBuf, Failure> {
-    let home = home(dir);
-    fs::create_dir(&home).map_err(|_| Operational("cannot create verification directory"))?;
-    Ok(home)
-}
-
 fn private_dir() -> Result<tempfile::TempDir, Failure> {
-    tempfile::tempdir().map_err(|_| Operational("cannot create verification directory"))
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder
+        .tempdir()
+        .map_err(|_| Operational("cannot create verification directory"))
 }
 
 fn require_version(bytes: &[u8]) -> Result<(), Failure> {
@@ -48,7 +154,7 @@ fn require_version(bytes: &[u8]) -> Result<(), Failure> {
         version: String,
     }
     match serde_json::from_slice::<Version>(bytes) {
-        Ok(v) if v.version == "v3.1.6" => Ok(()),
+        Ok(v) if v.version == VERSION => Ok(()),
         _ => Err(REQUIRED),
     }
 }
@@ -96,7 +202,7 @@ fn snapshot(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, Failure> {
 
 fn operational(error: CommandError) -> Failure {
     match error {
-        CommandError::Unavailable => REQUIRED,
+        CommandError::Missing | CommandError::Unavailable => REQUIRED,
         CommandError::TimedOut => Operational("cosign timed out"),
         CommandError::Output => Operational("cosign output unreadable or too large"),
         CommandError::Crashed | CommandError::Exited(_) => {
@@ -105,10 +211,27 @@ fn operational(error: CommandError) -> Failure {
     }
 }
 
-async fn check_version(home: &Path) -> Result<(), Failure> {
-    let mut version = cosign(home);
-    version.args(["version", "--json"]);
-    require_version(&capture(version).await.map_err(operational)?)
+async fn check_version(home: &Path, offline: bool) -> Result<Verifier, Failure> {
+    let version = || {
+        let mut cmd = cosign(home);
+        cmd.args(["version", "--json"]);
+        cmd
+    };
+    match capture(version()).await {
+        Err(CommandError::Missing) => {
+            eprintln!("cosign: Docker {IMAGE}");
+            let bytes = image(version(), Step::Version { offline, home })
+                .await
+                .map_err(|_| IMAGE_UNAVAILABLE)?;
+            require_version(&bytes).map_err(|_| IMAGE_UNAVAILABLE)?;
+            Ok(Verifier::Image)
+        }
+        result => {
+            eprintln!("cosign: PATH (requires {VERSION})");
+            require_version(&result.map_err(operational)?)?;
+            Ok(Verifier::Path)
+        }
+    }
 }
 
 // Only a clean failure or a timeout while loading trust is incomplete
@@ -125,29 +248,34 @@ fn initialize_failure(error: CommandError) -> Failure {
 // this trusted root and makes no TUF request of its own, so its exit 1 is a
 // signature or claims refusal, never unreachable trust. Keep the returned
 // directory alive until the last verification.
-pub(super) async fn initialize() -> Result<tempfile::TempDir, Failure> {
-    let dir = private_dir()?;
-    let home = private_home(dir.path())?;
-    check_version(&home).await?;
-    let mut cmd = cosign(&home);
+pub(super) async fn initialize() -> Result<Trust, Failure> {
+    let home = private_dir()?;
+    let verifier = check_version(home.path(), false).await?;
+    let mut cmd = cosign(home.path());
     cmd.arg("initialize");
-    capture(cmd).await.map_err(initialize_failure)?;
+    verifier
+        .run(cmd, Step::Initialize(home.path()))
+        .await
+        .map_err(|error| match (verifier, error) {
+            (Verifier::Path, error) => initialize_failure(error),
+            (_, CommandError::Exited(1)) => TRUST_UNAVAILABLE,
+            _ => IMAGE_UNAVAILABLE,
+        })?;
     // A mirror without trusted_root.json falls back to legacy targets.
-    if !trusted_root(&home).is_file() {
+    if !trusted_root(home.path()).is_file() {
         return Err(TRUST_UNAVAILABLE);
     }
-    Ok(dir)
+    Ok(Trust { home, verifier })
 }
 
 pub(super) async fn verify(evidence: &Evidence, tag: &str, commit: &str) -> Result<(), Failure> {
     // Use the same bytes for parsing and verification, even on a mutable mount.
     let dir = private_dir()?;
-    let home = match &evidence.home {
-        Some(home) => home.clone(),
-        None => private_home(dir.path())?,
+    let (home, verifier) = match &evidence.trust {
+        Some(trust) => (trust.home.path(), trust.verifier),
+        None => (dir.path(), check_version(dir.path(), true).await?),
     };
     if let Some(root) = &evidence.root {
-        check_version(&home).await?;
         // Catch a misplaced TUF bootstrap root or malformed file separately.
         // Only cosign decides whether the trust material verifies the signature.
         let value = serde_json::from_slice::<serde_json::Value>(root).ok();
@@ -164,21 +292,32 @@ pub(super) async fn verify(evidence: &Evidence, tag: &str, commit: &str) -> Resu
             ));
         }
     }
-    let manifest = snapshot(dir.path(), MANIFEST, &evidence.manifest)?;
-    let bundle = snapshot(dir.path(), BUNDLE, &evidence.bundle)?;
-    let root = match &evidence.root {
-        Some(data) => snapshot(dir.path(), "trusted_root.json", data)?,
-        None => trusted_root(&home),
+    let stage = |name, bytes: &[u8]| {
+        let file = snapshot(dir.path(), name, bytes)?;
+        Ok::<_, Failure>(match verifier {
+            Verifier::Path => file,
+            Verifier::Image => Path::new("/work").join(name),
+        })
+    };
+    let manifest = stage(MANIFEST, &evidence.manifest)?;
+    let bundle = stage(BUNDLE, &evidence.bundle)?;
+    let root = match (&evidence.root, verifier) {
+        (Some(data), _) => stage("trusted_root.json", data)?,
+        (None, Verifier::Path) => trusted_root(home),
+        (None, Verifier::Image) => {
+            let data = super::local(&trusted_root(home)).ok_or(TRUST_UNAVAILABLE)?;
+            stage("trusted_root.json", &data)?
+        }
     };
     for (event, reference) in [
         ("workflow_run", "refs/heads/main"),
         ("push", &format!("refs/tags/{tag}")),
     ] {
-        let cmd = verify_blob(&home, [&bundle, &root, &manifest], event, reference, commit);
-        match capture(cmd).await {
+        let cmd = verify_blob(home, [&bundle, &root, &manifest], event, reference, commit);
+        match verifier.run(cmd, Step::Verify(dir.path())).await {
             Ok(_) => return Ok(()),
             Err(CommandError::Exited(1)) => continue,
-            Err(error) => return Err(operational(error)),
+            Err(error) => return Err(verifier.failure(error)),
         }
     }
     Err(Refused(
@@ -229,8 +368,8 @@ mod tests {
         let manifest = fs::read(release.join(MANIFEST)).unwrap();
         let signed = super::super::policy::parse(&manifest, "v0.30.0").unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let home = home(dir.path());
-        let root = trusted_root(&home);
+        let home = dir.path();
+        let root = trusted_root(home);
         fs::create_dir_all(root.parent().unwrap()).unwrap();
         fs::copy(fixtures.join("update-trust/trusted-root.json"), &root).unwrap();
         fs::write(
@@ -243,7 +382,10 @@ mod tests {
             bundle: fs::read(release.join(BUNDLE)).unwrap(),
             root: None,
             commit: None,
-            home: Some(home),
+            trust: Some(std::sync::Arc::new(Trust {
+                home: dir,
+                verifier: Verifier::Path,
+            })),
         };
         verify(&evidence, "v0.30.0", &signed.release.commit)
             .await
