@@ -194,6 +194,10 @@ struct Held {
     generation: Option<LeaseGeneration>,
     state: LeaseState,
     live: Option<LiveSample>,
+    /// Until the first ready record, protect the adopted end (ADR 051).
+    /// Counted from the start of the read, its early edge: after a slow answer
+    /// a renewal may cut that delay, but the lease cannot run out unnoticed.
+    adopted_until: Option<Instant>,
     /// Restart/refusal drops write authority immediately, not the identity to verify.
     lost: Option<LeaseGeneration>,
     revision: u64,
@@ -260,6 +264,7 @@ impl LeaseKeeper {
                 generation: None,
                 state: LeaseState::None,
                 live: None,
+                adopted_until: None,
                 lost: None,
                 revision: 0,
                 confirmation: None,
@@ -547,6 +552,7 @@ impl LeaseKeeper {
                 held.state = LeaseState::Live;
                 let remaining = Duration::from_millis(u64::from(sample.remaining_ms));
                 held.live = Some(LiveSample::new(started, remaining));
+                held.adopted_until = self.fence.as_ref().map(|_| started + remaining);
                 held.reset_confirmation();
                 drop(held);
                 self.confirmation_changed.notify_one();
@@ -657,6 +663,12 @@ impl LeaseKeeper {
                 self.report_ttl_bound();
                 return;
             }
+            if held
+                .adopted_until
+                .is_some_and(|end| end >= Instant::now() + self.lease_duration())
+            {
+                return;
+            }
             // RenewLease can shorten an adopted lease even if its reply is
             // lost. Cap before sending so a concurrent add cannot join against
             // the old deadline. An attempt is not fresh proof of life.
@@ -728,9 +740,7 @@ impl LeaseKeeper {
         }
     }
 
-    /// Wait until the renewal loop has tried once, at most `limit`. A start that
-    /// fails after this has still renewed the lease, and a speaker that does not
-    /// answer cannot hold up the start.
+    /// Wait for the first decision, including a skipped renewal, at most `limit`.
     pub async fn first_renewal(&self, limit: Duration) {
         let _ = tokio::time::timeout(limit, self.renewal_tried.notified()).await;
     }
@@ -881,6 +891,17 @@ pub async fn run_lease_renewals(
             tokio::select! {
                 _ = interval.tick() => {}
                 _ = keeper.renew_requested.notified() => {}
+                _ = async {
+                    if let Some(fence) = &keeper.fence {
+                        fence.ready_recorded.notified().await;
+                    }
+                }, if keeper.fence.is_some() => {
+                    // A later fence loss does not undo readiness. Resume normal
+                    // renewal immediately, still subject to the stored TTL bound.
+                    if keeper.held.lock().unwrap().adopted_until.take().is_none() {
+                        continue;
+                    }
+                }
             }
             keeper.renew_once(leases).await;
             keeper.renewal_tried.notify_one();
