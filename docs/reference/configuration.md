@@ -1142,8 +1142,10 @@ blackhole or manual mitigation. When a live enforced FlowSpec rule approaches
 its automatic stop, an operator can extend it by ID
 (`POST /v1/mitigations/{id}/extend`); the attack age does not cap an operator
 extension. A rule at `guardrails.max_lifetime_seconds`, a blackhole or a
-dry-run simulation cannot be extended; after the rule stops, a new rule can be
-created, and a simulation needs enforced mode for protection. Every attack that
+dry-run simulation cannot be extended through the FlowSpec extension endpoint; a
+live enforced blackhole can get a later end through [Change Upstream
+Blackhole](api.md#change-upstream-blackhole). After the rule stops, a new rule
+can be created, and a simulation needs enforced mode for protection. Every attack that
 holds the rule counts, not only those shown in the event detail's first 20
 rules. The rule's automatic stop is the latest stop of those attacks, capped by
 `guardrails.max_lifetime_seconds`. When no source has `reports_end: true`, a
@@ -1499,7 +1501,7 @@ blackhole:
   communities: ["64496:666"]          # ASN:value, each 0-65535
   large_communities: ["64496:0:666"]  # global:local1:local2
 
-  # A nonzero TTL is required and capped here, on creation and on extension.
+  # A nonzero TTL is required and capped here, on creation and on change.
   max_ttl_seconds: 3600
 
   # Active blackholes, separate from the FlowSpec active quotas.
@@ -1537,8 +1539,9 @@ prefixd validates every key at load, even when `enabled` is false, and
 unknown keys in `blackhole` fail configuration loading. Scope routes in the
 receiving router's import policy or the speaker's export policy, not with
 `NO_EXPORT` at injection. Each POP's controller sets its own block. A
-blackhole keeps the next hop and communities it was admitted with, so a
-configuration change affects only new blackholes.
+blackhole keeps its next hop and standard communities, so a configuration change
+affects only new blackholes. Adding a provider to a live rule adds that provider's
+configured marker to the existing route.
 
 The two community caps keep every blackhole inside one 4,096-octet BGP
 message, the size every peer accepts without the extended message capability
@@ -1600,10 +1603,14 @@ edge router
 ([ADR 029](../adr/029-upstream-blackholing.md#amendment-2026-12-25-edge-router-first-and-selected-providers)).
 
 An Admin names them in `upstreams` of a
-[manual blackhole](api.md#blackhole-at-transit-providers). The address is then
-offline for everyone behind those providers, for at most one hour. Playbooks and
-detectors never use the list: their blackholes stay local. prefixd does not show yet
-whether a provider got the route, so check the edge router after each request.
+[manual blackhole](api.md#blackhole-at-transit-providers), then can add providers or
+set a later end on a live rule with [Change Upstream
+Blackhole](api.md#change-upstream-blackhole). The address is then offline for
+everyone behind those providers, for at most one hour. Playbooks and detectors
+never use the list: their blackholes stay local. The rule shows how far the route
+got, as far as your edge router. Follow
+[blackhole at transit providers](../how-to/transit-blackhole.md) for the router side and
+the practice test.
 
 ```yaml
 blackhole:
@@ -1623,7 +1630,7 @@ blackhole:
 | `name` | The provider's name in requests and answers | Empty, longer than 64 bytes, with surrounding spaces or control characters, or used twice |
 | `marker` | Internal large community (`global:local1:local2`) that the edge router matches to pass the route to this provider | Used twice, or also in `large_communities` |
 | `prefixes` | Networks for which the provider agreed to accept blackholes | An empty list, a network twice, one with host bits set (`203.0.113.7/24`) or an IPv4-mapped one |
-| `edge_routers` | Speaker peers that carry the route to this provider, not the provider's own addresses | An empty list, an address twice or an IPv4-mapped one |
+| `edge_routers` | Speaker peers that carry the route to this provider, not the provider's own addresses. If the speaker has the same link-local address as a peer on more than one interface, the state of this provider is always `unknown` | An empty list, an address twice or an IPv4-mapped one |
 | `tested_ipv4`, `tested_ipv6` | Date of the last practice test for each family. Leave it out if there was none | Not a date. Write `YYYY-MM-DD` |
 
 A nonempty list also needs `enabled: true`, `leased: true` and a speaker with the
@@ -1647,6 +1654,13 @@ from `large_communities` to `marker`. This check runs at startup only: it does n
 repeat when a standby takes over, and `--check` cannot do it, because it does not
 open the database. Never reuse the marker of a removed provider: a router may
 still have its policy.
+
+Configuration changes never rewrite stored rows. A provider removed from
+`blackhole.upstreams`, or whose stored marker differs, shows `unknown` with a
+warning; the rule stays until its end, and a change request that would add a
+provider or set a new end returns `409`. Withdraw the whole rule to remove it.
+Adding a provider to a live rule uses the provider's configured marker, while the
+route keeps its frozen next hop and standard communities.
 
 #### Blackhole steps
 

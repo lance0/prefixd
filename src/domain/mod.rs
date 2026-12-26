@@ -21,6 +21,8 @@ mod renewal;
 mod secret;
 mod speaker_target;
 mod unban;
+mod upstream_change;
+mod upstream_status;
 mod vpn_scope;
 mod withdrawal;
 
@@ -47,5 +49,7 @@ pub use renewal::*;
 pub use secret::*;
 pub use speaker_target::*;
 pub use unban::*;
+pub use upstream_change::*;
+pub use upstream_status::*;
 pub use vpn_scope::*;
 pub use withdrawal::*;

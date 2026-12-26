@@ -554,6 +554,93 @@ pub(crate) fn check_intent(config: &BlackholeConfig, intent: &MitigationIntent) 
     Ok(victim)
 }
 
+pub(crate) fn check_upstream_ttl(config: &BlackholeConfig, ttl: u32) -> Result<()> {
+    let max = config.max_ttl_seconds.min(MAX_UPSTREAM_TTL_SECONDS);
+    if ttl == 0 {
+        return Err(PrefixdError::GuardrailViolation(
+            GuardrailError::TtlRequired,
+        ));
+    }
+    if ttl > max {
+        return Err(PrefixdError::GuardrailViolation(
+            GuardrailError::TtlOutOfBounds { ttl, min: 1, max },
+        ));
+    }
+    Ok(())
+}
+
+/// Only new providers need confirmation, even when a request repeats an existing name.
+pub(crate) fn select_upstreams<'a>(
+    config: &'a BlackholeConfig,
+    names: &[String],
+    mut confirmed: Vec<String>,
+    victim: IpAddr,
+    existing: Option<&UpstreamIntent>,
+) -> Result<Vec<&'a UpstreamConfig>> {
+    let mut selected = Vec::new();
+    for name in names {
+        let quoted = || format!("{:?}", name.chars().take(64).collect::<String>());
+        let Some(upstream) = config.upstreams.iter().find(|known| known.name == *name) else {
+            return Err(PrefixdError::InvalidRequest(format!(
+                "upstreams: unknown provider {}",
+                quoted()
+            )));
+        };
+        if selected
+            .iter()
+            .any(|known: &&UpstreamConfig| known.name == *name)
+        {
+            return Err(PrefixdError::InvalidRequest(format!(
+                "upstreams: provider {} twice",
+                quoted()
+            )));
+        }
+        selected.push(upstream);
+    }
+    if let Some(stored) = existing {
+        selected.retain(|u| !stored.providers.iter().any(|p| p.name == u.name));
+    }
+    let mut untested: Vec<_> = selected
+        .iter()
+        .filter(|upstream| !upstream.is_tested(victim))
+        .map(|upstream| upstream.name.clone())
+        .collect();
+    untested.sort_unstable();
+    confirmed.sort_unstable();
+    if confirmed != untested {
+        return Err(PrefixdError::UntestedProviders(untested));
+    }
+    Ok(selected)
+}
+
+pub(crate) async fn check_blackhole_target(
+    repo: &dyn RepositoryTrait,
+    inventory: &Inventory,
+    address: IpAddr,
+    upstreams: &[&UpstreamConfig],
+) -> Result<String> {
+    let victim = address.to_string();
+    let Some(owner) = inventory.lookup_ip(&victim) else {
+        return Err(PrefixdError::GuardrailViolation(GuardrailError::NotOwned {
+            ip: victim,
+        }));
+    };
+    for upstream in upstreams {
+        if !upstream.prefixes.iter().any(|net| net.contains(&address)) {
+            return Err(refused(format!(
+                "{victim} is outside the prefixes that provider {} accepts",
+                upstream.name
+            )));
+        }
+    }
+    if repo.is_safelisted(&victim).await? {
+        return Err(PrefixdError::GuardrailViolation(
+            GuardrailError::Safelisted { ip: victim },
+        ));
+    }
+    Ok(owner.customer_id)
+}
+
 /// The result of `admit_blackhole`.
 #[derive(Debug)]
 pub struct BlackholeAdmission {
@@ -677,36 +764,11 @@ async fn admit_blackhole_with(
         ));
     }
     let address = check_intent(config, &intent)?;
-    let max = config.max_ttl_seconds.min(MAX_UPSTREAM_TTL_SECONDS);
-    if !upstreams.is_empty() && intent.ttl_seconds > max {
-        return Err(PrefixdError::GuardrailViolation(
-            GuardrailError::TtlOutOfBounds {
-                ttl: intent.ttl_seconds,
-                min: 1,
-                max,
-            },
-        ));
+    if !upstreams.is_empty() {
+        check_upstream_ttl(config, intent.ttl_seconds)?;
     }
     let victim = address.to_string();
-    let Some(owner) = inventory.lookup_ip(&victim) else {
-        return Err(PrefixdError::GuardrailViolation(GuardrailError::NotOwned {
-            ip: victim,
-        }));
-    };
-    for upstream in upstreams {
-        if !upstream.prefixes.iter().any(|net| net.contains(&address)) {
-            return Err(refused(format!(
-                "{victim} is outside the prefixes that provider {} accepts",
-                upstream.name
-            )));
-        }
-    }
-    if repo.is_safelisted(&victim).await? {
-        return Err(PrefixdError::GuardrailViolation(
-            GuardrailError::Safelisted { ip: victim },
-        ));
-    }
-    intent.customer_id = Some(owner.customer_id);
+    intent.customer_id = Some(check_blackhole_target(repo, inventory, address, upstreams).await?);
     // Canonical spelling, so stored match and victim agree with the identity hash.
     let prefix = ipnet::IpNet::from(address);
     intent.match_criteria.dst_prefix = prefix.to_string();

@@ -196,6 +196,7 @@ operator token as Operator; a Viewer needs a session. The bootstrap
 | `status`, `peers`, `doctor`, `inventory coverage`, `speaker list-routes`, `mitigations list`, `mitigations get`, `events list`, `events show`, `signal-groups list`, `signal-groups show`, `safelist list`, `scrubbers list`, `diversions list`, `diversions get`, `update verify` | Viewer |
 | `mitigations preview`, `mitigations extend`, `mitigations withdraw`, `events preview`, `audit list` | Operator |
 | `mitigations create` | Operator for a global or VPN destination rule; Admin for `--source-only` |
+| `mitigations upstreams` | Admin |
 | `safelist add`, `safelist remove`, `reload`, `scrubbers arm`, `diversions preview`, `diversions create`, `diversions withdraw` | Admin |
 | `send-corroborator` | Ingest token bound to `--source`, or Admin; an Operator or Viewer token gets `403` |
 | `operators create`, `operators list`, `tokens create`, `tokens list`, `tokens revoke`, `tokens verify`, `migrations`, `rollback` | Local PostgreSQL access; no API token or HTTP role |
@@ -893,6 +894,13 @@ report export evidence)` for an active non-dry-run rule; dry-run and terminal
 rows omit the line. A null field prints `Export:         unavailable (the
 controller sent no export evidence)`.
 
+For a blackhole with [transit providers](../how-to/transit-blackhole.md), `get` prints a
+`Providers:` line for each provider, with the state and its text, and `withdraw` prints
+the edge routers that may still have the route. `-f json` keeps `upstreams` as sent.
+`get` also prints `Updated:` from `updated_at`, which is the value to pass as
+`--expected-updated-at` when changing a live upstream blackhole; `-f json` keeps
+`updated_at` from the API.
+
 ```bash
 prefixdctl mitigations get <id>
 
@@ -913,6 +921,7 @@ prefixdctl mitigations get <id>
 # Policy reason:  udp_flood matched playbook udp_flood_police
 # Correlation:    disabled
 # Created:        2026-01-18T10:30:00Z
+# Updated:        2026-01-18T10:30:00Z
 # Expires:        2026-01-18T10:32:00Z
 # Scope Hash:     a1b2c3d4e5f67890
 ```
@@ -959,8 +968,8 @@ prefixdctl mitigations get <id>
 
 The next hop and communities are the route prefixd saved at admission, not
 evidence that a router enforces it. `-f json` output includes the same
-`blackhole` object as the API. The CLI cannot create a blackhole: creation
-requires the Admin role, and an operator token acts as Operator.
+`blackhole` object as the API. The CLI does not create blackholes. Use
+`POST /v1/mitigations` with an Admin token or session.
 
 ### Preview or Create Manual FlowSpec
 
@@ -1006,6 +1015,56 @@ blackholes and simulations are refused. The server rechecks ownership, safelists
 and current policy. Saving a later expiry does not establish router enforcement.
 See [extending mitigations](../how-to/extending-mitigations.md) for the full
 eligibility and safety contract.
+
+### Change Upstream Providers or End
+
+```bash
+prefixdctl mitigations upstreams <id> --upstream transit-b --ttl-seconds 900 \
+  --expected-updated-at 2026-12-25T12:00:00.123456Z --reason "Transit link full" \
+  --confirm-untested-provider transit-b
+prefixdctl mitigations upstreams <id> --ttl-seconds 900 \
+  --expected-updated-at 2026-12-25T12:00:00.123456Z --reason "Extend upstream end"
+prefixdctl -f json mitigations upstreams <id> --upstream transit-b \
+  --expected-updated-at 2026-12-25T12:00:00.123456Z --reason "Transit link full"
+```
+
+Supply `--upstream`, `--ttl-seconds` or both. Repeat `--upstream` to add more
+providers. It never removes a provider. Omit it to change only the end.
+
+**Adding the first provider can shorten a long local blackhole.** It requires
+`--ttl-seconds`, which replaces the old end with the requested time from now,
+at most `min(blackhole.max_ttl_seconds, 3600)` seconds. No other change can
+shorten the rule. If the rule already has providers, adding another without
+`--ttl-seconds` leaves the end unchanged.
+
+Copy `--expected-updated-at` exactly from `updated_at` in `mitigations get`,
+including fractional seconds. Do not use a rounded local time or browser date.
+`--reason` is required and must contain text within 1,024 UTF-8 bytes.
+`--confirm-untested-provider` names an untested provider for the victim's
+address family and may be repeated; the controller requires exactly the
+untested names being added.
+
+Table output prints the mitigation ID, status, victim, action, `Updated:`,
+`Expires:` and the `Providers:` lines; `-f json` prints the controller's
+response body with `upstreams`, `updated_at` and any `announcement_outcome`.
+A `200` means the change was saved, or that an existing provider and unchanged
+end made a no-op. A `202` means the change was saved but the speaker add is not
+confirmed. The command exits 0 and warns on stderr. The controller retries the add
+automatically while the rule is live. If it was withdrawn or expired, the
+warning says so and prefixd does not add it again. Neither answer proves
+router delivery.
+
+Only an Admin can change a live, enforced, leased blackhole, local or with
+providers. An Operator token gets `403`. To remove a provider, withdraw the
+whole rule.
+
+- `409` (exit 1): stale version, dry-run row, pending withdrawal, changed
+  customer, route or lease ownership conflict, or a selected provider removed
+  from configuration or given a different marker.
+- `422` (exit 6): victim no longer in inventory, provider prefix mismatch,
+  safelist overlap, invalid TTL or an earlier end outside the exception above.
+- `400` (exit 6): unknown provider, duplicate name, bad reason or wrong
+  confirmation list.
 
 ### Withdraw Mitigation
 
@@ -1906,6 +1965,8 @@ failure or timeout there warns and leaves the exit code to the health request.
 `mitigations withdraw` is also an exception for a `202`: that response is
 saved work still pending, not completion, so the command exits 1 and its text
 distinguishes the pending answer from an unknown `503` and from other failures.
+`mitigations upstreams` exits 0 on a `202` because the saved change is durable,
+but prints a warning on stderr that the add is not confirmed.
 `safelist add` and `safelist remove` exit 1 for a lost `COMMIT` reply
 (`500 mutation_outcome_unknown`) and name the entries and covered rules to
 check before retrying.

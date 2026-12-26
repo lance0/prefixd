@@ -848,7 +848,9 @@ receives when that time runs out.
 A caller holding the lifecycle mutex cannot wait for that budget, so admission,
 manual creation, operator single and bulk withdrawal, detector unban and
 safelist withdrawal make at most one attempt per mutation, with a fixed
-three-second deadline.
+three-second deadline. After the delete of a blackhole at
+[transit providers](api.md#blackhole-at-transit-providers), the read of the peer
+sessions gets only what is left of these three seconds.
 
 For a detector ban, all FlowSpec adds for one event share a six-second window
 from the first dispatch. Each call gets at most three seconds or the time left,

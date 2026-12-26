@@ -23,7 +23,7 @@ and [FRR](router-test-frr.md) sheets use the same [blank result form](router-tes
 | Drop, rate limit, blackhole, unban, expiry and restarts, IPv4 and IPv6 | iBGP, several routers, other Junos releases |
 | At most 10.5 Mbit/s | Real attack rates |
 | Events sent with `curl` | A real detector on this exact path |
-| Marked upstream-blackhole router policy (control plane and router tables, Junos 25.4R1.12, speaker driven directly) | Forwarded packets, MX hardware, real providers; **prefixd cannot send marked routes yet** |
+| Marked upstream-blackhole router policy (control plane and router tables, Junos 25.4R1.12, speaker driven directly) | Forwarded packets, MX hardware, real providers, the routes that prefixd sends |
 
 The numbers are in the [test receipt](../reference/qualification/junos-end-to-end-2026-12-20.md)
 and the [upstream-blackhole recipe receipt](../reference/qualification/upstream-blackhole-junos-2026-12-25.md).
@@ -581,8 +581,8 @@ For the router-side policy that translates internal provider markers into
 upstream blackhole communities, see the
 [guarded Junos upstream-blackhole recipe](../reference/vendors.md#juniper-junos--guarded-upstream-blackhole-recipe)
 and its [dated lab receipt](../reference/qualification/upstream-blackhole-junos-2026-12-25.md).
-**prefixd cannot send marked routes yet**; that recipe covers the router side
-only.
+That recipe covers the router side only; see
+[blackhole at transit providers](transit-blackhole.md) for the whole setup.
 
 ## Take it out again
 

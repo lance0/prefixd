@@ -3643,7 +3643,7 @@ async fn test_withdrawal_intent_storage_failures_and_controller_restart() {
     sqlx::query("UPDATE mitigations SET updated_at = updated_at + INTERVAL '1 second' WHERE mitigation_id = $1").bind(mitigation.mitigation_id).execute(&restarted_pool).await.unwrap();
     assert!(
         restarted_repo
-            .finish_withdrawal(&stale, None)
+            .finish_withdrawal(&stale, &[], None)
             .await
             .unwrap()
             .is_none()
@@ -4363,7 +4363,7 @@ async fn test_pending_withdrawal_reads_one_row_postgres_mock_parity() {
                 .is_none()
         );
         assert!(
-            repo.finish_withdrawal(request, None)
+            repo.finish_withdrawal(request, &[], None)
                 .await
                 .unwrap()
                 .is_some()

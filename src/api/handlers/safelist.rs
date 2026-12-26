@@ -239,6 +239,7 @@ async fn finish_recorded_mitigations(
         Settled,
         Failed,
     }
+    let sessions = crate::domain::SessionRead::new(&state.settings.blackhole);
     for request in requests {
         if turn.ensure().is_err() {
             append_withdrawal_error(response, NOT_WITHDRAWN);
@@ -260,7 +261,14 @@ async fn finish_recorded_mitigations(
                         tracing::warn!(mitigation_id = %request.mitigation_id,
                             operation_id = %request.operation_id,
                             "mitigation destination safelisted after admission; withdrawing");
-                        match super::complete_withdrawal(state, repo.as_ref(), &request, turn).await
+                        match super::complete_withdrawal(
+                            state,
+                            repo.as_ref(),
+                            &request,
+                            turn,
+                            &sessions,
+                        )
+                        .await
                         {
                             Ok(mitigation) => Completion::Completed(mitigation.mitigation_id),
                             Err(PrefixdError::Conflict { message, .. })

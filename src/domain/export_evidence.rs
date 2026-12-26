@@ -181,6 +181,11 @@ pub struct BlackholeExportEvidence {
     #[serde(skip)]
     #[schema(ignore)]
     read_cause: ExportReadCause,
+    /// The row and its local route as the same pass read them before the
+    /// export; never serialized.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub(crate) row: Option<super::ObservedRow>,
 }
 
 fn evidence_peers_stale(
@@ -235,6 +240,7 @@ impl BlackholeExportEvidence {
             warning: None,
             error: None,
             read_cause: ExportReadCause::Failed,
+            row: None,
         }
     }
 
@@ -446,6 +452,7 @@ impl ExportEvidenceStore {
                             status: ExportObservation::Error,
                             error: evidence.error,
                             read_cause: evidence.read_cause,
+                            row: evidence.row,
                             ..previous.evidence
                         };
                         if route_epoch == epoch {
@@ -530,6 +537,27 @@ impl ExportEvidenceStore {
             }
         }
         Some(evidence)
+    }
+
+    /// Whether the last pass did not see a blackhole sent to every provider
+    /// selected for it. A failed read keeps the known rows, so it counts.
+    pub(crate) fn upstream_not_sent(
+        &self,
+        epoch: Option<u64>,
+        config: &crate::config::BlackholeConfig,
+    ) -> bool {
+        let known: Vec<_> = {
+            let snapshot = self.0.read().unwrap_or_else(|poison| poison.into_inner());
+            (snapshot.routes.iter())
+                .filter(|(_, stored)| {
+                    (stored.evidence.row.as_ref()).is_some_and(|row| row.upstreams.is_some())
+                })
+                .map(|(id, _)| *id)
+                .collect()
+        };
+        (known.into_iter())
+            .filter_map(|id| self.get(id, epoch))
+            .any(|evidence| super::not_sent(&evidence, config))
     }
 
     pub fn summary(&self, epoch: Option<u64>) -> BlackholeExportSummary {

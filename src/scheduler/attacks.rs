@@ -171,8 +171,34 @@ pub(crate) async fn end_attacks_of_sources(
         .unwrap_or(Err(PrefixdError::DatabaseBudgetExceeded))
 }
 
+/// Warn for blackholes with transit providers before they end. Neither the open
+/// attacks nor their read matter here.
+async fn warn_provider_endings(state: &AppState, turn: &Turn, window: &mut AttackWindow) {
+    let alerting = state.alerting.read().await.value.clone();
+    if !alerting.has_any_recipient(&crate::alerting::AlertEventType::AttackEnding) {
+        return;
+    }
+    let warnings = match ending::provider_warnings(state).await {
+        Ok(warnings) => warnings,
+        Err(error) => {
+            tracing::warn!(%error, "ends of blackholes with providers unavailable; skipping their warnings");
+            return;
+        }
+    };
+    if turn.ensure().is_ok() {
+        window.provider_ending.notify(
+            &alerting,
+            &state.settings.pop,
+            false,
+            warnings.due,
+            &warnings.live,
+        );
+    }
+}
+
 /// Count and alert. Returns the ends to store.
 async fn pass(state: &AppState, turn: &Turn, window: &mut AttackWindow) -> Vec<AttackEnding> {
+    warn_provider_endings(state, turn, window).await;
     let Open {
         rows,
         ends,

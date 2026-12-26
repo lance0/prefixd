@@ -294,8 +294,8 @@ async fn failed_or_unsupported_sessions_cannot_establish_all_down() {
         reconciler
             .observe_exports(
                 Some(vec![
-                    (uuid::Uuid::from_u128(1), "203.0.113.1/32".parse().unwrap()),
-                    (uuid::Uuid::from_u128(2), "2001:db8::1/128".parse().unwrap()),
+                    (uuid::Uuid::from_u128(1), "203.0.113.1/32".parse().unwrap()).into(),
+                    (uuid::Uuid::from_u128(2), "2001:db8::1/128".parse().unwrap()).into(),
                 ]),
                 None,
                 sessions.as_ref(),

@@ -112,6 +112,10 @@ fn api_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             post(handlers::extend_mitigation),
         )
         .route(
+            "/v1/mitigations/{id}/upstreams",
+            post(handlers::change_upstreams),
+        )
+        .route(
             "/v1/mitigations/withdraw",
             post(handlers::bulk_withdraw_mitigations),
         )

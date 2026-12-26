@@ -42,7 +42,7 @@ async fn late_add_postgres_bounds_each_history_in_one_batch() {
         )
         .await
         .unwrap();
-        repo.finish_withdrawal(&request, None)
+        repo.finish_withdrawal(&request, &[], None)
             .await
             .unwrap()
             .unwrap();
@@ -179,6 +179,7 @@ async fn late_add_after_missing_delete_is_reported_once_without_mutation() {
             RetryPolicy::Bounded,
             &crate::clock::SystemClock,
             &turn,
+            None,
         )
         .await
         .unwrap();
@@ -596,7 +597,7 @@ async fn late_add_rechecks_a_miss_after_ten_minutes() {
     )
     .await
     .unwrap();
-    repo.finish_withdrawal(&request, None)
+    repo.finish_withdrawal(&request, &[], None)
         .await
         .unwrap()
         .unwrap();

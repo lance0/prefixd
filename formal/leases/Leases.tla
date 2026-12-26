@@ -15,7 +15,9 @@ Workers == IF Case = "standby" THEN {2} ELSE Controllers
 Other == IF Batch \/ Case = "shared" THEN Original + 2 ELSE 0
 Max(a,b) == IF a > b THEN a ELSE b
 On(name) == Fault # name
-Healthy == Case \in {"healthy", "shared"}
+Upgrade == Case = "upgrade"
+Healthy == Case \in {"healthy", "shared", "upgrade"}
+InitialEnd == IF Upgrade THEN 2 * Lease ELSE Lease
 
 \* In shared and batch both rows use the same lease. high is
 \* historical evidence, never an input to renewal. zero means no active row.
@@ -25,7 +27,9 @@ Keeper == [phase |-> "up", bound |-> Max(Original, Other), written |-> 0,
            sample |-> 0, invalid |-> FALSE, pair |-> 1, tried |-> FALSE]
 Stopped == [Keeper EXCEPT !.phase = "off", !.pair = 0, !.bound = 0]
 Init == s = [now |-> 0, row |-> Original, other |-> Other, high |-> Max(Original, Other),
-    route |-> TRUE, until |-> Lease, incarnation |-> 1, fence |-> 1,
+    route |-> TRUE, until |-> InitialEnd, incarnation |-> 1, fence |-> 1,
+    ready |-> IF Upgrade THEN Horizon + 1 ELSE 0, observed |-> InitialEnd,
+    shortened |-> FALSE,
     db |-> "up", tx |-> "idle", pending |-> FALSE, boots |-> 0,
     k |-> [i \in Controllers |-> IF Case = "handoff" /\ i = 2 THEN Stopped ELSE Keeper],
     rpc |-> [i \in Controllers |-> 0],
@@ -39,7 +43,7 @@ Init == s = [now |-> 0, row |-> Original, other |-> Other, high |-> Max(Original
 \* COMMIT: a read started after a timeout can see the old row (ADR 036).
 Read ==
     /\ s.db # "down" /\ s.now <= Window + Hold
-    /\ Case \notin {"speaker", "restart"}
+    /\ Case \notin {"speaker", "restart", "upgrade"}
     /\ Batch => s.now = 0
     /\ \E i \in Workers :
         /\ s.k[i].phase = "up" /\ s.k[i].sample = 0
@@ -124,14 +128,16 @@ LoseFence == (Case = "handoff" \/ (Batch /\ s.tx # "idle")) /\ s.fence = 1 /\ s.
 Takeover == (Batch \/ Case = "handoff") /\ s.fence = 0 /\ s.db # "down" /\ s.k[2].phase = "up"
             /\ s' = [s EXCEPT !.fence = 2, !.between = s.tx = "ack"]
 Crash ==
-    /\ Case \in {"restart", "handoff"} /\ s.k[1].phase = "up"
-    /\ Case = "restart" \/ (s.fence # 1 /\ s.tx = "done")
+    /\ Case \in {"restart", "handoff", "upgrade"} /\ s.k[1].phase = "up"
+    /\ (Case = "restart" \/ (s.fence # 1 /\ s.tx = "done")
+        \/ (Upgrade /\ s.now < s.ready /\ s.now < Original))
     /\ s' = [s EXCEPT !.k[1] = Stopped]
 Boot == IF Case = "handoff" THEN 2 ELSE 1
 Adopt ==
-    /\ Case \in {"restart", "handoff"} /\ s.k[Boot].phase = "off" /\ Present
-    /\ s.db # "down" /\ (Case = "restart" \/ s.now <= Window)
-    /\ s' = [s EXCEPT !.k[Boot].phase = "seed", !.k[Boot].pair = s.incarnation]
+    /\ Case \in {"restart", "handoff", "upgrade"} /\ s.k[Boot].phase = "off" /\ Present
+    /\ s.db # "down" /\ (Case # "handoff" \/ s.now <= Window)
+    /\ s' = [s EXCEPT !.k[Boot].phase = "seed", !.k[Boot].pair = s.incarnation,
+             !.observed = IF Upgrade THEN s.until ELSE @]
 SeedRead ==
     /\ s.k[Boot].phase = "seed" /\ s.db # "down"
     /\ s' = [s EXCEPT !.k[Boot].phase = "start", !.k[Boot].sample = Inventory + 1]
@@ -143,6 +149,15 @@ Start ==
            !.overdueBoot = Case = "restart" /\ s.now >= s.row,
            !.k[Boot].bound = IF ~On("startup") THEN s.now
                              ELSE IF d > s.now \/ ~On("overdue") THEN d ELSE 0]
+\* Recovery succeeded. Further status reads can fail independently of renewals.
+Status ==
+    /\ Upgrade /\ s.now < s.ready /\ s.k[1].phase = "up" /\ Present
+    /\ \E success \in BOOLEAN :
+        s' = [s EXCEPT !.observed = IF success THEN s.until
+                ELSE IF ~On("empty") THEN 0 ELSE IF ~On("plenty") THEN Horizon ELSE @]
+Ready ==
+    /\ Upgrade /\ s.now < s.ready /\ s.k[1].phase = "up"
+    /\ s' = [s EXCEPT !.ready = s.now, !.k[1].tried = FALSE]
 SpeakerRestart ==
     /\ Case = "speaker" /\ s.incarnation = 1 /\ s.now <= Window
     /\ s' = [s EXCEPT !.incarnation = 2, !.until = 0, !.route = FALSE]
@@ -156,7 +171,9 @@ Try ==
     \E i \in Workers :
       LET k == s.k[i]
           budget == IF On("rpc budget") THEN 1 ELSE 0
-          allowed == ~On("cutoff") \/ (k.bound # 0 /\ s.now + budget <= k.bound + Margin)
+          due == ~Upgrade \/ ~On("shorten") \/ (s.now >= s.ready /\ On("keep"))
+                 \/ s.observed < s.now + Lease
+          allowed == due /\ (~On("cutoff") \/ (k.bound # 0 /\ s.now + budget <= k.bound + Margin))
       IN /\ k.phase = "up" /\ ~k.tried /\ s.rpc[i] = 0
          /\ s' = [s EXCEPT !.k[i].tried = TRUE,
                  !.stopped = @ \/ (Case = "outage" /\ ~allowed /\ Present /\ s.db = "down"),
@@ -169,6 +186,7 @@ Deliver ==
       IN /\ s.rpc[i] # 0
          /\ s' = [s EXCEPT !.rpc[i] = 0, !.sent[i] = 0,
               !.until = IF ok THEN s.now + Lease ELSE @,
+              !.shortened = @ \/ (ok /\ s.now < s.ready /\ s.now + Lease < s.until),
               !.wrongPair = @ \/ (ok /\ s.rpc[i] # s.incarnation),
               !.revived = @ \/ (ok /\ s.until <= s.now),
               !.former = IF ok /\ s.now + Lease > s.until THEN i = 1 /\ s.fence # 1 ELSE @,
@@ -183,6 +201,7 @@ Tick ==
                  /\ \A i \in Controllers : s.k[i].sample = 0)
     /\ \A i \in Controllers : s.rpc[i] = 0 \/ s.sent[i] = s.now
     /\ Healthy => (s.k[1].tried /\ s.tx \notin {"ack", "extend", "lower", "defer"})
+    /\ Upgrade => s.k[1].phase = "up"
     /\ s' = [s EXCEPT !.now = @ + 1,
              !.short = @ \/ (Case = "outage" /\ s.db = "down" /\ Present),
              !.until = IF @ <= s.now + 1 THEN 0 ELSE @,
@@ -192,7 +211,7 @@ Next == Read \/ Publish \/ ReadFails \/ Extend \/ ExtensionLands \/ Acknowledge
         \/ LoseReply \/ Rollback \/ Defer \/ DeferralLands \/ Lower
         \/ Withdraw \/ Delete \/ Finish \/ Outage \/ Reconnect \/ LoseFence \/ Takeover
         \/ Crash \/ Adopt \/ SeedRead \/ Start \/ SpeakerRestart \/ Repair
-        \/ Try \/ Deliver \/ Drop \/ Tick
+        \/ Status \/ Ready \/ Try \/ Deliver \/ Drop \/ Tick
 
 \* Oracle: high changes only at database visibility, never at a notification.
 Gone == s.now >= s.high + Margin + Lease => ~Present
@@ -204,6 +223,9 @@ BatchBound == Batch /\ s.tx = "done" => s.k[1].bound >= s.high
 CurrentPair == ~s.wrongPair
 NoRevival == ~s.revived
 Continuous == Healthy /\ s.now < Inventory => Present
+Preserved == ~s.shortened
+Normal == Upgrade /\ s.now >= s.ready + 2 => s.until <= s.now + Lease
+NoReadyRestart == ~(Upgrade /\ s.boots = 2 /\ s.ready < InitialEnd - Lease /\ s.now > InitialEnd /\ Present)
 Fresh == s.fresh => (\A i \in Controllers : s.k[i].bound <= Hold)
 Local == Case = "late" /\ s.localLower /\ ~s.staleAtTimeout /\ s.tx # "aborted"
          /\ s.row = Hold => s.k[1].bound <= Hold

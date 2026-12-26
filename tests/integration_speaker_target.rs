@@ -947,7 +947,7 @@ async fn fresh_queue_target_is_checked_before_rpc_and_finalization_even_during_a
     assert_eq!(speaker.calls(), 0);
     assert!(
         ctx.repo
-            .finish_withdrawal(&request, None)
+            .finish_withdrawal(&request, &[], None)
             .await
             .unwrap()
             .is_none()

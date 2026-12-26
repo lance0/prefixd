@@ -161,6 +161,7 @@ const DEGRADED_TEXT = new Map([
   ["blackhole_export_historical", "Blackhole export evidence is stale."],
   ["blackhole_export_error", "Blackhole export evidence is incomplete or failed."],
   ["blackhole_export_unexported", "An active blackhole is not exported to any Established router."],
+  ["upstream_blackhole_not_sent", "A blackhole may not have reached the edge router of a chosen transit provider."],
   ["flowspec_export_historical", "FlowSpec export evidence is stale."],
   ["flowspec_export_error", "FlowSpec export evidence is incomplete or failed."],
   ["flowspec_export_no_local_route", "The speaker holds no local FlowSpec route for an active rule."],

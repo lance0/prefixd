@@ -451,7 +451,7 @@ prefixd sends these events:
 | `event.outgoing_only` | A detector reported a ban as outgoing only, so the controller stored it without a rule. Sent when a new report is stored; a duplicate sends nothing. A lost database reply can lose the alert. |
 | `event.not_owned` | A stored ban matched no customer. No rule was created. The warning names the address, network, detector and reported rates. |
 | `attack.unprotected` | An open attack has no live rule, has some rules refused and at least one still live, or is `unknown` whether or not it has a live rule. Not while a scrubber diversion [protects the address](#open-attacks-without-a-rule). Sent once per attack for its current live-rule state, independently of `attack.ending` and alert subscriptions. Only for sources with [`reports_end: true`](../reference/configuration.md#open-attacks). |
-| `attack.ending` | A live rule of an open attack is due when at most 15 minutes remain to its automatic stop and at least half of the interval from its start has passed. One message per rule at this POP while the stop stays the same, never grouped. Only for sources with [`reports_end: true`](../reference/configuration.md#open-attacks). |
+| `attack.ending` | A live rule of an open attack is due when at most 15 minutes remain to its automatic stop and at least half of the interval from its start has passed. One message per rule at this POP while the stop stays the same, never grouped. Only for sources with [`reports_end: true`](../reference/configuration.md#open-attacks). Also ten minutes before the end of a [blackhole at transit providers](#blackholes-at-transit-providers), with or without an attack. |
 
 ### Rules close to automatic stop
 
@@ -509,6 +509,22 @@ router enforcement.
 - Observing playbook trials create no live rule and never warn. A dry-run rule
   warns with the usual dry-run marker and uses the dry-run advice, not
   extension.
+
+#### Blackholes at transit providers
+
+A live [blackhole at transit providers](transit-blackhole.md) has its own warning. It
+comes ten minutes before the end of the rule, or at once if less is left, also without
+an open attack and for every source. It replaces the warning above for this rule:
+
+```text
+prefixd withdraws this blackhole at 10:32 UTC. Traffic to the address can return after that. We cannot see if the attack has ended.
+```
+
+It comes once for each end; another end warns again, and after a restart or takeover it
+can come once more under the same incident key. A dry-run rule and a rule that waits for
+its withdrawal send none. If its database read fails, the next pass tries again.
+
+#### What the text says
 
 The warning text states which happens when the rule stops. When the attack
 closes at the same automatic stop, it says no further alert will come and that
@@ -822,7 +838,7 @@ details.
 | `event.outgoing_only` | Outgoing-only Report | warning | `Outgoing-only report from fastnetmon for 203.0.113.10: <reason>. Some detectors, such as FastNetMon Community, report this host once and stay silent until its ban ends, so a later incoming attack may go unreported.` |
 | `event.not_owned` | Uncovered Address | warning | `No customer covers 203.0.113.10 in 203.0.113.0/24. Report from fastnetmon: 100000 pps, 1000000000 bps. Add the address to inventory or mute it at the detector if it is not yours. Further reports for this network from this source stay silent for one hour.` |
 | `attack.unprotected` | Attack Without a Rule | warning | `1 open attack at iad1 without a complete set of rules, for customer <id>.` Then one line per attack and what to do |
-| `attack.ending` | Mitigation Ending | warning | `Mitigation for 203.0.113.10 (udp_flood) at iad1: discard, automatic stop 2026-01-18 10:32:00 UTC.` Then any blocked reason and the action that works for the rule; see [rules close to automatic stop](#rules-close-to-automatic-stop) |
+| `attack.ending` | Mitigation Ending | warning | `Mitigation for 203.0.113.10 (udp_flood) at iad1: discard, automatic stop 2026-01-18 10:32:00 UTC.` Then any blocked reason and the action that works for the rule; see [rules close to automatic stop](#rules-close-to-automatic-stop). [Blackholes at transit providers](#blackholes-at-transit-providers) have their own text |
 | `operations.degraded` | Operations Degraded | warning | `Operations degraded at iad1: pending withdrawals` |
 | `operations.recovered` | Operations Recovered | info | `Operations recovered at iad1: pending withdrawals` |
 

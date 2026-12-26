@@ -226,6 +226,7 @@ migrated by a newer release:
 | `mitigations` | Desired match, action, expiry, POP and lifecycle status |
 | `withdrawal_requests` | Immutable pending and completed deletion operations |
 | `speaker_targets`, `speaker_pop_bindings` | Registered target identity and exclusive POP assignment |
+| `controller_ready` | Version and time of the last controller that became ready, per lease owner |
 | `automation_controls`, `automation_paused_events` | Pause state of automatic mitigations per POP, and the events each pause recorded |
 | `flowspec_announcements` | Legacy table: this version writes no rows and keeps it for schema compatibility and legacy-data checks |
 | Signal groups and their event links | Correlation history and contributing sources |

@@ -31,7 +31,7 @@ fn finish_elsewhere(f: &Fixture, end: impl FnOnce() + Send + 'static) {
         end();
         let stored = repo.pending_withdrawals(None);
         for request in stored.now_or_never().unwrap().unwrap() {
-            let done = repo.finish_withdrawal(&request, None);
+            let done = repo.finish_withdrawal(&request, &[], None);
             done.now_or_never().unwrap().unwrap().unwrap();
         }
     }));

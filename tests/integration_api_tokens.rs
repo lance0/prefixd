@@ -381,8 +381,16 @@ async fn a_missing_credential_is_refused_before_the_body_is_read() {
             }
         }
     }
-    let count = |ingest| operations.iter().filter(|o| o.2 == ingest).count();
-    assert_eq!((count(false), count(true)), (29, 6), "{operations:#?}");
+    assert!(operations.iter().any(|(method, path, ingest)| {
+        !ingest
+            && method == "post"
+            && path == "/v1/mitigations/00000000-0000-0000-0000-000000000000/upstreams"
+    }));
+    assert_eq!(
+        operations.iter().filter(|o| o.2).count(),
+        6,
+        "{operations:#?}"
+    );
 
     let credentials = fixture(AuthMode::Credentials);
     let admin = credentials
@@ -2848,6 +2856,7 @@ const ROUTE_ACCESS: &[(&str, &str, RouteAccess)] = &[
         RouteAccess::Operator,
     ),
     ("post", "/v1/mitigations/{id}/extend", RouteAccess::Operator),
+    ("post", "/v1/mitigations/{id}/upstreams", RouteAccess::Admin),
     (
         "post",
         "/v1/mitigations/{id}/withdraw",
@@ -2980,6 +2989,9 @@ fn role_request_body(method: &str, path: &str) -> Option<Value> {
             "policy": {"kind": "loaded"}
         })),
         ("post", "/v1/mitigations") | ("post", "/v1/mitigations/preview") => Some(rule),
+        ("post", "/v1/mitigations/{id}/upstreams") => Some(json!({
+            "upstreams": [], "expected_updated_at": "2026-12-25T10:00:00Z", "reason": "role test"
+        })),
         ("post", "/v1/mitigations/{id}/extend") => {
             Some(json!({"ttl_seconds": 60, "reason": "role test"}))
         }

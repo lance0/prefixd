@@ -436,6 +436,7 @@ pub(super) async fn withdraw_one(
     actor: &str,
     reason: &str,
     turn: &Turn,
+    sessions: &crate::domain::SessionRead<'_>,
 ) -> Answer {
     let failed = |error| {
         let error = storage_error(error, "operator withdrawal");
@@ -500,7 +501,7 @@ pub(super) async fn withdraw_one(
     // A competing or previous request owns its original operation. A second
     // click is a status answer, never permission for another interactive RPC.
     if proposed == saved.operation_id && turn.ensure().is_ok() {
-        match complete_withdrawal(state, repo.as_ref(), &saved, turn).await {
+        match complete_withdrawal(state, repo.as_ref(), &saved, turn, sessions).await {
             Ok(done) => {
                 tracing::info!(mitigation_id = %id, operator = %actor, "mitigation withdrawn");
                 return Ok((done, None));

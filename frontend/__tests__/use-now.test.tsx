@@ -7,7 +7,9 @@ import type { Event, LocalFlowSpecRule, Mitigation, SignalGroup } from "@/lib/ap
 import { appWrapper, deferred, failure, json, useFakeController, type ApiRequest } from "./support/fake-controller"
 
 const controller = useFakeController()
-const at = (seconds: number) => new Date(Date.now() + seconds * 1000).toISOString()
+// One clock per test: equal ages are equal times, however long the setup takes.
+let start = Date.now()
+const at = (seconds: number) => new Date(start + seconds * 1000).toISOString()
 
 function rule(id: string, victim_ip: string, overrides: Partial<Mitigation> = {}): Mitigation {
   return {
@@ -42,6 +44,7 @@ function show() {
 }
 
 beforeEach(() => {
+  start = Date.now()
   mitigations = [rule("held", "203.0.113.1"), rule("missing", "203.0.113.2")]
   groups = []
   events = []

@@ -85,8 +85,9 @@ async fn mute_event_releases_queued_withdrawal_after_one_timeout() {
     // Every further attempt would also hang. Queue a real operator behind the first.
     speaker.block_flowspec_adds.store(true, SeqCst);
     let turn = f.state.fence.begin_turn().unwrap();
+    let sessions = crate::domain::SessionRead::new(&f.state.settings.blackhole);
     let mut withdraw = std::pin::pin!(super::super::withdraw_one(
-        &f.state, id, "admin", "resolved", &turn
+        &f.state, id, "admin", "resolved", &turn, &sessions
     ));
     let reads = f.repo.lifecycle_read_counts().0;
     assert!(poll!(&mut withdraw).is_pending());
@@ -154,9 +155,11 @@ async fn only_complete_inventory_repairs_live_unsent_rows_once() {
     assert_eq!(speaker.flowspec_adds.load(SeqCst), 1);
     let id = response.mitigation_ids[7];
     let turn = f.state.fence.begin_turn().unwrap();
-    let (done, pending) = super::super::withdraw_one(&f.state, id, "admin", "resolved", &turn)
-        .await
-        .unwrap();
+    let sessions = crate::domain::SessionRead::new(&f.state.settings.blackhole);
+    let (done, pending) =
+        super::super::withdraw_one(&f.state, id, "admin", "resolved", &turn, &sessions)
+            .await
+            .unwrap();
     assert!(pending.is_none());
     assert_eq!(done.status, MitigationStatus::Withdrawn);
     let pass = crate::scheduler::ReconciliationLoop::new(

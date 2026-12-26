@@ -1,6 +1,6 @@
 use super::*;
 use crate::alerting::{EndingWarning, EndingWindow};
-use crate::domain::{AttackRule, RenewalDecision, RenewalIndex, RenewalPolicy};
+use crate::domain::{AttackRule, Mitigation, RenewalDecision, RenewalIndex, RenewalPolicy};
 use uuid::Uuid;
 
 pub(crate) struct Outlook {
@@ -9,6 +9,8 @@ pub(crate) struct Outlook {
     lifetime_capped: bool,
     expires_at: Timestamp,
     action: crate::domain::ActionType,
+    /// [`provider_warnings`] warns for this rule from its own end.
+    own_warning: bool,
 }
 
 impl Outlook {
@@ -83,6 +85,7 @@ pub(crate) async fn rule_outlook(
                             }),
                         expires_at: rule.expires_at,
                         action: rule.action_type,
+                        own_warning: has_own_warning(state, rule),
                     },
                 );
             }
@@ -98,6 +101,7 @@ pub(crate) async fn rule_outlook(
 pub(super) struct AttackWindow {
     pub unprotected: UnprotectedWindow,
     pub ending: EndingWindow,
+    pub provider_ending: EndingWindow,
 }
 
 #[derive(Default)]
@@ -132,7 +136,7 @@ pub(super) async fn warnings(state: &AppState, rows: &[AttackRow]) -> Result<War
             continue;
         };
         warnings.live.insert(id);
-        if !o.due(now) {
+        if o.own_warning || !o.due(now) {
             continue;
         }
         warnings.due.push(EndingWarning {
@@ -143,7 +147,46 @@ pub(super) async fn warnings(state: &AppState, rows: &[AttackRow]) -> Result<War
             stop: o.decision.stop,
             blocked: o.decision.blocked,
             lifetime_capped: o.lifetime_capped,
-            closes_at: row.ingested_at.checked_add(age).unwrap_or(Timestamp::MAX),
+            closes_at: Some(row.ingested_at.checked_add(age).unwrap_or(Timestamp::MAX)),
+        });
+    }
+    Ok(warnings)
+}
+
+/// In dry-run, or for a dry-run row, prefixd withdraws nothing at the end.
+fn has_own_warning(state: &AppState, rule: &Mitigation) -> bool {
+    rule.upstreams.is_some() && !rule.is_dry_run_origin() && !state.is_dry_run()
+}
+
+/// Live blackholes with transit providers that end within ten minutes, whether or
+/// not an attack is open.
+pub(super) async fn provider_warnings(state: &AppState) -> Result<Warnings> {
+    let now = state.clock.now();
+    let deadline = Instant::now() + READ_TIMEOUT;
+    let read = async {
+        let repo = state.repo.clone().for_bounded_reads(deadline)?;
+        let until = now + jiff::SignedDuration::from_mins(10);
+        repo.ending_upstream_blackholes(&state.settings.pop, until)
+            .await
+    };
+    let rows = tokio::time::timeout_at(deadline, read)
+        .await
+        .unwrap_or(Err(PrefixdError::DatabaseBudgetExceeded))?;
+    let mut warnings = Warnings::default();
+    for row in rows {
+        if row.expires_at <= now || !has_own_warning(state, &row) {
+            continue;
+        }
+        warnings.live.insert(row.mitigation_id);
+        warnings.due.push(EndingWarning {
+            mitigation_id: row.mitigation_id,
+            victim_ip: row.victim_ip,
+            vector: row.vector.to_string(),
+            action: row.action_type,
+            stop: row.expires_at,
+            blocked: None,
+            lifetime_capped: false,
+            closes_at: None,
         });
     }
     Ok(warnings)
