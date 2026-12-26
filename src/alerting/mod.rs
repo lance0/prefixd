@@ -252,6 +252,10 @@ pub struct Alert {
     pub actor_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actor_id: Option<String>,
+    /// Controller router-session detail for destination-specific escaping of
+    /// speaker-provided peer descriptions. Not serialized into generic webhooks.
+    #[serde(skip)]
+    router_session_news: Option<crate::domain::RouterSessionNews>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -410,6 +414,7 @@ impl Alert {
             resolved_at: None,
             actor_type: None,
             actor_id: None,
+            router_session_news: None,
         }
     }
 
@@ -418,6 +423,7 @@ impl Alert {
     pub fn operations_incident(
         incident: &crate::domain::OperationsIncident,
         detectors: &crate::domain::DetectorNews,
+        router_sessions: &crate::domain::RouterSessionNews,
     ) -> Self {
         let causes_text: Vec<String> = incident
             .causes
@@ -430,16 +436,45 @@ impl Alert {
         } else {
             &no_news
         };
+        let sanitized_router_sessions =
+            if incident.kind == crate::domain::OperationsIncidentKind::Controller {
+                Some(crate::domain::RouterSessionNews {
+                    down: router_sessions
+                        .down
+                        .iter()
+                        .map(|peer| crate::domain::RouterSessionDownPeer {
+                            peer_address: peer.peer_address.clone(),
+                            down_state: peer.down_state.clone(),
+                            description: crate::domain::sanitize_peer_description(
+                                peer.description.as_deref(),
+                            ),
+                        })
+                        .collect(),
+                    established_again: router_sessions.established_again,
+                    disabled: router_sessions.disabled,
+                    removed: router_sessions.removed,
+                })
+            } else {
+                None
+            };
+        let router_suffix = match (incident.resolved_at, sanitized_router_sessions.as_ref()) {
+            (None, Some(news)) => {
+                news.degraded_text(&incident.pop, &incident.causes, str::to_owned)
+            }
+            (Some(_), Some(news)) => news.recovered_text(&incident.pop),
+            (_, None) => String::new(),
+        };
         let (event_type, severity, title, message) = match incident.resolved_at {
             None => (
                 AlertEventType::OperationsDegraded,
                 AlertSeverity::Warning,
                 "Operations Degraded",
                 format!(
-                    "Operations degraded at {}: {}{}",
+                    "Operations degraded at {}: {}{}{}",
                     incident.pop,
                     causes_text.join(", "),
-                    detectors.degraded_text(&incident.causes)
+                    detectors.degraded_text(&incident.causes),
+                    router_suffix,
                 ),
             ),
             Some(_) => (
@@ -448,16 +483,18 @@ impl Alert {
                 "Operations Recovered",
                 if causes_text.is_empty() {
                     format!(
-                        "Operations recovered at {}{}",
+                        "Operations recovered at {}{}{}",
                         incident.pop,
-                        detectors.recovered_text()
+                        detectors.recovered_text(),
+                        router_suffix,
                     )
                 } else {
                     format!(
-                        "Operations recovered at {}: {}{}",
+                        "Operations recovered at {}: {}{}{}",
                         incident.pop,
                         causes_text.join(", "),
-                        detectors.recovered_text()
+                        detectors.recovered_text(),
+                        router_suffix,
                     )
                 },
             ),
@@ -474,8 +511,49 @@ impl Alert {
             causes_text,
             opened_at: Some(incident.opened_at),
             resolved_at: incident.resolved_at,
+            router_session_news: sanitized_router_sessions,
             ..Self::empty()
         }
+    }
+
+    /// Alert message with any speaker-provided peer descriptions passed through
+    /// `escape_description`. Returns `self.message` unchanged when no peer
+    /// descriptions are present.
+    pub(crate) fn message_with_escaped_descriptions(
+        &self,
+        escape_description: impl FnMut(&str) -> String,
+    ) -> std::borrow::Cow<'_, str> {
+        let Some(news) = self
+            .router_session_news
+            .as_ref()
+            .filter(|news| news.has_descriptions())
+        else {
+            return std::borrow::Cow::Borrowed(&self.message);
+        };
+        let Some(pop) = self.pop.as_deref() else {
+            return std::borrow::Cow::Borrowed(&self.message);
+        };
+        if self.resolved_at.is_some()
+            || !self
+                .causes
+                .iter()
+                .any(|cause| cause == crate::domain::CAUSE_ROUTER_SESSION_DOWN)
+        {
+            return std::borrow::Cow::Borrowed(&self.message);
+        }
+        std::borrow::Cow::Owned(format!(
+            "Operations degraded at {pop}: {}{}",
+            self.causes_text.join(", "),
+            news.degraded_text(pop, &self.causes, escape_description)
+        ))
+    }
+
+    pub(crate) fn has_untrusted_text(&self) -> bool {
+        self.actor().is_some()
+            || self
+                .router_session_news
+                .as_ref()
+                .is_some_and(crate::domain::RouterSessionNews::has_descriptions)
     }
 
     /// PagerDuty deduplication key and Opsgenie alias.
@@ -5703,8 +5781,8 @@ destinations:
                     lifecycle_alert(AlertEventType::MitigationWithdrawn, "mit-reload"),
                 ),
                 (
-                    Alert::operations_incident(&incident, &NO_NEWS),
-                    Alert::operations_incident(&recovery, &NO_NEWS),
+                    Alert::operations_incident(&incident, &NO_NEWS, &NO_ROUTER_NEWS),
+                    Alert::operations_incident(&recovery, &NO_NEWS, &NO_ROUTER_NEWS),
                 ),
             ] {
                 let (base, mut hits, release, server) =
@@ -6296,6 +6374,13 @@ destinations:
         is_source_unknown: false,
     };
 
+    const NO_ROUTER_NEWS: crate::domain::RouterSessionNews = crate::domain::RouterSessionNews {
+        down: Vec::new(),
+        established_again: 0,
+        disabled: 0,
+        removed: 0,
+    };
+
     fn operations_incident(resolved: bool) -> crate::domain::OperationsIncident {
         let opened_at = jiff::Timestamp::now();
         crate::domain::OperationsIncident {
@@ -6306,6 +6391,7 @@ destinations:
                 crate::domain::CAUSE_SPEAKER_OBSERVATION.into(),
                 crate::domain::CAUSE_WITHDRAWAL_PENDING.into(),
             ],
+            detail: None,
             opened_at,
             updated_at: opened_at,
             resolved_at: resolved.then(jiff::Timestamp::now),
@@ -6369,7 +6455,11 @@ destinations:
         });
         let incident = operations_incident(false);
         let results = service
-            .dispatch(&Alert::operations_incident(&incident, &NO_NEWS))
+            .dispatch(&Alert::operations_incident(
+                &incident,
+                &NO_NEWS,
+                &NO_ROUTER_NEWS,
+            ))
             .await;
         assert_eq!(results.len(), 1, "{results:?}");
         assert_eq!(results[0].0, 1);
@@ -6401,12 +6491,13 @@ destinations:
 
     #[test]
     fn operations_alerts_map_severity_and_text() {
-        let degraded = Alert::operations_incident(&operations_incident(false), &NO_NEWS);
+        let degraded =
+            Alert::operations_incident(&operations_incident(false), &NO_NEWS, &NO_ROUTER_NEWS);
         assert_eq!(degraded.event_type, AlertEventType::OperationsDegraded);
         assert_eq!(degraded.severity.label(), "warning");
         assert!(!degraded.resolves());
         let incident = operations_incident(true);
-        let recovered = Alert::operations_incident(&incident, &NO_NEWS);
+        let recovered = Alert::operations_incident(&incident, &NO_NEWS, &NO_ROUTER_NEWS);
         assert_eq!(recovered.event_type, AlertEventType::OperationsRecovered);
         assert_eq!(recovered.severity.label(), "info");
         assert_eq!(
@@ -6464,7 +6555,7 @@ destinations:
                 is_check_removed: false,
                 is_source_unknown: false,
             };
-            let alert = Alert::operations_incident(&incident, &news);
+            let alert = Alert::operations_incident(&incident, &news, &NO_ROUTER_NEWS);
             assert_eq!(alert.causes, incident.causes);
             assert_eq!(
                 alert.causes_text,
@@ -6503,9 +6594,10 @@ destinations:
             is_check_removed: true,
             is_source_unknown: false,
         };
-        let open = Alert::operations_incident(&operations_incident(false), &news);
+        let open = Alert::operations_incident(&operations_incident(false), &news, &NO_ROUTER_NEWS);
         assert!(!open.message.contains("fastnetmon"), "{}", open.message);
-        let controller_recovered = Alert::operations_incident(&operations_incident(true), &news);
+        let controller_recovered =
+            Alert::operations_incident(&operations_incident(true), &news, &NO_ROUTER_NEWS);
         assert_eq!(
             controller_recovered.message,
             "Operations recovered at pop-a: speaker session state unreadable, pending withdrawals"
@@ -6513,7 +6605,7 @@ destinations:
         let mut detector_resolved = operations_incident(true);
         detector_resolved.kind = crate::domain::OperationsIncidentKind::Detector;
         detector_resolved.causes = vec![CAUSE_DETECTOR_SILENT.into()];
-        let recovered = Alert::operations_incident(&detector_resolved, &news);
+        let recovered = Alert::operations_incident(&detector_resolved, &news, &NO_ROUTER_NEWS);
         assert_eq!(
             recovered.message,
             "Operations recovered at pop-a: detector heartbeat missing. A detector check was \
@@ -6531,8 +6623,8 @@ destinations:
             ..degraded_incident.clone()
         };
         let id = degraded_incident.incident_id.to_string();
-        let degraded = Alert::operations_incident(&degraded_incident, &NO_NEWS);
-        let recovered = Alert::operations_incident(&recovered_incident, &NO_NEWS);
+        let degraded = Alert::operations_incident(&degraded_incident, &NO_NEWS, &NO_ROUTER_NEWS);
+        let recovered = Alert::operations_incident(&recovered_incident, &NO_NEWS, &NO_ROUTER_NEWS);
 
         let trigger = pagerduty::build_payload(&degraded, "key");
         assert_eq!(trigger["event_action"], "trigger");
@@ -6600,6 +6692,7 @@ destinations:
             pop: "pop-a".into(),
             kind: crate::domain::OperationsIncidentKind::Controller,
             causes: vec![crate::domain::CAUSE_WITHDRAWAL_PENDING.into()],
+            detail: None,
             opened_at,
             updated_at: opened_at,
             resolved_at: None,
@@ -6609,6 +6702,7 @@ destinations:
             pop: "pop-a".into(),
             kind: crate::domain::OperationsIncidentKind::Detector,
             causes: vec![crate::domain::CAUSE_DETECTOR_SILENT.into()],
+            detail: None,
             opened_at,
             updated_at: opened_at,
             resolved_at: None,
@@ -6616,14 +6710,15 @@ destinations:
         let ctrl_id = ctrl.incident_id.to_string();
         let det_id = det.incident_id.to_string();
         assert_ne!(ctrl_id, det_id);
-        let ctrl_open = Alert::operations_incident(&ctrl, &NO_NEWS);
-        let det_open = Alert::operations_incident(&det, &NO_NEWS);
+        let ctrl_open = Alert::operations_incident(&ctrl, &NO_NEWS, &NO_ROUTER_NEWS);
+        let det_open = Alert::operations_incident(&det, &NO_NEWS, &NO_ROUTER_NEWS);
         let det_closed = Alert::operations_incident(
             &crate::domain::OperationsIncident {
                 resolved_at: Some(jiff::Timestamp::now()),
                 ..det.clone()
             },
             &NO_NEWS,
+            &NO_ROUTER_NEWS,
         );
         let ctrl_closed = Alert::operations_incident(
             &crate::domain::OperationsIncident {
@@ -6631,6 +6726,7 @@ destinations:
                 ..ctrl.clone()
             },
             &NO_NEWS,
+            &NO_ROUTER_NEWS,
         );
 
         assert_eq!(
@@ -6690,6 +6786,7 @@ destinations:
         service.notify(Alert::operations_incident(
             &operations_incident(false),
             &NO_NEWS,
+            &NO_ROUTER_NEWS,
         ));
         tokio::time::timeout(Duration::from_secs(2), slow_accepted.recv())
             .await
@@ -6748,6 +6845,7 @@ destinations:
             .dispatch(&Alert::operations_incident(
                 &operations_incident(false),
                 &NO_NEWS,
+                &NO_ROUTER_NEWS,
             ))
             .await;
         drop(guard);
@@ -6840,5 +6938,165 @@ destinations:
         );
         assert!(errors.is_empty(), "{errors:?}");
         assert!(incoming.destinations[0].operations());
+    }
+
+    /// Rules 2, 4, 8, 9: router session alerts sort and cap at 32 peers,
+    /// distinguish established vs disabled/removed on resolution, strip control
+    /// characters, and escape speaker-provided descriptions in every chat
+    /// destination without leaking secrets.
+    #[test]
+    fn router_session_alerts_format_cap_and_escape_descriptions_in_all_destinations() {
+        use crate::domain::{CAUSE_ROUTER_SESSION_DOWN, RouterSessionDownPeer, RouterSessionNews};
+
+        let mut incident = operations_incident(false);
+        incident.pop = "east".into();
+        incident.causes = vec![CAUSE_ROUTER_SESSION_DOWN.into()];
+
+        // 35 unsorted peers -> sorted, first 32 shown + "3 more".
+        let many: Vec<RouterSessionDownPeer> = (0..35)
+            .rev()
+            .map(|index| RouterSessionDownPeer {
+                peer_address: format!("192.0.2.{index:02}"),
+                down_state: "active".into(),
+                description: None,
+            })
+            .collect();
+        let capped = Alert::operations_incident(
+            &incident,
+            &NO_NEWS,
+            &RouterSessionNews {
+                down: many,
+                ..Default::default()
+            },
+        );
+        assert!(
+            capped
+                .message
+                .starts_with("Operations degraded at east: router session down. Router sessions at east: 35 down (192.0.2.00: active, "),
+            "{}",
+            capped.message
+        );
+        assert!(capped.message.ends_with(", 3 more)"), "{}", capped.message);
+        assert!(!capped.message.contains("192.0.2.32"), "{}", capped.message);
+
+        // Untrusted description with HTML, mentions, markdown links, backticks and control chars.
+        let hostile = "edge-1 <!here> @everyone `[x](https://evil.example)` <b>&</b>\n\x1b[31m";
+        let escaped_alert = Alert::operations_incident(
+            &incident,
+            &NO_NEWS,
+            &RouterSessionNews {
+                down: vec![RouterSessionDownPeer {
+                    peer_address: "192.0.2.1".into(),
+                    down_state: "max_prefix_latched".into(),
+                    description: Some(hostile.into()),
+                }],
+                ..Default::default()
+            },
+        );
+        // Control characters stripped everywhere.
+        assert!(!escaped_alert.message.contains('\n'));
+        assert!(!escaped_alert.message.contains('\x1b'));
+
+        // Slack: mrkdwn escaped and parse=none.
+        let slack_payload = slack::build_payload(&escaped_alert, None);
+        assert_eq!(slack_payload["parse"], "none");
+        let slack_text = slack_payload["blocks"][1]["text"]["text"].as_str().unwrap();
+        assert!(slack_text.contains("&lt;!here&gt;"), "{slack_text}");
+        assert!(
+            slack_text.contains("&lt;b&gt;&amp;&lt;/b&gt;"),
+            "{slack_text}"
+        );
+        assert!(!slack_text.contains("<!here>"), "{slack_text}");
+        assert!(!slack_text.contains('`'), "{slack_text}");
+
+        // Discord: allowed_mentions empty and markdown/mentions escaped.
+        let discord_payload = discord::build_payload(&escaped_alert);
+        assert_eq!(
+            discord_payload["allowed_mentions"]["parse"],
+            serde_json::json!([])
+        );
+        let discord_desc = discord_payload["embeds"][0]["description"]
+            .as_str()
+            .unwrap();
+        assert!(discord_desc.contains(r"\@everyone"), "{discord_desc}");
+        assert!(
+            discord_desc.contains(r"\[x\]\(https://evil.example\)"),
+            "{discord_desc}"
+        );
+        assert!(!discord_desc.contains('`'), "{discord_desc}");
+
+        // Teams: Adaptive Card Markdown escaped in description.
+        let teams_payload = teams::build_payload(&escaped_alert);
+        let teams_text = teams_payload["attachments"][0]["content"]["body"][1]["text"]
+            .as_str()
+            .unwrap();
+        assert!(teams_text.contains(r"\@everyone"), "{teams_text}");
+        assert!(
+            teams_text.contains(r"\[x\]\(https:\/\/evil\.example\)"),
+            "{teams_text}"
+        );
+
+        // Telegram: HTML escaped.
+        let telegram_text = telegram::build_message(&escaped_alert);
+        assert!(
+            telegram_text.contains("&lt;b&gt;&amp;&lt;/b&gt;"),
+            "{telegram_text}"
+        );
+        assert!(!telegram_text.contains("<b>&</b>"), "{telegram_text}");
+
+        // PagerDuty, Opsgenie, Generic: carry router session down cause and plain sanitized text.
+        let pd = pagerduty::build_payload(&escaped_alert, "key");
+        assert_eq!(
+            pd["payload"]["custom_details"]["causes"],
+            "router session down"
+        );
+        let og = opsgenie::build_payload(&escaped_alert);
+        assert_eq!(og["details"]["causes"], "router session down");
+        let generic_json = serde_json::to_value(&escaped_alert).unwrap();
+        assert_eq!(
+            generic_json["causes"],
+            serde_json::json!(["router_session_down"])
+        );
+        assert_eq!(
+            generic_json["causes_text"],
+            serde_json::json!(["router session down"])
+        );
+        assert!(generic_json.get("router_session_news").is_none());
+
+        // Resolution wording: exact example from design; retired peers never called established.
+        let resolved_incident = crate::domain::OperationsIncident {
+            resolved_at: Some(jiff::Timestamp::now()),
+            ..incident
+        };
+        let mixed = Alert::operations_incident(
+            &resolved_incident,
+            &NO_NEWS,
+            &RouterSessionNews {
+                down: Vec::new(),
+                established_again: 2,
+                disabled: 1,
+                removed: 1,
+            },
+        );
+        assert_eq!(
+            mixed.message,
+            "Operations recovered at east: router session down. Router sessions at east: 2 established again; 1 disabled, 1 removed."
+        );
+        let disabled_only = Alert::operations_incident(
+            &resolved_incident,
+            &NO_NEWS,
+            &RouterSessionNews {
+                down: Vec::new(),
+                established_again: 0,
+                disabled: 1,
+                removed: 0,
+            },
+        );
+        assert_eq!(
+            disabled_only.message,
+            "Operations recovered at east: router session down. Router sessions at east: 1 disabled."
+        );
+        assert!(!disabled_only.message.contains("established again"));
+        assert!(!disabled_only.message.contains("connected again"));
     }
 }

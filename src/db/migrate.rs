@@ -252,6 +252,11 @@ pub const MIGRATIONS: &[(i32, &str, &str)] = &[
         "controller_ready",
         include_str!("../../migrations/046_controller_ready.sql"),
     ),
+    (
+        47,
+        "router_session_incidents",
+        include_str!("../../migrations/047_router_session_incidents.sql"),
+    ),
 ];
 
 /// The highest version this binary knows. A database recording a higher

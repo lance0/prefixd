@@ -772,3 +772,212 @@ async fn operations_incident_upsert_for_a_closed_episode_opens_nothing() {
         .unwrap();
     assert_eq!(rows, 1, "a closed episode's upsert opened a new incident");
 }
+
+#[tokio::test]
+async fn controller_commit_applies_peers_and_incident_atomically_and_enforces_fence() {
+    use crate::domain::{
+        CAUSE_ROUTER_SESSION_DOWN, ControllerIncidentWrite, ControllerOperationsCommit,
+        ControllerOperationsCommitResult, RouterSessionPeer, RouterSessionPeerChanges,
+        SpeakerTarget,
+    };
+
+    let (_container, pool) = postgres().await;
+    let repo = Repository::new(pool.clone());
+    let settings: crate::config::Settings =
+        crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+    let target = SpeakerTarget::from_config(&settings.bgp).unwrap();
+    let binding = repo
+        .register_speaker_target("pop-r", &target, false)
+        .await
+        .unwrap();
+    let target_id = binding.target_id();
+
+    let fence = ControllerFence::new(true);
+    let epoch = fence.epoch().unwrap();
+    let held = (&fence, epoch);
+
+    // 1. Atomic open + peer upsert commits both.
+    let peer_down = RouterSessionPeerChanges {
+        target_id,
+        upserts: vec![RouterSessionPeer {
+            peer_address: "192.0.2.1".into(),
+            confirmed_down: true,
+            down_state: Some("active".into()),
+            description: Some("edge-1".into()),
+        }],
+        deletes: Vec::new(),
+    };
+    let open = repo
+        .commit_controller_operations(
+            "pop-r",
+            &ControllerOperationsCommit {
+                peer_changes: Some(&peer_down),
+                incident: ControllerIncidentWrite::Upsert {
+                    causes: &causes(&[CAUSE_ROUTER_SESSION_DOWN]),
+                    detail: Some("Router sessions at pop-r: 1 down (192.0.2.1 (edge-1): active)"),
+                    expected: None,
+                },
+            },
+            Some(held),
+            None,
+        )
+        .await
+        .unwrap();
+    let ControllerOperationsCommitResult::Upsert(open) = open else {
+        panic!("expected upsert");
+    };
+    assert!(open.opened && !open.updated && !open.detail_updated && !open.stale);
+    assert_eq!(
+        open.incident.detail.as_deref(),
+        Some("Router sessions at pop-r: 1 down (192.0.2.1 (edge-1): active)")
+    );
+    assert_eq!(
+        repo.router_session_peers("pop-r", target_id).await.unwrap(),
+        peer_down.upserts
+    );
+
+    // 2. Detail-only update updates detail + peer row without marking `updated` (causes unchanged).
+    let second_down = RouterSessionPeerChanges {
+        target_id,
+        upserts: vec![RouterSessionPeer {
+            peer_address: "192.0.2.2".into(),
+            confirmed_down: true,
+            down_state: Some("connect".into()),
+            description: None,
+        }],
+        deletes: Vec::new(),
+    };
+    let detail_only = repo
+        .commit_controller_operations(
+            "pop-r",
+            &ControllerOperationsCommit {
+                peer_changes: Some(&second_down),
+                incident: ControllerIncidentWrite::Upsert {
+                    causes: &causes(&[CAUSE_ROUTER_SESSION_DOWN]),
+                    detail: Some(
+                        "Router sessions at pop-r: 2 down (192.0.2.1 (edge-1): active, 192.0.2.2: connect)",
+                    ),
+                    expected: Some((open.incident.incident_id, open.incident.causes.as_slice())),
+                },
+            },
+            Some(held),
+            None,
+        )
+        .await
+        .unwrap();
+    let ControllerOperationsCommitResult::Upsert(detail_only) = detail_only else {
+        panic!("expected upsert");
+    };
+    assert!(!detail_only.opened && !detail_only.updated && detail_only.detail_updated);
+    assert_eq!(
+        repo.router_session_peers("pop-r", target_id)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 3. Stale expected episode must reject BOTH peer changes and incident mutation.
+    let bogus_peer = RouterSessionPeerChanges {
+        target_id,
+        upserts: vec![RouterSessionPeer {
+            peer_address: "192.0.2.99".into(),
+            confirmed_down: false,
+            down_state: None,
+            description: None,
+        }],
+        deletes: vec!["192.0.2.1".into()],
+    };
+    let stale = repo
+        .commit_controller_operations(
+            "pop-r",
+            &ControllerOperationsCommit {
+                peer_changes: Some(&bogus_peer),
+                incident: ControllerIncidentWrite::Upsert {
+                    causes: &causes(&[CAUSE_ROUTER_SESSION_DOWN]),
+                    detail: Some("should not land"),
+                    expected: Some((Uuid::new_v4(), open.incident.causes.as_slice())),
+                },
+            },
+            Some(held),
+            None,
+        )
+        .await
+        .unwrap();
+    let ControllerOperationsCommitResult::Upsert(stale) = stale else {
+        panic!("expected stale upsert");
+    };
+    assert!(stale.stale);
+    assert_eq!(
+        repo.router_session_peers("pop-r", target_id)
+            .await
+            .unwrap()
+            .len(),
+        2,
+        "stale episode must not mutate router_session_peers"
+    );
+
+    // 4. Lost fence refuses peer-only and incident writes.
+    fence.set(false);
+    assert!(matches!(
+        repo.commit_controller_operations(
+            "pop-r",
+            &ControllerOperationsCommit {
+                peer_changes: Some(&bogus_peer),
+                incident: ControllerIncidentWrite::None,
+            },
+            Some(held),
+            None,
+        )
+        .await,
+        Err(PrefixdError::FenceLost)
+    ));
+    assert_eq!(
+        repo.router_session_peers("pop-r", target_id)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 5. Atomic resolve + peer delete commits both under new active epoch.
+    fence.set(true);
+    let epoch2 = fence.epoch().unwrap();
+    let resolve_peers = RouterSessionPeerChanges {
+        target_id,
+        upserts: vec![RouterSessionPeer {
+            peer_address: "192.0.2.1".into(),
+            confirmed_down: false,
+            down_state: None,
+            description: None,
+        }],
+        deletes: vec!["192.0.2.2".into()],
+    };
+    let resolved = repo
+        .commit_controller_operations(
+            "pop-r",
+            &ControllerOperationsCommit {
+                peer_changes: Some(&resolve_peers),
+                incident: ControllerIncidentWrite::Resolve {
+                    incident_id: open.incident.incident_id,
+                    causes: &open.incident.causes,
+                    detail: Some("Router sessions at pop-r: 1 established again; 1 disabled."),
+                },
+            },
+            Some((&fence, epoch2)),
+            None,
+        )
+        .await
+        .unwrap();
+    let ControllerOperationsCommitResult::Resolved(Some(resolved)) = resolved else {
+        panic!("expected resolved");
+    };
+    assert_eq!(
+        resolved.detail.as_deref(),
+        Some("Router sessions at pop-r: 1 established again; 1 disabled.")
+    );
+    let peers_after = repo.router_session_peers("pop-r", target_id).await.unwrap();
+    assert_eq!(peers_after.len(), 1);
+    assert_eq!(peers_after[0].peer_address, "192.0.2.1");
+    assert!(!peers_after[0].confirmed_down);
+}

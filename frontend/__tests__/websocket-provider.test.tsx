@@ -654,6 +654,43 @@ describe("WebSocketProvider server frames", () => {
     expect(toasts()).toHaveLength(2)
   })
 
+  it("refreshes health without raising a second toast on router session detail updates or unknown causes", async () => {
+    const { socket } = await mountProvider()
+    const healthReads = () => fetches.get(JSON.stringify("health-detail")) ?? 0
+
+    const opened = testIncident({
+      incident_id: "router-1",
+      causes: ["router_session_down"],
+      detail: "Router sessions at test: 1 down (192.0.2.1: active)",
+    })
+    act(() => socket.receive({ type: "operations_incident", incident: opened }))
+    await screen.findByText("Controller incident open")
+    expect(screen.getByText("test: router session down")).toBeInTheDocument()
+    expect(toasts()).toHaveLength(1)
+
+    fetches.clear()
+    act(() => socket.receive({
+      type: "operations_incident",
+      incident: {
+        ...opened,
+        detail: "Router sessions at test: 2 down (192.0.2.1: active, 192.0.2.2: connect)",
+      },
+    }))
+    await waitFor(() => expect(healthReads()).toBeGreaterThan(0))
+    expect(toasts()).toHaveLength(1)
+
+    // Unknown future cause from a newer controller on the wire must not crash the handler.
+    act(() => {
+      socket.onmessage?.(new MessageEvent("message", {
+        data: JSON.stringify({
+          type: "operations_incident",
+          incident: { ...opened, incident_id: "future-1", causes: ["future_cause"] },
+        }),
+      }))
+    })
+    await screen.findByText("test: future_cause")
+  })
+
   it.each<[string, WsMessage]>([
     ["diversion_updated", diversionFrame],
     ["scrubber_updated", scrubberFrame],

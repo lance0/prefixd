@@ -76,6 +76,28 @@ describe("whether it is healthy", () => {
     expect(detector).toHaveTextContent("inc-8")
     expect(detector.querySelector("time")).toHaveAttribute("dateTime", "2026-12-20T07:00:00Z")
   })
+
+  it("shows router session incident detail and keeps unknown causes readable", async () => {
+    served.operations = {
+      status: "degraded",
+      incidents: [
+        {
+          incident_id: "inc-9",
+          pop: "iad1",
+          kind: "controller",
+          resolved_at: null,
+          opened_at: "2026-12-20T08:00:00Z",
+          updated_at: "2026-12-20T09:00:00Z",
+          causes: ["router_session_down", "future_cause"],
+          detail: "Router sessions at iad1: 2 down (192.0.2.1: active, 192.0.2.2: connect)",
+        },
+      ],
+    }
+    await renderSystem()
+    const controller = screen.getByLabelText("Open controller incident")
+    expect(controller).toHaveTextContent("router session down, future_cause")
+    expect(controller).toHaveTextContent("Router sessions at iad1: 2 down (192.0.2.1: active, 192.0.2.2: connect)")
+  })
 })
 
 describe("what it is allowed to do", () => {

@@ -838,7 +838,8 @@ async fn migration_038_adds_only_the_detector_causes() {
         .execute(&pool)
     };
     assert!(insert("pop-2", "detector_silent").await.is_err());
-    let rows = "SELECT md5(string_agg((to_jsonb(i) - 'kind')::text, '' ORDER BY incident_id))
+    let rows =
+        "SELECT md5(string_agg((to_jsonb(i) - 'kind' - 'detail')::text, '' ORDER BY incident_id))
                 FROM operations_incidents AS i";
     let before: String = sqlx::query_scalar(rows).fetch_one(&pool).await.unwrap();
     let check = "SELECT pg_get_constraintdef(oid) FROM pg_constraint
@@ -2505,12 +2506,22 @@ async fn migration_046_adds_the_ready_record_and_locks_no_table() {
     .execute(&mut *busy)
     .await
     .expect("lock every table");
-    prefixd::db::init_postgres_pool(&fixture.url)
+    let (version, name, sql) = MIGRATIONS[45];
+    assert_eq!((version, name), (46, "controller_ready"));
+    let mut tx = pool.begin().await.unwrap();
+    prefixd::db::migrate::set_local_lock_timeout(&mut tx)
         .await
-        .expect("migrate a busy database at 045");
+        .unwrap();
+    sqlx::raw_sql(sql)
+        .execute(&mut *tx)
+        .await
+        .expect("apply 046 while every existing table is locked");
+    tx.commit().await.unwrap();
     busy.rollback().await.unwrap();
 
-    let (_, name, sql) = MIGRATIONS[45];
+    prefixd::db::init_postgres_pool(&fixture.url)
+        .await
+        .expect("complete bootstrap after 046");
     assert_eq!(recorded(&pool).await[45].1, name);
     sqlx::query("INSERT INTO controller_ready VALUES ('owner', '0.0.0', now())")
         .execute(&pool)
@@ -2522,4 +2533,167 @@ async fn migration_046_adds_the_ready_record_and_locks_no_table() {
         .await
         .unwrap();
     assert_eq!(rows, 1);
+}
+
+#[tokio::test]
+async fn migration_047_adds_router_session_cause_detail_and_peers() {
+    use prefixd::db::RepositoryTrait;
+    use prefixd::domain::{
+        CAUSE_ROUTER_SESSION_DOWN, CAUSE_WITHDRAWAL_PENDING, OperationsIncidentKind, SpeakerTarget,
+    };
+
+    let fixture = start_postgres().await;
+    let pool = connect(&fixture).await;
+    initialize_at(&pool, 46).await;
+
+    sqlx::raw_sql(
+        r#"INSERT INTO operations_incidents (incident_id, pop, kind, causes, opened_at, updated_at, resolved_at)
+         VALUES
+           ('00000000-0000-4000-8000-000000000047', 'pop-a', 'controller',
+            ARRAY['withdrawal_pending'], now() - interval '10 minutes', now() - interval '5 minutes', NULL),
+           ('00000000-0000-4000-8000-000000000048', 'pop-a', 'controller',
+            ARRAY['withdrawal_pending'], now() - interval '2 hours', now() - interval '1 hour', now() - interval '1 hour');
+         INSERT INTO audit_log (audit_id, timestamp, actor_type, action, details_json)
+         VALUES ('00000000-0000-4000-8000-000000000097', now(), 'system', 'test', '{"keep":47}');"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed schema 46");
+
+    let audit_before: serde_json::Value =
+        sqlx::query_scalar("SELECT jsonb_agg(to_jsonb(a) ORDER BY audit_id) FROM audit_log a")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    // Bounded lock wait under a concurrent reader on operations_incidents.
+    let (version, name, sql) = MIGRATIONS[46];
+    assert_eq!((version, name), (47, "router_session_incidents"));
+    let mut reader = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE operations_incidents IN ACCESS SHARE MODE")
+        .execute(&mut *reader)
+        .await
+        .unwrap();
+    let mut blocked = pool.begin().await.unwrap();
+    prefixd::db::migrate::set_local_lock_timeout(&mut blocked)
+        .await
+        .unwrap();
+    let err = sqlx::raw_sql(sql).execute(&mut *blocked).await.unwrap_err();
+    assert_eq!(
+        err.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("55P03"),
+        "{err}"
+    );
+    blocked.rollback().await.unwrap();
+    reader.rollback().await.unwrap();
+
+    let migrated = prefixd::db::init_postgres_pool(&fixture.url)
+        .await
+        .expect("migrate 46 -> 47");
+    assert_eq!(recorded(&pool).await[46].1, "router_session_incidents");
+
+    // Existing rows and audit log stay intact; detail starts NULL.
+    let audit_after: serde_json::Value =
+        sqlx::query_scalar("SELECT jsonb_agg(to_jsonb(a) ORDER BY audit_id) FROM audit_log a")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audit_after, audit_before);
+
+    let repo = prefixd::db::Repository::new(migrated);
+    let open = repo.open_operations_incidents("pop-a").await.unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].causes, vec![CAUSE_WITHDRAWAL_PENDING]);
+    assert!(open[0].detail.is_none());
+
+    // router_session_down accepted in controller class, refused in detector or mixed open rows.
+    let opened = repo
+        .record_operations_degraded(
+            "pop-b",
+            OperationsIncidentKind::Controller,
+            &[CAUSE_ROUTER_SESSION_DOWN.into()],
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(opened.opened);
+    assert_eq!(opened.incident.causes, vec![CAUSE_ROUTER_SESSION_DOWN]);
+
+    for (kind, causes) in [
+        ("detector", &["router_session_down"][..]),
+        (
+            "controller",
+            &["router_session_down", "detector_silent"][..],
+        ),
+        ("controller", &["bogus"][..]),
+    ] {
+        assert!(
+            sqlx::query(
+                "INSERT INTO operations_incidents (pop, kind, causes) VALUES ('pop-bad', $1, $2)",
+            )
+            .bind(kind)
+            .bind(causes)
+            .execute(&pool)
+            .await
+            .is_err(),
+            "constraint must refuse ({kind}, {causes:?})"
+        );
+    }
+
+    // router_session_peers enforces foreign key to speaker_targets and state invariants.
+    let settings = common::test_settings();
+    let target = SpeakerTarget::from_config(&settings.bgp).unwrap();
+    let binding = repo
+        .register_speaker_target("pop-b", &target, false)
+        .await
+        .unwrap();
+    let target_id = binding.target_id();
+
+    sqlx::query(
+        "INSERT INTO router_session_peers (pop, target_id, peer_address, confirmed_down, down_state)
+         VALUES ('pop-b', $1, '192.0.2.1', false, NULL)",
+    )
+    .bind(target_id)
+    .execute(&pool)
+    .await
+    .expect("valid armed row");
+
+    // Negative controls on router_session_peers CHECK and FK constraints.
+    for (tid, addr, confirmed, state) in [
+        (uuid::Uuid::new_v4(), "192.0.2.2", false, None),
+        (target_id, "", false, None),
+        (target_id, "192.0.2.3", false, Some("idle")),
+        (target_id, "192.0.2.4", true, None),
+        (target_id, "192.0.2.5", true, Some("")),
+    ] {
+        assert!(
+            sqlx::query(
+                "INSERT INTO router_session_peers (pop, target_id, peer_address, confirmed_down, down_state)
+                 VALUES ('pop-b', $1, $2, $3, $4)",
+            )
+            .bind(tid)
+            .bind(addr)
+            .bind(confirmed)
+            .bind(state)
+            .execute(&pool)
+            .await
+            .is_err(),
+            "router_session_peers must refuse ({tid}, {addr:?}, {confirmed}, {state:?})"
+        );
+    }
+
+    // Startup guard refuses a schema newer than this binary.
+    sqlx::query("INSERT INTO schema_migrations (version, name) VALUES ($1, 'future_after_47')")
+        .bind(LATEST_VERSION + 1)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let refused = prefixd::db::migrate::run(&pool).await.unwrap_err();
+    assert!(matches!(
+        refused,
+        prefixd::error::PrefixdError::SchemaNewerThanBinary { found, known }
+            if (found, known) == (LATEST_VERSION + 1, LATEST_VERSION)
+    ));
 }

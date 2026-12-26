@@ -140,6 +140,21 @@ describe("controller strip", () => {
     await settle()
     expect(screen.getByRole("status")).toHaveTextContent(/: speaker observation failing\.$/)
     expect(screen.queryByRole("link", { name: "See detectors" })).not.toBeInTheDocument()
+
+    served!.operations = {
+      status: "degraded",
+      incidents: [{
+        ...incident,
+        kind: "controller",
+        causes: ["router_session_down", "future_unknown_cause"],
+        detail: "Router sessions at test: 1 down (192.0.2.1 (edge-1): active)",
+      }],
+    }
+    await act(() => view.mutate()("health-detail"))
+    await settle()
+    expect(screen.getByRole("status")).toHaveTextContent(
+      /: router session down, future_unknown_cause\. Router sessions at test: 1 down \(192\.0\.2\.1 \(edge-1\): active\)$/,
+    )
   })
 
   it.each([
