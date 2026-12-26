@@ -558,6 +558,50 @@ async fn incident_report_states_when_audit_limit_cuts_it_short_on_postgres() {
     assert!(!text.contains("oldest-actor"), "{text}");
 }
 
+async fn check_feed(
+    app: &axum::Router,
+    feed: &tokio::sync::broadcast::Sender<prefixd::ws::WsMessage>,
+    credential: &str,
+    id: Uuid,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = app.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream.write_all(format!("GET /v1/ws/feed HTTP/1.1\r\nHost: {address}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{credential}\r\n\r\n").as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+            assert!(head.len() < 16_384);
+        }
+        if credential.starts_with("Authorization:") {
+            assert!(head.starts_with(b"HTTP/1.1 401"));
+            return;
+        }
+        assert!(head.starts_with(b"HTTP/1.1 101"));
+        while feed.receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        feed.send(prefixd::ws::WsMessage::MitigationWithdrawn { mitigation_id: id.to_string() }).unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 0x81);
+        let len = stream.read_u8().await.unwrap();
+        assert!(len < 126);
+        let mut frame = vec![0; usize::from(len)];
+        stream.read_exact(&mut frame).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&frame).unwrap(), json!({"type":"mitigation_withdrawn","mitigation_id":id}));
+        drop(stream);
+        while feed.receiver_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    }).await;
+    server.abort();
+    let _ = server.await;
+    result.unwrap();
+}
+
 #[tokio::test]
 async fn incident_report_role_matrix_limits_actor_and_reason_details() {
     use argon2::{Argon2, PasswordHasher};
@@ -589,6 +633,56 @@ async fn incident_report_role_matrix_limits_actor_and_reason_details() {
         ))
         .await
         .unwrap();
+
+    let mut automatic = dated_mitigation("203.0.113.10", created);
+    automatic.withdraw(Some("automatic control".into()));
+    ctx.repo.insert_mitigation(&automatic).await.unwrap();
+    ctx.repo
+        .insert_audit(&prefixd::observability::AuditEntry::mitigation_withdrawn(
+            automatic.mitigation_id,
+            &automatic.reason,
+            None,
+        ))
+        .await
+        .unwrap();
+    let mut unknown = dated_mitigation("203.0.113.10", created);
+    unknown.withdraw(Some("Detector unban: private".into()));
+    ctx.repo.insert_mitigation(&unknown).await.unwrap();
+    let mut expired = dated_mitigation("203.0.113.10", created);
+    expired.reason = "ttl control".into();
+    expired.expire();
+    ctx.repo.insert_mitigation(&expired).await.unwrap();
+
+    for (actor_type, reason, source) in [
+        ("operator", "private note", None),
+        ("operator", "detector control", Some("fastnetmon")),
+        ("system", "safelist control", None),
+    ] {
+        let row = dated_mitigation("203.0.113.10", created);
+        ctx.repo.insert_mitigation(&row).await.unwrap();
+        let row = ctx
+            .repo
+            .get_mitigation(row.mitigation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut withdrawal = prefixd::domain::WithdrawalRequest::new(
+            &row,
+            false,
+            actor_type,
+            "alice",
+            reason.into(),
+            false,
+        )
+        .unwrap();
+        withdrawal.detector_source = source.map(str::to_owned);
+        let saved = ctx.repo.begin_withdrawal(&withdrawal, None).await.unwrap();
+        ctx.repo
+            .finish_withdrawal(&saved, &[], None)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     let hash = Argon2::default()
         .hash_password_with_salt(b"report-role-password", b"report-role-salt")
@@ -628,12 +722,61 @@ async fn incident_report_role_matrix_limits_actor_and_reason_details() {
         false,
     )
     .await;
+    let feed = state.ws_broadcast.clone();
     let app = prefixd::api::create_router(state, auth);
 
     let uri = format!(
         "/v1/reports/incident?mitigation_id={}",
         mitigation.mitigation_id
     );
+    let detail = format!("/v1/mitigations/{}", mitigation.mitigation_id);
+    let paths = [
+        "/v1/mitigations",
+        &detail,
+        "/v1/ip/203.0.113.10/history",
+        &uri,
+        "/v1/reports/incident?ip=203.0.113.10",
+    ];
+    let detector = common::mint_token(
+        ctx.repo.as_ref(),
+        "reader",
+        prefixd::domain::TokenScope::Ingest,
+        Some("fastnetmon"),
+    )
+    .await;
+    check_feed(
+        &app,
+        &feed,
+        &format!("Authorization: Bearer {detector}"),
+        mitigation.mitigation_id,
+    )
+    .await;
+    for path in paths {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("authorization", format!("Bearer {detector}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+    let mut failures = Vec::new();
+    let mut ended = mitigation.clone();
+    ended.reason = "private note".into();
+    let frame = prefixd::ws::WsMessage::MitigationUpdated {
+        mitigation: prefixd::api::handlers::MitigationResponse::from(&ended),
+    };
+    if serde_json::to_string(&frame)
+        .unwrap()
+        .contains("private note")
+    {
+        failures.push("shared WebSocket frame exposed operator text".to_string());
+    }
     for (username, expect_details) in [
         ("report-viewer", false),
         ("report-operator", true),
@@ -662,6 +805,40 @@ async fn incident_report_role_matrix_limits_actor_and_reason_details() {
             .next()
             .unwrap()
             .to_owned();
+        check_feed(
+            &app,
+            &feed,
+            &format!("Cookie: {cookie}"),
+            mitigation.mitigation_id,
+        )
+        .await;
+        for path in paths {
+            let (status, _, body) = get_with_cookie(&app, path, Some(&cookie)).await;
+            assert_eq!(status, StatusCode::OK, "{username}: {path}");
+            for secret in [
+                "alice: attack over",
+                "private note",
+                "Detector unban: private",
+            ] {
+                if (path != detail || secret == "alice: attack over")
+                    && body.contains(secret) != expect_details
+                {
+                    failures.push(format!("{username}: {path} wrong visibility for {secret}"));
+                }
+            }
+            if path != detail {
+                for public in [
+                    "automatic control",
+                    "ttl control",
+                    "detector control",
+                    "safelist control",
+                ] {
+                    if !body.contains(public) {
+                        failures.push(format!("{username}: {path} missing {public}"));
+                    }
+                }
+            }
+        }
         let (status, _, text) = get_with_cookie(&app, &uri, Some(&cookie)).await;
         assert_eq!(status, StatusCode::OK, "{username}: {text}");
         assert!(text.contains("## Audit Trail"), "{username}: {text}");
@@ -686,6 +863,7 @@ async fn incident_report_role_matrix_limits_actor_and_reason_details() {
             );
         }
     }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[tokio::test]

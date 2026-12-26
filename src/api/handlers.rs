@@ -505,7 +505,7 @@ pub struct MitigationResponse {
     pub last_event_id: Uuid,
     /// Scope hash for deduplication
     pub scope_hash: String,
-    /// Current lifecycle reason, replaced on withdrawal.
+    /// Current lifecycle reason. Below Operator, empty for operator or unverified withdrawals.
     pub reason: String,
     /// Omitted for manual and pre-migration mitigations.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -682,8 +682,64 @@ impl MitigationResponse {
     }
 }
 
+/// Shared frames have no principal. Only a role check or positive evidence
+/// from the ledger can release a withdrawn row's replacement reason.
+#[derive(Default)]
+struct WithdrawalVisibility {
+    operator: bool,
+    automatic: Vec<Uuid>,
+}
+
+impl WithdrawalVisibility {
+    async fn load<'a>(
+        state: &AppState,
+        principal: &AuthPrincipal,
+        rows: impl Iterator<Item = &'a Mitigation>,
+    ) -> crate::error::Result<Self> {
+        let operator = principal.has_role(crate::domain::OperatorRole::Operator);
+        let mut automatic = Vec::new();
+        if !operator {
+            let ids: Vec<_> = rows
+                .filter(|m| m.status == MitigationStatus::Withdrawn)
+                .map(|m| m.mitigation_id)
+                .collect();
+            if !ids.is_empty() {
+                automatic = state.repo.automatic_withdrawals(&ids).await?;
+                automatic.sort_unstable();
+            }
+        }
+        Ok(Self {
+            operator,
+            automatic,
+        })
+    }
+
+    fn reason<'a>(&self, m: &'a Mitigation) -> Option<&'a str> {
+        (self.operator
+            || m.status != MitigationStatus::Withdrawn
+            || self.automatic.binary_search(&m.mitigation_id).is_ok())
+        .then_some(&m.reason)
+    }
+}
+
 impl From<&Mitigation> for MitigationResponse {
     fn from(m: &Mitigation) -> Self {
+        Self::visible(m, &WithdrawalVisibility::default())
+    }
+}
+
+impl MitigationResponse {
+    fn for_operator(m: &Mitigation) -> Self {
+        Self::visible(
+            m,
+            &WithdrawalVisibility {
+                operator: true,
+                automatic: Vec::new(),
+            },
+        )
+    }
+
+    fn visible(m: &Mitigation, visibility: &WithdrawalVisibility) -> Self {
         Self {
             announcement_outcome: None,
             withdrawal_pending: None,
@@ -713,7 +769,7 @@ impl From<&Mitigation> for MitigationResponse {
             triggering_event_id: m.triggering_event_id,
             last_event_id: m.last_event_id,
             scope_hash: m.scope_hash.clone(),
-            reason: m.reason.clone(),
+            reason: visibility.reason(m).unwrap_or_default().to_owned(),
             policy_decision: m
                 .policy_decision
                 .as_ref()
@@ -5212,7 +5268,13 @@ pub async fn list_mitigations(
         None
     };
     let count = mitigations.len();
-    let include_withdrawal_details = principal.has_role(crate::domain::OperatorRole::Operator);
+    let visibility = WithdrawalVisibility::load(
+        &state,
+        &principal,
+        mitigations.iter().map(|r| &r.mitigation),
+    )
+    .await
+    .map_err(internal_error)?;
 
     // Only legacy rows need a live group lookup.
     let mut group_map = std::collections::HashMap::new();
@@ -5230,11 +5292,9 @@ pub async fn list_mitigations(
         .iter()
         .map(|row| {
             let m = &row.mitigation;
-            let mut resp = MitigationResponse::from(m);
-            resp.withdrawal_pending = withdrawal_pending_field(
-                row.withdrawal_pending.as_ref(),
-                include_withdrawal_details,
-            );
+            let mut resp = MitigationResponse::visible(m, &visibility);
+            resp.withdrawal_pending =
+                withdrawal_pending_field(row.withdrawal_pending.as_ref(), visibility.operator);
             // Add lightweight correlation summary for correlated mitigations
             if m.policy_decision.is_none()
                 && let Some(group_id) = m.signal_group_id
@@ -5299,12 +5359,13 @@ pub async fn get_mitigation(
         withdrawal_pending,
     } = row;
 
-    let mut response = MitigationResponse::from(&mitigation);
+    let visibility = WithdrawalVisibility::load(&state, &principal, std::iter::once(&mitigation))
+        .await
+        .map_err(AppError)?;
+    let mut response = MitigationResponse::visible(&mitigation, &visibility);
     response.show_upstreams(&mitigation, &state).await;
-    response.withdrawal_pending = withdrawal_pending_field(
-        withdrawal_pending.as_ref(),
-        principal.has_role(crate::domain::OperatorRole::Operator),
-    );
+    response.withdrawal_pending =
+        withdrawal_pending_field(withdrawal_pending.as_ref(), visibility.operator);
     if mitigation.is_active() && !mitigation.is_dry_run_origin() {
         use crate::domain::{BlackholeExportEvidence, ExportObservation};
         // The reconciler's last snapshot; this request never reads the speaker.
@@ -5780,7 +5841,7 @@ pub async fn withdraw_mitigation(
     Ok(
         match withdraw_one(&state, id, &operator_id, &req.reason, &turn, &sessions).await {
             Ok((row, None)) => {
-                let mut response = MitigationResponse::from(&row);
+                let mut response = MitigationResponse::for_operator(&row);
                 response.show_upstreams(&row, &state).await;
                 Json(response).into_response()
             }
