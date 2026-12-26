@@ -48,6 +48,74 @@
           "migration": {"kind": "one_way", "schema_before": 28}
         }
       ]
+    },
+    "0.32.0": {
+      "upgrades": [
+        {
+          "from": "0.31.1",
+          "guide": "docs/how-to/upgrading.md#v0311--0320",
+          "migration": {"kind": "one_way", "schema_before": 39},
+          "compose": "images_only",
+          "points": [
+            {
+              "when": "check",
+              "text": "Check that the bundled database runs PostgreSQL 16 or 18.",
+              "guide": "docs/how-to/upgrading.md#postgresql-16-minimum"
+            },
+            {
+              "when": "check",
+              "text": "Check the configuration for POP and customer IDs longer than 255 bytes.",
+              "guide": "docs/how-to/upgrading.md#length-limits-for-customer-ids-and-the-pop"
+            },
+            {
+              "when": "before",
+              "text": "Review overlapping customer networks and wait for affected host rules to end before changing ownership.",
+              "guide": "docs/how-to/upgrading.md#inventory-ownership-by-longest-prefix"
+            },
+            {
+              "when": "before",
+              "text": "Update health clients for operations.incidents and adjust webhook and log alerts for separate detector incidents.",
+              "guide": "docs/how-to/upgrading.md#separate-detector-incidents-and-migration-041"
+            },
+            {
+              "when": "before",
+              "text": "Update SQL reports that read mitigations.unban_hold_until.",
+              "guide": "docs/how-to/upgrading.md#unban-hold-and-migration-040"
+            },
+            {
+              "when": "before",
+              "text": "Handle creation_unknown by checking for the mitigation before retrying and remove unknown blackhole fields.",
+              "guide": "docs/how-to/upgrading.md#changed-answers-when-creating-mitigations-by-hand"
+            },
+            {
+              "when": "before",
+              "text": "Replace copied event cleanup jobs and review custom vacuum settings before migrating events.",
+              "guide": "docs/how-to/upgrading.md#attacks-sent-by-customers-and-migration-042"
+            },
+            {
+              "when": "after",
+              "text": "A plain docker compose up -d with the new Compose file can restart the speaker, so schedule it for a quiet window.",
+              "guide": "docs/how-to/upgrading.md#docker-compose-upgrade"
+            },
+            {
+              "when": "after",
+              "text": "Move rustbgpd to 0.90.2 when a BGP session restart is safe.",
+              "guide": "docs/how-to/upgrading.md#move-rustbgpd-to-0902"
+            },
+            {
+              "when": "after",
+              "text": "Replace installed copies of prefixd-fastnetmon.sh and check the ack_flood playbook.",
+              "guide": "docs/how-to/upgrading.md#fastnetmon-syn-and-ack-floods-in-the-notify-script"
+            }
+          ],
+          "not_shown": {
+            "address-lookups-and-migration-043": "Migration 043 needs no separate operator action.",
+            "gobgp-network-service": "The image-only path excludes GoBGP and directs it to the network service guide.",
+            "ready-record-and-migration-046": "Migration 046 only adds a table; the bundled database accepts the row.",
+            "transit-providers-and-migration-045": "Migration 045 changes no rule and runs during the shared database stop."
+          }
+        }
+      ]
     }
   }
 }
