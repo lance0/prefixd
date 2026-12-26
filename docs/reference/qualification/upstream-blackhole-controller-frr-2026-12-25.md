@@ -83,7 +83,7 @@ does not bound stale routes at disconnected routers.
 
 ## Not proven
 
-- One full silent-loss run per setting, FRR only. No test traffic, real transit
+- Two silent-loss runs per setting, FRR only. No test traffic, real transit
   provider, provider discard or forwarding-plane measurement. The silent cuts
   used IPv4 host routes. These results do not qualify other routers or LLGR.
 - The driver sampled nodes in sequence with 0.5 s between polling rounds plus
@@ -106,6 +106,9 @@ The original second run changed the speaker neighbor setting directly. The
 switch applies the same change to the per-run copy. The subsequent timing
 check allows the edge one negotiated hold time plus the received restart time
 and 3 s for sampling. It checks an upper bound, not a minimum retention time.
+With the switch and that check (`d23c3d0b`), both settings passed again,
+12 of 12 steps each: the edge lost the route 134.766 s after the cut with GR on
+and 13.565 s with GR off.
 CI sets `RTBH_SKIP_TIMINGS=1` and omits the outage and lease measurements.
 The [runner](../../../lab/interop/run-frr.sh) saves `receipt.json`, raw views
 and logs in `target/interop/frr-rustbgpd-rtbh-prefixd-<UTC stamp>/`.
