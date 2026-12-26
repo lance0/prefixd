@@ -556,11 +556,11 @@ version than the release. Do not downgrade based on this check.
 ### Verify an upgrade
 
 Run a trusted host copy of `prefixdctl` from the deployment checkout.
-The command reports the verifier on stderr. If `cosign` is on `PATH`, it must
-be [version 3.1.6](https://docs.sigstore.dev/cosign/system_config/installation/).
-A different version stops the check rather than overriding the local installation.
-Without `cosign` on `PATH`, the command uses the official 3.1.6 image by digest
-on the local Docker daemon and checks its version too. For example:
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) checks
+the release signature. The command selects one verifier for both releases
+and reports it on stderr. Install cosign 3.1.6 on `PATH` or leave it absent
+to use the official image by digest. A broken installation or another version
+stops the check. For example:
 
 ```bash
 prefixdctl --token-file .prefixd/cli.token update verify \
@@ -583,16 +583,21 @@ depend on the deployment. Confirm that any database dump you take covers the
 database your controller actually uses. The verifier leaves deployment images,
 containers and `.env` alone and does not connect to PostgreSQL.
 
-Online, Docker pulls the verifier image from GHCR if missing. Each temporary
-container runs as the calling UID and GID with a read-only root, no capabilities
-and no Docker socket. Only `initialize` has network access and a writable
-private directory. `verify-blob` reads a private copy of the evidence and
-trusted root mounted read-only. SELinux enforcing mode and rootless Docker
-have not been tested. If the mount fails, use the host binary.
+The Docker verifier uses the default local socket (`/var/run/docker.sock`).
+It ignores `DOCKER_HOST`, Docker contexts and the Docker login. For rootless
+Docker, other contexts or SELinux enforcing mode, install cosign 3.1.6 on
+the host. Online, Docker has five minutes to pull the missing image from
+GHCR (about 70 MB) and keeps it in the local cache.
+
+Each temporary container runs as the calling UID and GID with a read-only
+root, no capabilities and no Docker socket. Only fetching Sigstore's public
+trust keys (`cosign initialize`) needs network access and a writable private
+directory. The signature check (`cosign verify-blob`) reads a private copy of
+the evidence and trusted root mounted read-only, with networking disabled.
 Online verification needs direct HTTPS access to GitHub and Sigstore, and
 to GHCR for signed source images. Proxy variables such as `HTTPS_PROXY` are
-ignored. Use offline verification on a proxy-only host. Online verification
-keeps the verifier image in Docker's cache. Each run fetches fresh Sigstore TUF
+ignored. Use offline verification on a proxy-only host. Each online run
+fetches fresh Sigstore TUF
 metadata once with `cosign initialize` in a temporary home, then verifies every
 signature against that trusted root. It never reads or changes `~/.sigstore`,
 including a custom mirror set there.
