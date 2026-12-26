@@ -702,7 +702,9 @@ async fn check_withdrawal_owner(
     repo: &dyn RepositoryTrait,
     request: &WithdrawalRequest,
 ) -> Result<()> {
-    check_withdrawal_owner_at(repo, request, Timestamp::now()).await
+    check_withdrawal_owner_at(repo, request, Timestamp::now())
+        .await
+        .map(drop)
 }
 
 /// Check ownership against the injected lifecycle clock.
@@ -710,13 +712,14 @@ async fn check_withdrawal_owner_at(
     repo: &dyn RepositoryTrait,
     request: &WithdrawalRequest,
     now: Timestamp,
-) -> Result<()> {
+) -> Result<Mitigation> {
     let current = repo
         .get_mitigation(request.mitigation_id)
         .await?
         .ok_or(PrefixdError::MitigationNotFound(request.mitigation_id))?;
     let owners = repo.active_mitigations_for_pop(&request.pop).await?;
-    validate_withdrawal_owner(request, &current, &owners, now)
+    validate_withdrawal_owner(request, &current, &owners, now)?;
+    Ok(current)
 }
 
 /// [`check_withdrawal_owner_at`] against a snapshot the caller read under the
@@ -776,7 +779,8 @@ pub(crate) fn validate_withdrawal_owner(
     Ok(())
 }
 
-/// `turn` is the one `request` was selected in.
+/// `turn` is the one `request` was selected in. This keeps no router for a
+/// blackhole with providers: use it only when no add was sent for the row.
 pub async fn execute_withdrawal(
     repo: &dyn RepositoryTrait,
     announcer: &dyn FlowSpecAnnouncer,
@@ -795,6 +799,7 @@ pub async fn execute_withdrawal(
         policy,
         &crate::clock::SystemClock,
         turn,
+        None,
     )
     .await
 }
@@ -817,6 +822,7 @@ pub async fn complete_local_withdrawal(
         RetryPolicy::Durable,
         &crate::clock::SystemClock,
         fence,
+        None,
     )
     .await
 }
@@ -834,6 +840,7 @@ pub(crate) async fn finish_withdrawal_request(
     policy: RetryPolicy,
     clock: &dyn crate::clock::Clock,
     turn: &Turn,
+    sessions: Option<&super::SessionRead<'_>>,
 ) -> Result<Mitigation> {
     complete_request(
         repo,
@@ -844,6 +851,7 @@ pub(crate) async fn finish_withdrawal_request(
         policy,
         clock,
         Some(turn.held()),
+        sessions,
     )
     .await
 }
@@ -863,6 +871,7 @@ async fn complete_request(
     policy: RetryPolicy,
     clock: &dyn crate::clock::Clock,
     fence: Option<HeldEpoch<'_>>,
+    sessions: Option<&super::SessionRead<'_>>,
 ) -> Result<Mitigation> {
     let announcer = speaker.map(|(announcer, _)| announcer);
     let ensure_held = || fence.map_or(Ok(()), |(fence, epoch)| fence.ensure_epoch(epoch));
@@ -902,12 +911,14 @@ async fn complete_request(
             "pending withdrawal requires a speaker deletion",
         ));
     }
-    check_withdrawal_owner_at(repo, &request, clock.now()).await?;
+    let current = check_withdrawal_owner_at(repo, &request, clock.now()).await?;
     // Another controller may have completed this request and admitted a new
     // owner of the same key during those reads.
     ensure_held()?;
     let route = request.persisted_route()?;
-    let start = std::time::Instant::now();
+    let start = tokio::time::Instant::now();
+    let mut unreached = Vec::new();
+    let mut rpc_seconds = 0.0;
     if request.speaker_delete_required
         && let Some((announcer, turn)) = speaker
     {
@@ -944,10 +955,25 @@ async fn complete_request(
         // A reply that came after the turn ended says nothing about the row.
         turn.ensure()?;
         deleted?;
+        rpc_seconds = start.elapsed().as_secs_f64();
+        if let (Some(sessions), Some(upstreams)) = (sessions, &current.upstreams) {
+            // An interactive caller waits for the speaker once: the delete used
+            // a part of its deadline.
+            let budget = if bounded {
+                crate::bgp::GUARDED_RPC_DEADLINE.saturating_sub(start.elapsed())
+            } else {
+                crate::bgp::GUARDED_RPC_DEADLINE
+            };
+            unreached = sessions.unreached(announcer, upstreams, budget).await;
+        }
+    } else if let (Some(sessions), Some(upstreams)) = (sessions, &current.upstreams)
+        && !current.is_dry_run_origin()
+    {
+        // Ended in dry-run mode: the route may still be at the speaker and beyond.
+        unreached = sessions.unchecked(upstreams);
     }
-    let rpc_seconds = start.elapsed().as_secs_f64();
     let mitigation = repo
-        .finish_withdrawal(&request, fence)
+        .finish_withdrawal(&request, &unreached, fence)
         .await?
         .ok_or_else(|| {
             PrefixdError::conflict(
@@ -1146,7 +1172,7 @@ mod tests {
         request.requested_at = Timestamp::now() - jiff::SignedDuration::from_mins(5);
         let saved = repo.begin_withdrawal(&request, None).await.unwrap();
         let finished = repo
-            .finish_withdrawal(&saved, None)
+            .finish_withdrawal(&saved, &[], None)
             .await
             .unwrap()
             .expect("pending intent completes");
@@ -1858,7 +1884,7 @@ mod tests {
         let mut stale = request.clone();
         stale.operation_id = Uuid::new_v4();
         assert!(
-            repo.finish_withdrawal(&stale, None)
+            repo.finish_withdrawal(&stale, &[], None)
                 .await
                 .unwrap()
                 .is_none()
@@ -1880,7 +1906,7 @@ mod tests {
         mitigation.extend_ttl(120, Uuid::new_v4(), Timestamp::now(), 0);
         repo.update_mitigation(&mitigation).await.unwrap();
         assert!(
-            repo.finish_withdrawal(&request, None)
+            repo.finish_withdrawal(&request, &[], None)
                 .await
                 .unwrap()
                 .is_none()

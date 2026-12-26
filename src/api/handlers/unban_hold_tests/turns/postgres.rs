@@ -366,7 +366,7 @@ async fn an_end_stored_during_a_released_ban_wait_prevents_the_rule_postgres() {
         let pending = request.clone();
         let mut finish = std::pin::pin!(async move {
             let _guard = lock.lock().await;
-            repo.finish_withdrawal(&pending, None).await.unwrap();
+            repo.finish_withdrawal(&pending, &[], None).await.unwrap();
         });
         assert!(futures_util::poll!(&mut finish).is_pending(), "{case}");
         drop(guard);
