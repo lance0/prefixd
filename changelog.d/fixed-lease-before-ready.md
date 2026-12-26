@@ -1,5 +1,7 @@
 ### Fixed
 
-- A failed controller start no longer cuts a longer rustbgpd lease to
-  `blackhole.lease_seconds`. A standby also preserves the longer lease until
-  it takes over. Normal renewal resumes when the controller records readiness.
+- A failed controller start no longer shortens a longer rustbgpd lease to
+  `blackhole.lease_seconds` or changes rules when the HTTP port is busy. A
+  standby also preserves a longer lease until takeover; normal renewal and rule
+  mutations begin only after the controller binds its port and records
+  readiness.

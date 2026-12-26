@@ -93,6 +93,11 @@
               "guide": "docs/how-to/upgrading.md#attacks-sent-by-customers-and-migration-042"
             },
             {
+              "when": "before",
+              "text": "Update scripts that split dashboard CSV exports on commas instead of using a CSV parser.",
+              "guide": "docs/how-to/upgrading.md#dashboard-csv-exports"
+            },
+            {
               "when": "after",
               "text": "A plain docker compose up -d with the new Compose file can restart the speaker, so schedule it for a quiet window.",
               "guide": "docs/how-to/upgrading.md#docker-compose-upgrade"
@@ -109,10 +114,8 @@
             }
           ],
           "not_shown": {
-            "address-lookups-and-migration-043": "Migration 043 needs no separate operator action.",
-            "gobgp-network-service": "The image-only path excludes GoBGP and directs it to the network service guide.",
-            "ready-record-and-migration-046": "Migration 046 only adds a table; the bundled database accepts the row.",
-            "transit-providers-and-migration-045": "Migration 045 changes no rule and runs during the shared database stop."
+            "database-migrations-040-to-046": "The upgrade path already checks PostgreSQL 16 and runs the shared stop, backup and one-way migration to schema 46.",
+            "gobgp-network-service": "The image-only path excludes GoBGP and directs it to the network service guide."
           }
         }
       ]
