@@ -2675,6 +2675,13 @@ ambiguous legacy ownership is rejected before consuming the external event ID.
 
 #### Manual blackhole
 
+With a VPN default scope, `GET /v1/config/settings` includes
+`settings.blackhole.warning` for the dashboard confirmation. Manual creation
+returns the same `blackhole.warning` for local and provider blackholes.
+Both omit the field with a global default. The warning does not block creation:
+
+This blackhole goes into the global routing table and may not stop traffic in a VRF unless the router imports the route into that VRF.
+
 `"action": "blackhole"` requests a remotely triggered blackhole (RTBH) host
 route ([ADR 027](../adr/027-blackhole-mitigations.md)). It drops **all**
 traffic to the victim, including legitimate traffic, so it has stricter rules
