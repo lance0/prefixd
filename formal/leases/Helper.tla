@@ -5,6 +5,8 @@ CONSTANTS Lease, Fault
 \* Seconds. The helper starts a read every Sample seconds, gives a read
 \* Read seconds to answer, and gives a repair Answer seconds from send to
 \* reply, delivery before reply. Latest-Lease is the survival horizon.
+\* Controller deliveries finish by Horizon and Docker stops on time. A late
+\* controller RPC (30 s wire deadline) or stalled stop is outside this model.
 Answer == 5
 Sample == 2
 Read == 5

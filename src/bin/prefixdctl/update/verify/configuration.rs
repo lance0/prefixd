@@ -4,6 +4,7 @@ use super::{
     compose::{self, Deployment},
     plan::Plan,
     policy::Image,
+    runtime::Runtime,
 };
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, time::Duration};
@@ -100,6 +101,32 @@ fn check_result(
     }
 }
 
+pub(super) fn apply_controller_env(cmd: &mut Command, variables: &[String]) -> Option<()> {
+    for variable in variables {
+        let (name, value) = variable.split_once('=')?;
+        // The host client needs its own PATH, and the controller image has one.
+        if name == "PATH" {
+            continue;
+        }
+        // These values also reach the host Docker client. Never let a container
+        // redirect the client, change its loader or select a host executable.
+        if name.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || name.starts_with("DOCKER_")
+            || name.starts_with("LD_")
+            || name.starts_with("DYLD_")
+            || matches!(
+                name,
+                "HOME" | "BASH_ENV" | "ENV" | "GODEBUG" | "GOTRACEBACK"
+            )
+        {
+            return None;
+        }
+        cmd.env(name, value).args(["-e", name]);
+    }
+    Some(())
+}
+
 fn check_command(deployment: &Deployment, image: &Image) -> Option<Command> {
     // A drifted account is already a refusal. Do not run a check as root.
     if deployment.controller_user != "999:999" {
@@ -121,28 +148,7 @@ fn check_command(deployment: &Deployment, image: &Image) -> Option<Command> {
         "--entrypoint",
         "/bin/sh",
     ]);
-    for variable in deployment.controller_env.as_ref()? {
-        let (name, value) = variable.split_once('=')?;
-        // The host client needs its own PATH, and the new image has one.
-        if name == "PATH" {
-            continue;
-        }
-        // These values also reach the host Docker client. Never let a container
-        // redirect the client, change its loader or select a host executable.
-        if name.is_empty()
-            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            || name.starts_with("DOCKER_")
-            || name.starts_with("LD_")
-            || name.starts_with("DYLD_")
-            || matches!(
-                name,
-                "HOME" | "BASH_ENV" | "ENV" | "GODEBUG" | "GOTRACEBACK"
-            )
-        {
-            return None;
-        }
-        cmd.env(name, value).args(["-e", name]);
-    }
+    apply_controller_env(&mut cmd, deployment.controller_env.as_ref()?)?;
     cmd.arg(format!("{}@{}", image.repository, image.index_digest))
         .args(["-c", CHECK]);
     Some(cmd)
@@ -182,6 +188,106 @@ async fn read_config_files(id: &str) -> Option<BTreeMap<&'static str, Vec<u8>>> 
         }
     }
     Some(files)
+}
+
+const CONFIG_DIGEST_UNREADABLE: &str = "The configuration files could not be read from the controller container; check Docker access and retry.";
+const CONFIG_DIGEST_MISMATCH: &str =
+    "The configuration files changed after the checks; restore the configuration and try again.";
+const OLD_IMAGE_CHECK_FAILED: &str =
+    "The old version rejects the configuration in its check; fix the configuration and try again.";
+const OLD_IMAGE_CHECK_UNAVAILABLE: &str = "The old version configuration check could not be run; check the old controller image and Docker access, then retry.";
+const NEW_IMAGE_CHECK_FAILED: &str =
+    "The new version rejects the configuration in its check; fix the configuration and try again.";
+const NEW_IMAGE_CHECK_UNAVAILABLE: &str = "The new version configuration check could not be run; check the new controller image and Docker access, then retry.";
+
+fn valid_container_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub(super) async fn digest_in(container_id: &str) -> Result<String, &'static str> {
+    if !valid_container_id(container_id) {
+        return Err(CONFIG_DIGEST_UNREADABLE);
+    }
+    let files = read_config_files(container_id)
+        .await
+        .ok_or(CONFIG_DIGEST_UNREADABLE)?;
+    Ok(config_digest(&files))
+}
+
+pub(super) async fn verify_digest(container_id: &str, expected: &str) -> Result<(), &'static str> {
+    if digest_in(container_id).await? == expected {
+        Ok(())
+    } else {
+        Err(CONFIG_DIGEST_MISMATCH)
+    }
+}
+
+enum ImageCheck {
+    Valid,
+    Rejected,
+    Unavailable,
+}
+
+async fn run_image_check(runtime: &Runtime, reference: &str) -> ImageCheck {
+    if runtime.controller_user != "999:999" {
+        return ImageCheck::Unavailable;
+    }
+    let Ok(environment) = runtime.controller_env().await else {
+        return ImageCheck::Unavailable;
+    };
+    let Ok(image) = runtime.local_image_id(reference).await else {
+        return ImageCheck::Unavailable;
+    };
+    let Some(mounts) = runtime
+        .controller_mounts
+        .iter()
+        .map(|mount| compose::mount_spec(mount, true))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return ImageCheck::Unavailable;
+    };
+    let mut cmd = compose::docker();
+    cmd.args([
+        "run",
+        "--rm",
+        "--pull=never",
+        "--network",
+        "none",
+        "--read-only",
+        "--log-driver=none",
+        "--user",
+        "999:999",
+        "--entrypoint",
+        "/bin/sh",
+    ]);
+    for mount in mounts {
+        cmd.args(["--mount", &mount]);
+    }
+    if apply_controller_env(&mut cmd, &environment).is_none() {
+        return ImageCheck::Unavailable;
+    }
+    cmd.arg(image).args(["-c", CHECK]);
+    match super::capture_with(cmd, Duration::from_secs(300), None).await {
+        Ok(_) => ImageCheck::Valid,
+        Err(super::CommandError::Exited(42)) => ImageCheck::Rejected,
+        Err(_) => ImageCheck::Unavailable,
+    }
+}
+
+pub(super) async fn check_old(runtime: &Runtime) -> Result<(), &'static str> {
+    match run_image_check(runtime, &runtime.old[0]).await {
+        ImageCheck::Valid => Ok(()),
+        ImageCheck::Rejected => Err(OLD_IMAGE_CHECK_FAILED),
+        ImageCheck::Unavailable => Err(OLD_IMAGE_CHECK_UNAVAILABLE),
+    }
+}
+
+pub(super) async fn check_new(runtime: &Runtime) -> Result<(), &'static str> {
+    match run_image_check(runtime, &runtime.new[0]).await {
+        ImageCheck::Valid => Ok(()),
+        ImageCheck::Rejected => Err(NEW_IMAGE_CHECK_FAILED),
+        ImageCheck::Unavailable => Err(NEW_IMAGE_CHECK_UNAVAILABLE),
+    }
 }
 
 fn config_digest(files: &BTreeMap<&'static str, Vec<u8>>) -> String {
@@ -350,6 +456,12 @@ mod tests {
                 format!("PREFIXD_OIDC_SECRET={secret}"),
                 format!("DATABASE_URL=postgres://prefixd:{secret}@postgres/prefixd"),
             ]),
+            project: String::new(),
+            overlays: Vec::new(),
+            network: String::new(),
+            controller_mounts: Vec::new(),
+            env_digest: String::new(),
+            layout_digest: String::new(),
         };
         let image = Image {
             repository: "ghcr.io/lance0/prefixd".into(),
@@ -521,6 +633,12 @@ mod tests {
             controller_id: id.into(),
             controller_user: "999:999".into(),
             controller_env: serde_json::from_slice(&capture(env).await.unwrap()).unwrap(),
+            project: String::new(),
+            overlays: Vec::new(),
+            network: String::new(),
+            controller_mounts: Vec::new(),
+            env_digest: String::new(),
+            layout_digest: String::new(),
         };
         let mut clean = Plan::default();
         inspect(&d, &mut clean).await;

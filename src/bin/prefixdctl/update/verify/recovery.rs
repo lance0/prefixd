@@ -1,0 +1,480 @@
+//! Recovery uses durable evidence. Neither a Docker exit nor a port failure proves
+//! that the new controller did not accept a request.
+use super::*;
+
+const RETURNING: &str =
+    "Going back could discard work. Keep the new images and follow the rollback guide.";
+const FAILED: &str = "Neither version started. Fix the cause before retrying.";
+
+fn promoted(state: &Attempt, db: &Status) -> bool {
+    Some(db.live) == state.copy_oid && db.failed == Some(state.live_oid) && db.copy.is_none()
+}
+
+async fn stop_watch(watch: &mut Option<Hold>) {
+    if let Some(mut hold) = watch.take()
+        && !hold.try_wait().unwrap_or(true)
+    {
+        let _ = hold.ready(READ).await;
+    }
+}
+
+impl Attempt {
+    async fn report(&self, helper: &str) {
+        match bridge::report(helper, &self.request.owner, Duration::from_secs(22)).await {
+            Ok(report) => {
+                say!(
+                    "Speaker: {} leased rules, {} unleased, {} expired blackholes.",
+                    report.leased_rules,
+                    report.unleased_rules,
+                    report.expired_rules
+                );
+                if let Some(lease) = report.lease
+                    && let Ok(now) = bridge::boot_ms()
+                {
+                    let left = (lease.remaining_ms as u64)
+                        .saturating_sub(now.saturating_sub(report.boot_ms));
+                    say!(
+                        "Observed lease end: {}.",
+                        Timestamp::now() + Duration::from_millis(left)
+                    );
+                } else if self.request.lease.is_some() {
+                    say!("No live lease observed.");
+                }
+            }
+            Err(_) => say!("Speaker rules and lease end: unknown."),
+        }
+    }
+
+    pub(super) async fn watch(&self, helper: &str) -> Option<Hold> {
+        let lease = self.request.lease.as_ref()?;
+        if lease.boot_id != boot_id().ok()
+            || lease.latest_boot_ms?
+                <= bridge::boot_ms().ok()? + (u64::from(lease.seconds) + 5) * 1000
+        {
+            return None;
+        }
+        match Hold::resume(helper, &self.request, READ).await {
+            Ok(watch) => Some(watch),
+            Err(_) => {
+                say!(
+                    "Cannot resume the original lease. Starting a controller without extending it."
+                );
+                None
+            }
+        }
+    }
+
+    pub(super) async fn resume(&mut self, back: bool) -> Result<Option<ExitCode>> {
+        if self.target != plan::target_version()
+            || self.build.as_deref() != option_env!("PREFIXD_BUILD_SHA")
+            || self.copy != bridge::copy_name()?
+        {
+            return Err("Use the same target release's prefixdctl that started the upgrade.");
+        }
+        protect()?;
+        let new = self.pins.new_active()?;
+        self.runtime.verify_layout().await?;
+        self.runtime.cleanup_helpers().await?;
+        if !self
+            .runtime
+            .container(Role::Postgres)
+            .await?
+            .is_some_and(|c| c.running)
+            || !self
+                .runtime
+                .container(Role::Speaker)
+                .await?
+                .is_some_and(|c| c.running)
+        {
+            self.runtime.start_support().await?;
+            timeout(Duration::from_secs(60), async {
+                loop {
+                    if let Some(pg) = self.runtime.container(Role::Postgres).await?
+                        && pg.running
+                        && self.status(&pg.id).await.is_ok()
+                    {
+                        return Ok::<(), &'static str>(());
+                    }
+                    sleep(Duration::from_millis(500)).await;
+                }
+            })
+            .await
+            .map_err(|_| "PostgreSQL did not become available after startup.")??;
+        }
+        let pg = self
+            .runtime
+            .container(Role::Postgres)
+            .await?
+            .ok_or(UNKNOWN)?
+            .id;
+        let helper = self.runtime.launch_helper().await?;
+        let result = self.recover(&pg, &helper.id, new, back).await;
+        self.runtime.remove_helper(&helper).await?;
+        result
+    }
+
+    async fn recover(
+        &mut self,
+        pg: &str,
+        helper: &str,
+        new: bool,
+        back: bool,
+    ) -> Result<Option<ExitCode>> {
+        self.runtime.verify_config_in(helper).await?;
+        let db = self.status(pg).await?;
+        let swapped = promoted(self, &db);
+        if !swapped
+            && (db.live != self.live_oid
+                || db.failed.is_some()
+                || (self.copy_oid.is_some()
+                    && db.copy != self.copy_oid
+                    && !matches!(self.phase, Phase::Ready | Phase::Restored)))
+        {
+            return Err(UNKNOWN);
+        }
+        if db.ready || self.phase == Phase::Ready || (swapped && db.schema > self.schema) {
+            if back {
+                say!("No automatic rollback is possible. Continue with the new version.");
+            }
+            self.pins.set(&self.runtime.new, true)?;
+            self.phase = Phase::Ready;
+            journal::save(self)?;
+            let mut watch = if db.ready {
+                None
+            } else {
+                self.watch(helper).await
+            };
+            return self.start_new(pg, helper, &mut watch).await.map(Some);
+        }
+        if swapped || self.phase == Phase::Restored {
+            if db.schema != self.schema {
+                return Err(RETURNING);
+            }
+            if !swapped && db.copy.is_some() {
+                if db.copy != self.copy_oid {
+                    return Err(UNKNOWN);
+                }
+                self.archive(pg, &db).await?;
+            }
+            let mut watch = self.watch(helper).await;
+            return self.restore(pg, helper, &mut watch).await.map(Some);
+        }
+        if !new && db.schema == self.schema && matches!(self.phase, Phase::Stopping | Phase::Final)
+        {
+            // With old pins even a final copy can be stale. Never consume it.
+            if self
+                .runtime
+                .container(Role::Controller)
+                .await?
+                .is_some_and(|c| c.running)
+                && !self
+                    .runtime
+                    .container_matches(Role::Controller, &self.runtime.old[0])
+                    .await?
+            {
+                return Err(CHANGED);
+            }
+            self.copy_oid = db.copy;
+            self.phase = Phase::Restored;
+            journal::save(self)?;
+            self.archive(pg, &db).await?;
+            let mut watch = self.watch(helper).await;
+            let code = self.restore(pg, helper, &mut watch).await?;
+            if back {
+                return Ok(Some(code));
+            }
+            say!("The previous attempt ended before handoff. Checking the installation again.");
+            return Ok(None);
+        }
+        if self.copy_oid.is_none() || db.copy != self.copy_oid {
+            return Err(UNKNOWN);
+        }
+        let mut watch = self.watch(helper).await;
+        if back {
+            return self.go_back(pg, helper, &mut watch).await.map(Some);
+        }
+        configuration::check_new(&self.runtime).await?;
+        self.pins.set(&self.runtime.new, true)?;
+        self.phase = Phase::Final;
+        journal::save(self)?;
+        self.start_new(pg, helper, &mut watch).await.map(Some)
+    }
+
+    async fn archive(&self, pg: &str, db: &Status) -> Result<()> {
+        if db.copy.is_none() {
+            return Ok(());
+        }
+        let name = format!(
+            "{}_{}_{:.8}",
+            self.copy,
+            Timestamp::now().strftime("%Y%m%d_%H%M%S"),
+            Uuid::new_v4().simple().to_string()
+        );
+        rollback::archive(pg, &self.copy, &name, db).await?;
+        say!("Earlier copy kept as {name}.");
+        Ok(())
+    }
+
+    async fn wait_controller(&self, pg: &str, new: bool, watch: &mut Option<Hold>) -> Result<()> {
+        let leased = self.request.lease.is_some();
+        let idle = Duration::from_secs(if leased { 30 } else { 60 });
+        let migration = if new {
+            Duration::from_millis(self.request.migration_ms.max(5000).saturating_mul(3))
+        } else {
+            Duration::ZERO
+        };
+        let absolute = Duration::from_secs(if leased { 30 } else { 600 }) + migration;
+        let image = if new {
+            &self.runtime.new[0]
+        } else {
+            &self.runtime.old[0]
+        };
+        timeout(absolute, async {
+            let mut progress = Instant::now();
+            let mut schema = self.schema;
+            loop {
+                if self.runtime.ready(Role::Controller, image).await? {
+                    return Ok(());
+                }
+                if let Some(hold) = watch {
+                    match hold.try_wait() {
+                        Ok(false) => (),
+                        Ok(true) => *watch = None,
+                        Err(_) => {
+                            say!("Lease watch stopped. Speaker protection is unknown; continuing controller startup.");
+                            *watch = None;
+                        }
+                    }
+                }
+                if let Some(c) = self.runtime.container(Role::Controller).await?
+                    && (c.restart_count >= 2 || (c.restart_count == 1 && c.status == "exited"))
+                {
+                    return Err("The controller exited twice.");
+                }
+                if new {
+                    let db = self.status(pg).await?;
+                    if db.migrating || db.schema > schema {
+                        progress = Instant::now();
+                        schema = db.schema;
+                    }
+                }
+                if progress.elapsed() >= idle {
+                    return Err(NOT_READY);
+                }
+                sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .map_err(|_| NOT_READY)?
+    }
+
+    async fn launch(&self, new: bool) -> Result<()> {
+        if self.pins.new_active()? != new {
+            return Err(CHANGED);
+        }
+        self.runtime.verify_layout().await?;
+        let image = if new {
+            &self.runtime.new[0]
+        } else {
+            &self.runtime.old[0]
+        };
+        if self
+            .runtime
+            .container(Role::Controller)
+            .await?
+            .is_some_and(|c| c.running || c.restarting)
+            && self
+                .runtime
+                .container_matches(Role::Controller, image)
+                .await?
+        {
+            return Ok(());
+        }
+        self.runtime.up_controller().await
+    }
+
+    pub(super) async fn start_new(
+        &mut self,
+        pg: &str,
+        helper: &str,
+        watch: &mut Option<Hold>,
+    ) -> Result<ExitCode> {
+        if !self.pins.new_active()? {
+            return Err(CHANGED);
+        }
+        let startup = async {
+            self.launch(true).await?;
+            barrier("starting")?;
+            self.wait_controller(pg, true, watch).await
+        }
+        .await;
+        if let Err(reason) = startup {
+            say!("{} failed: {reason}", self.target);
+            let db = self.status(pg).await?;
+            if db.ready || self.phase == Phase::Ready || promoted(self, &db) {
+                if !db.ready && promoted(self, &db) {
+                    self.runtime.stop_controller_quick().await?;
+                    say!("The restored database was migrated again. No unused copy remains.");
+                }
+                stop_watch(watch).await;
+                self.report(helper).await;
+                return Err(RETURNING);
+            }
+            return self.go_back(pg, helper, watch).await;
+        }
+        self.finish(pg, helper, watch).await
+    }
+
+    async fn finish(
+        &mut self,
+        pg: &str,
+        helper: &str,
+        watch: &mut Option<Hold>,
+    ) -> Result<ExitCode> {
+        stop_watch(watch).await;
+        if !self.status(pg).await?.ready {
+            return Err(UNKNOWN);
+        }
+        self.phase = Phase::Ready;
+        journal::save(self)?;
+        say!("{} ready at {}.", self.target, Timestamp::now());
+        self.report(helper).await;
+        barrier("dashboard")?;
+        self.runtime.verify_config_in(helper).await?;
+        self.runtime.verify_layout().await?;
+        if !self.pins.new_active()? {
+            return Err(CHANGED);
+        }
+        self.runtime.up_dashboard().await?;
+        timeout(Duration::from_secs(60), async {
+            while !self
+                .runtime
+                .ready(Role::Dashboard, &self.runtime.new[1])
+                .await?
+            {
+                sleep(Duration::from_millis(300)).await;
+            }
+            Ok::<(), &'static str>(())
+        })
+        .await
+        .map_err(|_| "Dashboard not ready. The controller upgrade is complete.")??;
+        if !self
+            .runtime
+            .ready(Role::Controller, &self.runtime.new[0])
+            .await?
+        {
+            return Err(
+                "The new version became ready but is no longer answering. Nothing was rolled back.",
+            );
+        }
+        journal::clear()?;
+        say!("Dashboard ready. Done. prefixd {} is running.", self.target);
+        for (text, link) in plan::points(&self.from).points("after") {
+            say!("- {text}  {link}");
+        }
+        if self.copy_oid.is_some()
+            && self
+                .status(pg)
+                .await
+                .is_ok_and(|db| db.copy == self.copy_oid)
+        {
+            say!(
+                "After checking the upgrade, remove the old copy: docker compose exec postgres dropdb -U prefixd {}",
+                self.copy
+            );
+        }
+        Ok(ExitCode::SUCCESS)
+    }
+
+    async fn go_back(
+        &mut self,
+        pg: &str,
+        helper: &str,
+        watch: &mut Option<Hold>,
+    ) -> Result<ExitCode> {
+        self.phase = Phase::Returning;
+        journal::save(self)?;
+        self.runtime.stop_controller_quick().await?;
+        barrier("rollback")?;
+        let db = self.status(pg).await?;
+        if db.ready {
+            self.pins.set(&self.runtime.new, true)?;
+            self.phase = Phase::Ready;
+            journal::save(self)?;
+            self.launch(true).await?;
+            self.wait_controller(pg, true, watch).await?;
+            return self.finish(pg, helper, watch).await;
+        }
+        if db.live != self.live_oid
+            || db.failed.is_some()
+            || db.copy != self.copy_oid
+            || db.copy.is_none()
+        {
+            return Err(UNKNOWN);
+        }
+        self.runtime.verify_config_in(helper).await?;
+        self.runtime.verify_layout().await?;
+        timeout(
+            Duration::from_secs(10),
+            configuration::check_old(&self.runtime),
+        )
+        .await
+        .map_err(|_| "The old configuration check timed out.")??;
+        if db.schema > self.schema {
+            if !self.pins.new_active()? {
+                return Err(CHANGED);
+            }
+            rollback::swap(pg, &self.copy, &self.failed, &db).await?;
+            barrier("swapped")?;
+            let after = self.status(pg).await?;
+            if !promoted(self, &after) || after.schema != self.schema {
+                return Err(UNKNOWN);
+            }
+            say!("The failed database is kept: {}", self.failed);
+        } else if db.schema == self.schema {
+            // Save the no-swap decision before retiring the old copy.
+            self.phase = Phase::Restored;
+            journal::save(self)?;
+            self.archive(pg, &db).await?;
+        } else {
+            return Err(UNKNOWN);
+        }
+        self.restore(pg, helper, watch).await
+    }
+
+    pub(super) async fn restore(
+        &mut self,
+        pg: &str,
+        helper: &str,
+        watch: &mut Option<Hold>,
+    ) -> Result<ExitCode> {
+        self.phase = Phase::Restored;
+        journal::save(self)?;
+        self.pins.set(&self.runtime.old, false)?;
+        barrier("oldpins")?;
+        say!("Going back to {}.", self.from);
+        let startup = async {
+            self.launch(false).await?;
+            self.wait_controller(pg, false, watch).await
+        }
+        .await;
+        if let Err(reason) = startup {
+            say!("{} failed: {reason}", self.from);
+            self.runtime.stop_controller_quick().await?;
+            if let Some(hold) = watch.take() {
+                let _ = hold.close(READ).await;
+            }
+            self.report(helper).await;
+            return Err(FAILED);
+        }
+        stop_watch(watch).await;
+        self.report(helper).await;
+        journal::clear()?;
+        say!(
+            "prefixd {} is running again with your data. The upgrade was not done.",
+            self.from
+        );
+        retry(false);
+        Ok(ExitCode::FAILURE)
+    }
+}

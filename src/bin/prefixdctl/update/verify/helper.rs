@@ -13,7 +13,7 @@ mod rehearse;
 use clock::Deadline;
 use lease::Keeper;
 use prefixd::config::{BgpMode, OperationMode, Settings};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{Connection, PgConnection, postgres::PgConnectOptions};
 use std::{
     io::{BufRead, Write},
@@ -53,6 +53,7 @@ pub(crate) enum Command {
     Hold,
     Watch,
     CopyName,
+    Report,
 }
 
 impl Command {
@@ -66,7 +67,8 @@ impl Command {
                 .await
                 .map(|_| ()),
             Self::Migrate { database } => rehearse::migrate(&database).await,
-            Self::CopyName => copy::name(env!("CARGO_PKG_VERSION")).and_then(emit),
+            Self::CopyName => copy::name(super::plan::target_version()).and_then(emit),
+            Self::Report => report().await,
             Self::Prepare | Self::Hold | Self::Watch => run(self).await,
         };
         match result {
@@ -77,6 +79,31 @@ impl Command {
             }
         }
     }
+}
+
+pub(crate) fn copy_name() -> Result<String> {
+    copy::name(super::plan::target_version())
+}
+
+pub(crate) fn boot_ms() -> Result<u64> {
+    clock::now_ms()
+}
+
+pub(crate) async fn execute_rehearsal(
+    postgres: &str,
+    parent: &std::path::Path,
+    controller: &str,
+) -> Result<(String, u64, u64), &'static str> {
+    rehearse::execute(postgres, parent, controller)
+        .await
+        .map(|rehearsal| (rehearsal.backup, rehearsal.copy_ms, rehearsal.migrate_ms))
+}
+
+pub(crate) async fn cleanup_rehearsal(
+    postgres: &str,
+    parent: &std::path::Path,
+) -> Result<(), &'static str> {
+    rehearse::cleanup(postgres, parent).await
 }
 
 fn emit(line: impl std::fmt::Display) -> Result<()> {
@@ -90,9 +117,129 @@ fn emit(line: impl std::fmt::Display) -> Result<()> {
 #[serde(deny_unknown_fields)]
 struct Request {
     owner: String,
-    lease: Option<lease::Lease>,
+    lease: Option<RequestLease>,
     copy_ms: u64,
     migration_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestLease {
+    seconds: u32,
+    #[serde(default)]
+    incarnation: Option<u64>,
+    #[serde(default)]
+    sequence: Option<u64>,
+    #[serde(default)]
+    boot_id: Option<Uuid>,
+    #[serde(default)]
+    latest_boot_ms: Option<u64>,
+}
+
+impl RequestLease {
+    fn lease(&self) -> Result<lease::Lease> {
+        Ok(lease::Lease {
+            seconds: self.seconds,
+            incarnation: self.incarnation.ok_or(INPUT)?,
+            sequence: self.sequence.ok_or(INPUT)?,
+            boot_id: self.boot_id,
+            latest_boot_ms: self.latest_boot_ms,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReportRequest {
+    owner: String,
+}
+
+#[derive(Serialize)]
+struct ReportLease {
+    incarnation: u64,
+    sequence: u64,
+    remaining_ms: u32,
+}
+
+#[derive(Serialize)]
+struct SpeakerReport {
+    lease: Option<ReportLease>,
+    boot_ms: u64,
+    leased_rules: u64,
+    unleased_rules: u64,
+    expired_rules: u64,
+}
+
+async fn report() -> Result<()> {
+    let mut lines = input();
+    let line = timeout(lease::READ, lines.recv())
+        .await
+        .map_err(|_| INPUT)?
+        .ok_or(INPUT)?;
+    let request: ReportRequest = serde_json::from_str(&line).map_err(|_| INPUT)?;
+    if request.owner.is_empty() {
+        return Err(INPUT);
+    }
+    let dir = std::env::var_os("PREFIXD_CONFIG_DIR")
+        .map_or_else(|| PathBuf::from("/etc/prefixd"), PathBuf::from);
+    let yaml = std::fs::read_to_string(dir.join("prefixd.yaml")).map_err(|_| CONFIG)?;
+    let (settings, _) = Settings::from_yaml(&yaml).map_err(|_| CONFIG)?;
+    if settings.bgp.mode != BgpMode::Rustbgpd {
+        return Err(CONFIG);
+    }
+    let seconds = settings.injection_lease_seconds();
+    let speaker = timeout(
+        lease::READ,
+        prefixd::bgp::speaker_factory(&settings.bgp, seconds),
+    )
+    .await
+    .map_err(|_| SPEAKER)?
+    .map_err(|_| SPEAKER)?;
+    let leases = speaker.injection_leases().ok_or(SPEAKER)?;
+    let flows = timeout(lease::READ, speaker.reader().ok_or(SPEAKER)?.list_active())
+        .await
+        .map_err(|_| SPEAKER)?
+        .map_err(|_| SPEAKER)?;
+    let blackhole = speaker.blackhole().ok_or(SPEAKER)?;
+    let inventory = timeout(lease::READ, blackhole.list_blackholes())
+        .await
+        .map_err(|_| SPEAKER)?
+        .map_err(|_| SPEAKER)?;
+    let boot_ms = clock::now_ms()?;
+    let lease = timeout(lease::READ, leases.observe_lease(&request.owner))
+        .await
+        .map_err(|_| SPEAKER)?
+        .map_err(|_| SPEAKER)?
+        .map(|observation| ReportLease {
+            incarnation: observation.generation.incarnation,
+            sequence: observation.generation.sequence,
+            remaining_ms: observation.remaining_ms,
+        });
+    let leased_rules = inventory
+        .routes
+        .iter()
+        .filter(|route| route.owner() == request.owner.as_str())
+        .count() as u64;
+    let unleased_rules = inventory
+        .routes
+        .iter()
+        .filter(|route| route.owner().is_empty())
+        .count() as u64;
+    let expired_rules = inventory
+        .expired
+        .iter()
+        .filter(|route| route.owner() == request.owner.as_str())
+        .count() as u64;
+    let report = SpeakerReport {
+        lease,
+        boot_ms,
+        leased_rules: leased_rules
+            + flows.iter().filter(|r| r.owner == request.owner).count() as u64,
+        unleased_rules: unleased_rules + flows.iter().filter(|r| r.owner.is_empty()).count() as u64,
+        expired_rules,
+    };
+    let encoded = serde_json::to_string(&report).map_err(|_| INPUT)?;
+    emit(format_args!("report {encoded}"))
 }
 
 // A separate reader lets EOF release the fence even while SQL or an RPC waits.
@@ -159,19 +306,44 @@ async fn run(command: Command) -> Result<()> {
     .map_err(|_| SPEAKER)?
     .map_err(|_| SPEAKER)?;
     let leases = speaker.injection_leases().ok_or(SPEAKER)?;
-    let keeper = request.lease.as_ref().map(|lease| Keeper {
+    if matches!(command, Command::Prepare) {
+        match &request.lease {
+            Some(spec) => {
+                let observed = if spec.incarnation.is_some() && spec.sequence.is_some() {
+                    let lease = spec.lease()?;
+                    let keeper = Keeper {
+                        speaker: leases,
+                        owner: &request.owner,
+                        lease: &lease,
+                    };
+                    keeper.prepare().await?
+                } else {
+                    lease::discover(leases, &request.owner, spec.seconds).await?
+                };
+                emit("prepared")?;
+                return emit(format_args!(
+                    "generation {} {} {}",
+                    observed.generation.incarnation,
+                    observed.generation.sequence,
+                    observed.remaining_ms
+                ));
+            }
+            None => {
+                check_unleased(leases, &request.owner).await?;
+                return emit("prepared");
+            }
+        }
+    }
+    let lease = request
+        .lease
+        .as_ref()
+        .map(RequestLease::lease)
+        .transpose()?;
+    let keeper = lease.as_ref().map(|lease| Keeper {
         speaker: leases,
         owner: &request.owner,
         lease,
     });
-    if matches!(command, Command::Prepare) {
-        if let Some(keeper) = keeper {
-            keeper.prepare().await?;
-        } else {
-            check_unleased(leases, &request.owner).await?;
-        }
-        return emit("prepared");
-    }
     let options: PgConnectOptions = std::env::var("DATABASE_URL")
         .map_err(|_| DB)?
         .parse()
@@ -467,7 +639,8 @@ async fn inspect(
         .execute(&mut *session)
         .await
         .map_err(|_| DB)?;
-    let json: String = sqlx::query_scalar(super::database::READ)
+    let read_sql = super::database::read();
+    let json: String = sqlx::query_scalar(read_sql)
         .fetch_one(session)
         .await
         .map_err(|_| DB)?;

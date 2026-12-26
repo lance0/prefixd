@@ -100,7 +100,7 @@ impl Attempt {
             options,
             cluster,
             pid,
-            target: name(env!("CARGO_PKG_VERSION"))?,
+            target: name(super::super::plan::target_version())?,
             free,
             needed,
             outcome: Outcome::ReadBack,

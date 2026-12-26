@@ -201,6 +201,8 @@ enum UpdateCommands {
     Check,
     /// Verify a signed release and its direct upgrade path without installing
     Verify(update::verify::Args),
+    #[command(hide = true)]
+    Back,
     /// Preview a Compose upgrade (applying changes is not available)
     Apply {
         /// Stable release version, without a leading v
@@ -208,6 +210,9 @@ enum UpdateCommands {
         /// Check the deployment without applying the upgrade
         #[arg(long)]
         plan: bool,
+        /// Supply the target version instead of typing it (no active rules or manual steps)
+        #[arg(long, conflicts_with = "plan", hide = true)]
+        confirm: Option<String>,
         /// Include storage and lease measurements
         #[arg(short, long)]
         verbose: bool,
@@ -1967,8 +1972,9 @@ async fn main() -> ExitCode {
     });
     if matches!(
         cli.command,
-        Commands::Update(UpdateCommands::Apply { plan: false, .. })
-    ) {
+        Commands::Update(UpdateCommands::Apply { plan: false, .. } | UpdateCommands::Back)
+    ) && !update::verify::plan::lab()
+    {
         return update::verify::plan::unavailable(cli.format.unwrap_or_default());
     }
     // A blank or whitespace-only token or cookie, such as `PREFIXD_TOKEN=`, is
@@ -2021,6 +2027,7 @@ async fn main() -> ExitCode {
             | Commands::Version
             | Commands::Rollback { .. }
             | Commands::Update(UpdateCommands::Check)
+            | Commands::Update(UpdateCommands::Back)
             | Commands::UpgradeHelper(_)
     );
     let no_token = no_token
@@ -2081,8 +2088,28 @@ async fn main() -> ExitCode {
     let result = async {
         match command {
             Commands::UpgradeHelper(command) => return Ok(command.run().await),
+            Commands::Update(UpdateCommands::Back) => {
+                return Ok(update::verify::apply::run(None, None, None, format).await);
+            }
             Commands::Update(UpdateCommands::Apply {
-                target, verbose, ..
+                target,
+                confirm,
+                plan: false,
+                ..
+            }) => {
+                return Ok(update::verify::apply::run(
+                    Some(target),
+                    confirm,
+                    client(cli.api).ok(),
+                    format,
+                )
+                .await);
+            }
+            Commands::Update(UpdateCommands::Apply {
+                target,
+                verbose,
+                plan: true,
+                ..
             }) => {
                 return Ok(update::verify::plan::run(
                     target,

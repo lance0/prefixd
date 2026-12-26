@@ -20,10 +20,10 @@ const UNKNOWN: &str = "lease unavailable or generation changed";
 #[serde(deny_unknown_fields)]
 pub(super) struct Lease {
     pub seconds: u32,
-    incarnation: u64,
-    sequence: u64,
-    boot_id: Option<Uuid>,
-    latest_boot_ms: Option<u64>,
+    pub(super) incarnation: u64,
+    pub(super) sequence: u64,
+    pub(super) boot_id: Option<Uuid>,
+    pub(super) latest_boot_ms: Option<u64>,
 }
 
 impl Lease {
@@ -41,6 +41,33 @@ impl Lease {
             self.seconds,
         )
     }
+}
+
+// The host does not know the speaker generation from the preview. Prepare
+// observes it directly and still requires half a lease to remain.
+pub(super) async fn discover(
+    speaker: &dyn InjectionLeases,
+    owner: &str,
+    seconds: u32,
+) -> Result<LeaseObservation> {
+    timeout(Duration::from_secs(seconds.into()), async {
+        let mut ticks = interval(SAMPLE);
+        loop {
+            ticks.tick().await;
+            let started = Instant::now();
+            let sample = timeout(READ, speaker.observe_lease(owner))
+                .await
+                .map_err(|_| UNKNOWN)?
+                .map_err(|_| UNKNOWN)?
+                .filter(|sample| sample.remaining_ms > 0)
+                .ok_or(UNKNOWN)?;
+            if enough(seconds, sample.remaining_ms, started.elapsed()) {
+                return Ok(sample);
+            }
+        }
+    })
+    .await
+    .map_err(|_| "less than half a lease remains")?
 }
 
 pub(super) fn budget(copy_ms: u64, migration_ms: u64, seconds: Option<u32>) -> Result<Duration> {
@@ -93,7 +120,7 @@ impl Keeper<'_> {
             .ok_or(UNKNOWN)
     }
 
-    pub async fn prepare(&self) -> Result<()> {
+    pub async fn prepare(&self) -> Result<LeaseObservation> {
         timeout(Duration::from_secs(self.lease.seconds.into()), async {
             let mut ticks = interval(SAMPLE);
             loop {
@@ -101,7 +128,7 @@ impl Keeper<'_> {
                 let started = Instant::now();
                 let sample = self.sample().await?;
                 if enough(self.lease.seconds, sample.remaining_ms, started.elapsed()) {
-                    return Ok(());
+                    return Ok(sample);
                 }
             }
         })

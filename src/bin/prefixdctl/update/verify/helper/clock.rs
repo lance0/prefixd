@@ -20,7 +20,7 @@ fn uptime(text: &str) -> Option<u64> {
         .checked_add(fraction.parse::<u64>().ok()? * 10)
 }
 
-fn now_ms() -> Result<u64> {
+pub(super) fn now_ms() -> Result<u64> {
     uptime(&fs::read_to_string("/proc/uptime").map_err(|_| CLOCK)?).ok_or(CLOCK)
 }
 

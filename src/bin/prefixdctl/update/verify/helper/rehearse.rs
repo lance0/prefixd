@@ -74,6 +74,12 @@ pub(super) struct Timings {
     pub migrate_ms: u64,
 }
 
+pub(super) struct Rehearsal {
+    pub backup: String,
+    pub copy_ms: u64,
+    pub migrate_ms: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Journal {
@@ -803,11 +809,11 @@ async fn rehearsal_inner(
     })
 }
 
-pub(super) async fn run(
+pub(super) async fn execute(
     postgres: &str,
     parent: &Path,
     controller: &str,
-) -> Result<Timings, &'static str> {
+) -> Result<Rehearsal, &'static str> {
     if !valid_container(postgres) || !valid_container(controller) || !parent.is_dir() {
         return Err(REHEARSAL_FOLDER);
     }
@@ -854,24 +860,54 @@ pub(super) async fn run(
         let _ = remove_own_folder(&folder, false);
         return Err(error);
     }
-    let reported =
-        super::emit(format_args!("backup {}/{}", journal.folder, DUMP_FILE)).and_then(|()| {
-            super::emit(format_args!(
-                "rehearsed {} {}",
-                timings.copy_ms, timings.migrate_ms
-            ))
-        });
-    if let Err(error) = reported {
-        let _ = remove_own_folder(&folder, false);
-        let _ = remove_journal_file(&journal_path).and_then(|()| fsync_dir(parent));
-        return Err(error);
-    }
+    let backup = format!("{}/{}", journal.folder, DUMP_FILE);
     if let Err(error) = remove_journal_file(&journal_path).and_then(|()| fsync_dir(parent)) {
         remove_own_folder(&folder, false)?;
         return Err(error);
     }
     drop(parent_lock);
-    Ok(timings)
+    Ok(Rehearsal {
+        backup,
+        copy_ms: timings.copy_ms,
+        migrate_ms: timings.migrate_ms,
+    })
+}
+
+pub(super) async fn run(
+    postgres: &str,
+    parent: &Path,
+    controller: &str,
+) -> Result<Timings, &'static str> {
+    let rehearsal = execute(postgres, parent, controller).await?;
+    super::emit(format_args!("backup {}", rehearsal.backup))?;
+    super::emit(format_args!(
+        "rehearsed {} {}",
+        rehearsal.copy_ms, rehearsal.migrate_ms
+    ))?;
+    Ok(Timings {
+        copy_ms: rehearsal.copy_ms,
+        migrate_ms: rehearsal.migrate_ms,
+    })
+}
+
+pub(super) async fn cleanup(postgres: &str, parent: &Path) -> Result<(), &'static str> {
+    if !valid_container(postgres) || !parent.is_dir() {
+        return Err(REHEARSAL_FOLDER);
+    }
+    if journal_entries(parent)?.is_empty() {
+        return Ok(());
+    }
+    let parent_lock = fs::File::open(parent).map_err(|_| REHEARSAL_FOLDER)?;
+    if parent_lock.try_lock().is_err() {
+        return Err(REHEARSAL_BUSY);
+    }
+    if journal_entries(parent)?.is_empty() {
+        return Ok(());
+    }
+    let (cluster, _) = server_identity(postgres).await?;
+    cleanup_stale(postgres, parent, &cluster).await?;
+    drop(parent_lock);
+    Ok(())
 }
 
 async fn migrate_with(

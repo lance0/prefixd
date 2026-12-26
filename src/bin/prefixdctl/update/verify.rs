@@ -10,6 +10,10 @@ use std::{
 };
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
+#[path = "verify/apply.rs"]
+pub(crate) mod apply;
+#[path = "verify/bridge.rs"]
+mod bridge;
 #[path = "verify/compose.rs"]
 mod compose;
 #[path = "verify/configuration.rs"]
@@ -22,10 +26,16 @@ pub(crate) mod helper;
 mod host;
 #[path = "verify/images.rs"]
 mod images;
+#[path = "verify/journal.rs"]
+mod journal;
 #[path = "verify/plan.rs"]
 pub(crate) mod plan;
 #[path = "verify/policy.rs"]
 mod policy;
+#[path = "verify/rollback.rs"]
+mod rollback;
+#[path = "verify/runtime.rs"]
+mod runtime;
 #[path = "verify/signature.rs"]
 mod signature;
 
@@ -148,6 +158,8 @@ async fn capture_with(
     limit: Duration,
     diagnostics: Option<&mut Vec<u8>>,
 ) -> Result<Vec<u8>, CommandError> {
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
