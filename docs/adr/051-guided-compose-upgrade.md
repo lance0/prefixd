@@ -141,7 +141,9 @@ latest time. Rules without a lease stay until a controller withdraws them.
   limit, less than what is left. One that the speaker handles even later can end later by
   that delay.
 - **A controller that is not ready yet never shortens the lease it adopts.** It renews only
-  when less than its own `lease_seconds` is left. So a new version that dies or hangs does
+  when less than its own `lease_seconds` is left. It counts from the start of
+  its read, so after a slow answer it can renew early by that delay. The lease then has
+  `lease_seconds` left, never less. So a new version that dies or hangs does
   not cut the hold. When it is ready, it renews to its own `lease_seconds`. From then on,
   [ADR 003](003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls) and
   [ADR 036](036-unban-hold.md#5-bounds) limit the lease as before. One exception: if all
