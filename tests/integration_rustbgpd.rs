@@ -3609,6 +3609,16 @@ impl RenewalGate {
 #[tokio::test]
 #[ignore = "requires Docker on Linux; run scripts/test-rustbgpd.sh"]
 async fn live_rustbgpd_repeated_failed_starts_keep_the_leased_rules() {
+    failed_start_with_lease(8, None).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker on Linux; run scripts/test-rustbgpd.sh"]
+async fn live_rustbgpd_before_ready_preserves_an_external_hold() {
+    failed_start_with_lease(60, Some(300)).await;
+}
+
+async fn failed_start_with_lease(lease_seconds: u32, hold: Option<u32>) {
     use prefixd::bgp::InjectionLeases;
     use std::time::Duration;
 
@@ -3625,7 +3635,7 @@ async fn live_rustbgpd_repeated_failed_starts_keep_the_leased_rules() {
     settings.bgp.rustbgpd.as_mut().unwrap().endpoint = gate.endpoint.clone();
     settings.http.listen = format!("127.0.0.1:{port}");
     settings.bgp.rustbgpd.as_mut().unwrap().leased_flowspec = true;
-    settings.blackhole.lease_seconds = 8;
+    settings.blackhole.lease_seconds = lease_seconds;
     let directory = tempfile::tempdir().unwrap();
     for (name, yaml) in [
         ("prefixd.yaml", serde_saphyr::to_string(&settings).unwrap()),
@@ -3701,6 +3711,46 @@ async fn live_rustbgpd_repeated_failed_starts_keep_the_leased_rules() {
         .unwrap();
 
     let taken = std::net::TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
+    if let Some(seconds) = hold {
+        let sent = tokio::time::Instant::now();
+        assert!(
+            speaker
+                .renew_lease(&owner, generation, seconds)
+                .await
+                .unwrap()
+        );
+        let status = tokio::time::timeout(Duration::from_secs(6), start().wait())
+            .await
+            .expect("a taken port ends the start")
+            .unwrap();
+        assert!(!status.success());
+        let (held, remaining) = lease().await;
+        assert_eq!(held, generation);
+        assert!(u128::from(remaining) + sent.elapsed().as_millis() >= u128::from(seconds) * 1000);
+        let recorded: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM controller_ready)")
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+        assert!(!recorded);
+
+        drop(taken);
+        let mut last = start();
+        ready().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (held, remaining) = lease().await;
+                assert_eq!(held, generation);
+                if (1..=lease_seconds * 1000).contains(&remaining) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("ready must restore the normal lease without waiting for the next tick");
+        last.kill().await.unwrap();
+        return;
+    }
     let stopped = tokio::time::Instant::now();
     let mut starts = 0;
     while stopped.elapsed() < Duration::from_secs(20) {

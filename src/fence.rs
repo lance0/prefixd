@@ -63,6 +63,9 @@ pub type HeldEpoch<'a> = (&'a ControllerFence, u64);
 #[derive(Debug)]
 pub struct ControllerFence {
     active: watch::Sender<bool>,
+    /// The initial lock holder is active before it records readiness. Keep a
+    /// permit for the lease worker even if it has not started waiting yet.
+    pub(crate) ready_recorded: tokio::sync::Notify,
     /// Changed under the watch's write lock, read under its read lock.
     loss_epoch: AtomicU64,
     /// Monotonic start of this tenure, for first-sample monitoring grace.
@@ -76,6 +79,7 @@ impl ControllerFence {
     pub fn new(active: bool) -> Self {
         Self {
             active: watch::Sender::new(active),
+            ready_recorded: tokio::sync::Notify::new(),
             loss_epoch: AtomicU64::new(0),
             active_since: std::sync::Mutex::new(tokio::time::Instant::now()),
             #[cfg(test)]
@@ -434,6 +438,7 @@ impl StartingController {
     pub async fn ready(mut self) -> Result<tokio::task::JoinHandle<()>> {
         if let Some(connection) = self.held.as_mut() {
             record_ready(connection, &self.owner).await?;
+            self.fence.ready_recorded.notify_one();
         }
         Ok(tokio::spawn(maintain(self)))
     }
@@ -560,6 +565,7 @@ async fn maintain(starting: StartingController) {
                             tracing::warn!(%error, "remaining in standby without a ready record");
                             continue;
                         }
+                        fence.ready_recorded.notify_one();
                         Some(connection)
                     }
                     Ok(Ok(None)) => None,
