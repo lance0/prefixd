@@ -110,7 +110,7 @@ complete and is not kept current, so check the vendor's page:
 We publish configuration to paste only for a router we have tested:
 
 - **[Juniper Junos](#juniper-junos--guarded-recipe):** tested on virtual routers with rustbgpd 0.88.0 ([recipe receipt](qualification/junos-import-recipe-2026-12-20.md), [end to end with prefixd](qualification/junos-end-to-end-2026-12-20.md)). Hardware is unproven. The [Juniper guide](../how-to/juniper.md) has the steps around it. The [Junos upstream-blackhole recipe](#juniper-junos--guarded-upstream-blackhole-recipe) was tested on a virtual router running Junos 25.4R1.12 with rustbgpd 0.90.1 and routes injected directly at the speaker ([receipt](qualification/upstream-blackhole-junos-2026-12-25.md)). [Blackhole at transit providers](../how-to/transit-blackhole.md) has the steps around it.
-- **[FRR](#frr--guarded-upstream-blackhole-recipe):** the marked upstream-blackhole recipe for FRR 10.7.1, tested with rustbgpd 0.90.0, 0.90.1 and 0.90.2 and routes injected directly at the speaker ([receipt](qualification/upstream-blackhole-frr-2026-12-25.md)). [Blackhole at transit providers](../how-to/transit-blackhole.md) has the steps around it.
+- **[FRR](#frr--guarded-upstream-blackhole-recipe):** the marked upstream-blackhole recipe for FRR 10.7.1, tested with rustbgpd 0.90.0 to 0.90.3 and routes injected directly at the speaker ([receipt](qualification/upstream-blackhole-frr-2026-12-25.md)). [Blackhole at transit providers](../how-to/transit-blackhole.md) has the steps around it.
 - **[Cisco IOS XR](#cisco-ios-xr--import-checklist-no-tested-recipe)** and **[Arista EOS](#arista-eos--import-checklist-no-tested-recipe):** a checklist only, not tested.
 - **[Nokia SR OS](#nokia-sr-os--no-recipe-provided-untestable):** no recipe.
 
@@ -719,7 +719,7 @@ Send us a dated receipt from your router and we will add a tested recipe; see
 
 | Detail | Value |
 | --- | --- |
-| Status | FRR 10.7.1 with rustbgpd 0.90.0, 0.90.1 and 0.90.2 in an isolated lab ([receipt](qualification/upstream-blackhole-frr-2026-12-25.md)); IPv4 and IPv6 unicast over IPv4 transport, two provider receivers, unselected eBGP peers, and a second border over iBGP with its own unselected eBGP peer |
+| Status | FRR 10.7.1 with rustbgpd 0.90.0 to 0.90.3 in an isolated lab ([receipt](qualification/upstream-blackhole-frr-2026-12-25.md)); IPv4 and IPv6 unicast over IPv4 transport, two provider receivers, unselected eBGP peers, and a second border over iBGP with its own unselected eBGP peer |
 | Evidence | [Marked upstream-blackhole recipe receipt](qualification/upstream-blackhole-frr-2026-12-25.md), 2026-12-25. Control-plane, zebra RIB and kernel FIB only; no packet forwarding, provider acceptance or provider discard result |
 | Exact lab files | [`lab/interop/configs/rtbh/`](../../lab/interop/configs/rtbh/) and [`lab/interop/rtbh_frr.py`](../../lab/interop/rtbh_frr.py); `just interop-frr-rtbh` |
 
@@ -970,7 +970,7 @@ Invalid export filter, FRR rates it Invalid, and an FRR Invalid filter drops
 it unless BLACKHOLE is matched first.
 The [upstream-blackhole recipe receipt](qualification/upstream-blackhole-frr-2026-12-25.md)
 qualifies the [guarded FRR upstream recipe](#frr--guarded-upstream-blackhole-recipe)
-with routes injected directly at rustbgpd 0.90.0, 0.90.1 and 0.90.2. It covers IPv4 and
+with routes injected directly at rustbgpd 0.90.0 to 0.90.3. It covers IPv4 and
 IPv6 over IPv4 transport, provider marker isolation, an iBGP second border,
 withdrawal and a simulated expiry. It did not use prefixd.
 

@@ -11,7 +11,8 @@ retention.
 
 A repeat with rustbgpd 0.90.1 passed 22 of 22 steps at 2026-12-25T18:23:53Z
 in the same topology and driver; the run below is the 0.90.0 qualification.
-Another repeat with rustbgpd 0.90.2 passed 22 of 22 steps at 2026-12-26T02:36:17Z.
+Another repeat with rustbgpd 0.90.2 passed 22 of 22 steps at 2026-12-26T02:36:17Z,
+and one with rustbgpd 0.90.3 passed 22 of 22 at 2026-12-26T13:35:35Z.
 
 ## Setup
 
