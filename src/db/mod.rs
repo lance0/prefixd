@@ -29,6 +29,43 @@ use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::str::FromStr;
 
+/// The argument is the effective confidence half-life in seconds. Only a member
+/// update may change the source count, dimensions, status or pass.
+#[derive(Clone, Copy)]
+pub enum GroupRefresh {
+    Members(u32),
+    Decay(u32),
+}
+
+impl GroupRefresh {
+    pub(crate) fn aggregate(
+        self,
+        events: &[crate::correlation::SignalGroupEvent],
+    ) -> (f32, Option<i32>) {
+        use crate::correlation::CorrelationEngine;
+        let half_life = match self {
+            Self::Members(seconds) | Self::Decay(seconds) => seconds,
+        };
+        let triples: Vec<_> = events
+            .iter()
+            .map(|e| (e.confidence, e.source_weight, e.ingested_at))
+            .collect();
+        let confidence = CorrelationEngine::compute_derived_confidence_decayed(
+            &triples,
+            jiff::Timestamp::now(),
+            half_life,
+        );
+        let count = matches!(self, Self::Members(_)).then(|| {
+            events
+                .iter()
+                .filter_map(|e| e.source.as_deref())
+                .collect::<std::collections::HashSet<_>>()
+                .len() as i32
+        });
+        (confidence, count)
+    }
+}
+
 /// Only the writer that committed the open → expired transition reports it.
 fn record_group_timeout(group: &crate::correlation::SignalGroup) {
     use crate::observability::metrics::{CORROBORATION_TIMEOUT_TOTAL, SIGNAL_GROUP_SOURCES};

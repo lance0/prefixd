@@ -2330,7 +2330,7 @@ async fn recompute_group_once(state: &Arc<AppState>, group_id: Uuid) -> Result<(
     let has_primary = events.iter().any(|e| !e.is_corroborating);
 
     // Same snapshot and lock order as primary admission.
-    let (derived, earned) = {
+    let (derived, half_life, earned) = {
         let playbooks = state.playbooks.read().await;
         let correlation_config = state.correlation_config.read().await;
         let resolved_playbook = group
@@ -2361,21 +2361,19 @@ async fn recompute_group_once(state: &Arc<AppState>, group_id: Uuid) -> Result<(
         });
         (
             derived,
+            half_life,
             earned
                 .map(|book| crate::correlation::pass_fingerprint(&correlation_config, Some(book))),
         )
     };
-    let mut updated = group;
-    updated.derived_confidence = derived;
-    updated.source_count = count;
     if let Some(key) = earned
-        && !updated.passed_under(&key)
+        && !group.passed_under(&key)
     {
         // No group becomes corroborated while one of its POPs is paused
         // (ADR 039 section 3). The signals still count after resume.
         // The group's own POPs, not this controller's: a pause elsewhere holds
         // only the groups it shares. A group without POPs is this POP's.
-        let mut pops = updated.primary_dimensions.pops.clone();
+        let mut pops = group.primary_dimensions.pops.clone();
         if pops.is_empty() {
             pops.push(state.settings.pop.clone());
         }
@@ -2390,7 +2388,7 @@ async fn recompute_group_once(state: &Arc<AppState>, group_id: Uuid) -> Result<(
             .collect();
         match state
             .repo
-            .corroborate_signal_group(&updated, &key, &gates, true, None)
+            .corroborate_signal_group(&group, half_life, &key, &gates, true, None)
             .await
         {
             Ok(()) => {
@@ -2398,7 +2396,7 @@ async fn recompute_group_once(state: &Arc<AppState>, group_id: Uuid) -> Result<(
                     group_id = %group_id,
                     derived_confidence = derived,
                     source_count = count,
-                    playbook = ?updated.playbook_name,
+                    playbook = ?group.playbook_name,
                     "signal group reached corroboration threshold via corroborator path; awaiting next primary event to actuate mitigation"
                 );
                 return Ok(());
@@ -2412,7 +2410,7 @@ async fn recompute_group_once(state: &Arc<AppState>, group_id: Uuid) -> Result<(
     }
     state
         .repo
-        .update_signal_group(&updated, None)
+        .update_signal_group(&group, crate::db::GroupRefresh::Members(half_life), None)
         .await
         .map_err(AppError)?;
     Ok(())
