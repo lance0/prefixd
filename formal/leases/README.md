@@ -27,6 +27,24 @@ rows, successful snapshots and acknowledged writes across the keepers.
 An empty runtime read uses the read time instead. In the withdrawal case
 the inventory becomes empty only after the speaker delete.
 
+### A longer lease at startup
+
+In `upgrade`, the speaker starts with two lease periods and two steps left, long enough
+to check `Ready` after a restart and shorter than the TTL of the rule. `Status` can
+refresh that deadline or fail, even repeatedly. `Preserved` forbids shortening
+before `Ready`. `Normal` allows one RPC budget and the next clock boundary to
+return to the configured duration, so the renewal after `Ready` must succeed.
+`Continuous` requires a live rule through its TTL while renewals succeed.
+This case has one controller, no standby, no database outage, no lost renewal
+and no slow status answer. After the TTL of the rule the cutoff also stops the
+renewal that would shorten the lease, so a longer one then runs to its own end or
+until reconciliation removes the rule
+([ADR 051](../../docs/adr/051-guided-compose-upgrade.md)).
+Crashes and restarts can interleave with delivery, but time advances only
+with a running keeper that had a renewal opportunity. This does not cover
+downtime, another writer changing the deadline unseen, or a stalled speaker.
+`NoReadyRestart` requires a trace through two restarts and early readiness.
+
 ### Two deadlines across takeover
 
 In `batch`, both keepers start with deadlines 9 and 11. One transaction
@@ -77,6 +95,7 @@ The [settings](Leases.cfg) select the outage case by default. The
 | `LoseFence`, `Takeover` | [Fence](../../src/fence.rs) `maintain`, `try_acquire`. Both processes can renew, including the previous holder ([ADR 042](../../docs/adr/042-controller-fence.md)). |
 | `Crash`, `Adopt`, `SeedRead`, `Start` | Process loss, [keeper](../../src/domain/lease.rs) `recover`, `start_lease_renewals_from_rows` and `seed_from_active_rows`, and [startup validation](../../src/guardrails/blackhole.rs) `check_lease_startup_snapshot` (called from [src/main.rs](../../src/main.rs)). An RPC can outlive the process. |
 | `Try`, `Deliver`, `Drop`, `Tick` | `run_lease_renewals`, `renew_once`, `stopped_at_bound`, unfenced `renew_lease` and speaker time. A request can land now or one tick later, or fail. |
+| `Status`, `Ready` | `confirm_lapse` before the first ready record, then `ready_recorded` from the [fence](../../src/fence.rs), which wakes `run_lease_renewals`. |
 | `SpeakerRestart`, `Repair` | Incarnation change observed by `probe_restart`, then successful `sync_announcements_with` or `sync_blackholes_with` and `observe_add_at`. |
 
 ## Deciding functions, rule provenance and assumptions
@@ -119,6 +138,9 @@ each action across passing runs.
 | Forget a write across a stale read or ignore a longer sibling when lowering | `Continuous` for each |
 | Publish a locally invalidated snapshot | `Local` |
 | Keep the old maximum on a fresh standby read | `Fresh`, `Restored` |
+| Shorten a longer lease before ready, or take a failed status read as nothing left | `Preserved` for each |
+| Take a failed status read as plenty left | `Continuous` |
+| Keep the longer lease after ready, or do not wake the renewal at ready | `Normal` for each |
 | Accept another incarnation or renew an expired generation | `CurrentPair`, `NoRevival` |
 
 Without mutations, TLC must also find a renewal, a read overlapping a write,

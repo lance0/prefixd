@@ -1,5 +1,6 @@
 import { eventDirection, type Event, type EventsResponse, type Mitigation, type SignalGroup } from "./api"
 import type { CorroborationRequirement } from "./corroboration"
+import { canonicalAddress } from "./destination"
 import type { RuleGroup, RuleStateId } from "./rule-state"
 
 /** The loaded reports, newest first, as `/v1/events` returns them. */
@@ -381,6 +382,21 @@ export function needWords({ rules, waiting, without, isAll }: { rules: RuleState
     // What the configuration leaves out on purpose needs nobody.
     ...(waiting > 0 ? [`${isAll ? "" : "At least "}${attacks} attack${attacks === 1 ? " has" : "s have"} no rule${attacks > waiting ? `, and ${isAll ? "" : "at least "}${waiting} of them wait${waiting === 1 ? "s" : ""} for you` : ""}.`] : []),
   ].join(" ")
+}
+
+/**
+ * What a blackhole at transit providers hides (ADR 029): the detector can stop to see the attack, so
+ * a page without attacks must not look like the end of it. Null without such a rule.
+ */
+export function offlineWords(rules: Mitigation[], isOld: boolean): string | null {
+  const sent = rules.filter(({ origin_mode, upstreams }) => origin_mode !== "dry-run" && upstreams?.some(({ selected }) => selected))
+  const [first, ...others] = new Set(sent.map(({ victim_ip }) => canonicalAddress(victim_ip)))
+
+  if (first === undefined) return null
+
+  return others.length === 0
+    ? `${first} ${isOld ? "had" : "has"} a blackhole at transit providers. The attack can still go on.`
+    : `${others.length + 1} addresses ${isOld ? "had" : "have"} a blackhole at transit providers. The attacks can still go on.`
 }
 
 /** Rules that no loaded report explains. Says "by hand" only when that is known of each. */

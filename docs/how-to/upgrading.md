@@ -439,6 +439,23 @@ notification arrives. A resolve with missing labels and no
 stored firing fails validation without a retry; see the
 [API reference](../reference/api.md#alertmanager-webhook).
 
+## FastNetMon SYN and ACK floods in the notify script
+
+After the controller upgrade, replace the notify script on every FastNetMon
+Community host:
+
+```bash
+sudo install -m 0755 scripts/prefixd-fastnetmon.sh /usr/local/bin/prefixd-fastnetmon.sh
+```
+
+The script now separates SYN and ACK floods like the native JSON endpoint, which does
+not change. An incoming TCP attack is `syn_flood` only when SYN packets are more than
+60% of the TCP packets and more than UDP and ICMP. Otherwise it is `ack_flood`. Before,
+any counted SYN packet made it `syn_flood`.
+
+Check that you have an `ack_flood` playbook before you install the script. Without one,
+these attacks get no rule. An installed old script keeps sending the old vectors.
+
 ## FastNetMon vector selection after 0.31
 
 Upgrade the controller, then replace the notify script on every FastNetMon

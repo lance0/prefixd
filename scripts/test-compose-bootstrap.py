@@ -166,6 +166,47 @@ esac
 """
 
 
+class InitConfig(unittest.TestCase):
+    def test_failed_copy_is_not_a_starting_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "configs"
+            source.mkdir()
+            contents = b"# starting configuration\n" * 256
+            (source / "correlation.yaml").write_bytes(contents)
+            dest = root / "etc"
+            # Run the volume initializer as this user, with a real file size limit.
+            script = (ROOT / "scripts/init-config.sh").read_text()
+            for path, local in [
+                ("/usr/local/share/prefixd/configs", source),
+                ("/etc/prefixd", dest),
+                ("/data", root / "data"),
+                ("/run/rustbgpd", root / "run"),
+            ]:
+                script = script.replace(path, str(local))
+            uid, gid = os.getuid(), os.getgid()
+            script = script.replace("999:999", f"{uid}:{gid}").replace(
+                "-o 999 -g 999", f"-o {uid} -g {gid}"
+            )
+            init = root / "init.sh"
+            init.write_text(script)
+            failed = subprocess.run(
+                ["sh", "-c", 'ulimit -f 1; exec sh "$1"', "sh", init], capture_output=True
+            )
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual(list(dest.iterdir()), [])
+
+            config = dest / "correlation.yaml"
+            subprocess.run(["sh", init], check=True)
+            self.assertEqual(config.read_bytes(), contents)
+            self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o600)
+            self.assertEqual((config.stat().st_uid, config.stat().st_gid), (uid, gid))
+            config.write_text("enabled: true\n")
+            subprocess.run(["sh", init], check=True)
+            self.assertEqual(config.read_text(), "enabled: true\n")
+            self.assertEqual(list(dest.iterdir()), [config])
+
+
 class Harness(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

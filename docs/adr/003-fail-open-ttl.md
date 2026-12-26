@@ -150,6 +150,9 @@ withdraws overdue rules within one lease. An empty stored leased set also stops
 renewal at once: nothing stored is leased, so leftover speaker routes are not
 renewed until a later read or leased write confirms active intent. A standby
 seeds the same way.
+Until its first ready record, a controller (including a standby) preserves
+a longer [upgrade hold](051-guided-compose-upgrade.md) already on the speaker;
+the cutoff still limits new renewals, not that existing deadline.
 
 The seed uses the active rows that the startup lease check already reads, so
 it adds no query. If that read fails, startup fails with the storage error
