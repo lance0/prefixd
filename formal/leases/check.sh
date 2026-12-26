@@ -36,7 +36,7 @@ run() {
 
 interval=2 window=1 original=9 limit=120
 if [[ ${1:-} == deep ]]; then interval=4 window=4 original=13 limit=600; fi
-for scenario in healthy shared outage extension withdraw speaker restart late standby handoff batch; do
+for scenario in healthy shared outage extension withdraw speaker restart late standby handoff batch upgrade; do
     run "$scenario"
 done
 sed -n '/^Next ==/,/^$/p' Leases.tla | grep -oE '[A-Z][A-Za-z]+' | grep -vx Next | sort -u > actions
@@ -62,6 +62,11 @@ run speaker incarnation CurrentPair
 run outage live NoRevival
 run standby replace Fresh
 run standby replace Restored
+run upgrade shorten Preserved
+run upgrade keep Normal
+run upgrade empty Preserved
+run upgrade plenty Continuous
+run upgrade 'ready wake' Normal
 
 # Unmutated design: require both ADR 036 limits and positive histories.
 run late none LateLimit
@@ -80,6 +85,7 @@ run late none NoRecovery
 run standby none NoRecovery
 run restart none NoLoop
 run speaker none NoRepair
+run upgrade none NoReadyRestart
 
 grep -oE 'On\("[a-z ]+"\)' Leases.tla | cut -d'"' -f2 | sort -u > switches
 missing=$(sort -u caught | comm -23 switches -)

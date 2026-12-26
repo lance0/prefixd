@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import type { SpeakerInventoryEvidence } from "@/hooks/use-speaker-evidence"
 import type { BlackholeExportEvidence, HealthResponse, LocalFlowSpecRule, Mitigation, WithdrawalPending } from "@/lib/api"
+import { isNewer } from "@/lib/rule-row"
 import { heldNote, ruleState, ruleStates, rowsAreStale, type RuleState, type RuleStateContext, type RuleStateId } from "@/lib/rule-state"
 
 const NOW = Date.parse("2026-12-01T12:00:00Z")
@@ -362,5 +363,20 @@ describe("the note of the held group", () => {
     ["a speaker that cannot report exports", health({}, { speaker: { backend: "gobgp", capabilities: { rule_reader: true, peer_observer: true, flowspec_export: false } } }), true, "This speaker does not report exports. Routers do not report whether they apply a rule.", false],
   ])("for %s", (_name, detail, current, text, uncertain) => {
     expect(heldNote(detail, current)).toEqual({ text, uncertain })
+  })
+})
+
+describe("the newer record", () => {
+  const at = (updated_at: string) => ({ updated_at })
+
+  it.each([
+    ["2026-12-26T00:00:00.000002Z", "2026-12-26T00:00:00.000001Z"],
+    ["2026-12-26T00:00:00.0001+00:00", "2026-12-26T00:00:00.000011+00:00"],
+    ["2026-12-26T00:00:01Z", "2026-12-26T00:00:00.999999Z"],
+    ["2026-12-26T00:00:00.5Z", "2026-12-26T00:00:00.499999Z"],
+  ])("%s is newer than %s", (later, earlier) => {
+    expect(isNewer(at(later), at(earlier))).toBe(true)
+    expect(isNewer(at(earlier), at(later))).toBe(false)
+    expect(isNewer(at(later), at(later))).toBe(false)
   })
 })
