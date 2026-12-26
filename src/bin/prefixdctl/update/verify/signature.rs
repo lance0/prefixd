@@ -263,7 +263,11 @@ async fn check_version(home: &Path, offline: bool) -> Result<Verifier, Failure> 
     // cosign. Resolve once and keep the selected path through the source check.
     let path = std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths)
-            .map(|dir| dir.join(format!("cosign{}", std::env::consts::EXE_SUFFIX)))
+            // Absolute, or an empty entry (this folder) starts another PATH search.
+            .filter_map(|dir| {
+                let file = dir.join(format!("cosign{}", std::env::consts::EXE_SUFFIX));
+                std::path::absolute(file).ok()
+            })
             .find(|file| file.symlink_metadata().is_ok())
     });
     let verifier = match path {
