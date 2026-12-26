@@ -1584,9 +1584,11 @@ prefixdctl -f json safelist add 10.0.0.1/32 --reason "router loopback"
 The authenticated API identity is recorded as `added_by`. `--operator` is
 optional, accepted for older scripts and ignored.
 
-The entry is saved before covered withdrawals run. Table output lists each
-withdrawn mitigation ID on stdout and notes that covered host FlowSpec rules are
-not withdrawn. If the response carries `withdrawal_error`, the command prints
+The entry is saved before covered withdrawals run. The request withdraws
+overlapping blackholes and non-host FlowSpec rules, and active scrubber
+diversions for covered addresses drain on the next 5-second scrubber pass. Table
+output lists each withdrawn mitigation ID on stdout and notes that covered host
+FlowSpec rules are not withdrawn. If the response carries `withdrawal_error`, the command prints
 the warning on stderr, adds the host FlowSpec note there, and exits 9; stdout
 still lists any mitigation IDs that finished withdrawing. Inspect active
 mitigations before treating the address as clear. `-f json` prints the whole

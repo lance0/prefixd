@@ -1,89 +1,84 @@
 # The way back
 
-Start at the shortest step that fits: undo one rule, pause, withdraw all, recover or remove prefixd.
+Pick the line that matches what is wrong now.
 
-## What happens if prefixd stops
+| What is wrong | Do this |
+| --- | --- |
+| One rule blocks good traffic | [1. Undo one rule](#1-undo-one-rule-and-keep-it-from-coming-back) |
+| Detectors keep adding bad rules | [2. Pause automation](#2-stop-all-automatic-rules) |
+| Every prefixd rule must go | [3. Withdraw everything](#3-withdraw-everything) |
+| prefixd, PostgreSQL or the dashboard does not answer | [4. Recover without prefixd](#4-prefixd-its-database-or-the-dashboard-does-not-answer) |
+| Need proof the router has no rule left | [5. Check the router](#5-check-that-the-router-is-clean) |
+| Removing prefixd for good | [6. Remove prefixd](#6-remove-prefixd) |
 
-Check this first; it sets how urgent [step 4](#4-prefixd-its-database-or-the-dashboard-does-not-answer) is.
-
-| Rule kind | Speaker and setting | When prefixd stops |
-| --- | --- | --- |
-| FlowSpec | rustbgpd, shipped (`leased_flowspec: true`) | Ends within one lease (`blackhole.lease_seconds`, 60 s default) |
-| FlowSpec | rustbgpd (`leased_flowspec: false` or omitted) or GoBGP | Stays announced |
-| Local blackhole | rustbgpd (`blackhole.leased: false`, default) | Stays announced |
-| Local blackhole | rustbgpd (`blackhole.leased: true`) | Ends within one lease (60 s default) |
-| Provider blackhole | rustbgpd (requires `blackhole.leased: true`) | Ends within one lease (60 s default) |
-| Scrubber diversion | rustbgpd (always guarded) | Ends within 30 s |
-
-Lease expiry clears speaker intent only; Graceful Restart can hold routes longer on a router
-([controller stop and failure behavior](../reference/speaker-backends.md#controller-stop-and-failure-behavior)).
-CLI commands assume `PREFIXD_API` and `PREFIXD_TOKEN_FILE` (or `PREFIXD_TOKEN` for `curl`), or Compose `docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin prefixd-rustbgpd prefixdctl ... < .prefixd/cli.token` (`prefixd-gobgp` for GoBGP).
+CLI examples assume `PREFIXD_API` and `PREFIXD_TOKEN_FILE` are set.
+With Compose, run `docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin prefixd-rustbgpd prefixdctl ... < .prefixd/cli.token` (`prefixd-gobgp` for GoBGP).
 
 ## 1. Undo one rule and keep it from coming back
 
-- **FlowSpec, local blackhole or provider blackhole** (**Operator** or **Admin**): in
-  **Rules**, open the rule, click **Withdraw**, give a reason and click **Withdraw rule**
-  (withdrawing a provider blackhole removes all its providers). CLI:
+**FlowSpec, local blackhole or provider blackhole** (**Operator** or **Admin**):
+- Dashboard: open **Rules**, select the rule, click **Withdraw**, enter a reason and click **Withdraw rule**.
+- Withdrawing a provider blackhole removes all of its providers.
+- CLI:
   ```bash
   prefixdctl mitigations list --status active,escalated --all
   prefixdctl mitigations withdraw <id> --reason "false positive"
   ```
-- **Scrubber diversion** (**Admin**): in **Settings → Scrubbers**, click **Withdraw**, give a
-  reason and confirm. CLI (Admin token or `--session-cookie`):
+
+**Scrubber diversion** (**Admin**):
+- Dashboard: open **Settings → Scrubbers**, click **Withdraw**, enter a reason and confirm.
+- CLI (Admin token or `--session-cookie`):
   ```bash
   prefixdctl diversions list
   prefixdctl diversions withdraw <id> --reason "false positive"
   ```
-- **Keep it from coming back** (**Admin**): a new detector report can add the rule again.
-  Safelist the address in **Settings → Protected addresses → Protect an address**, or CLI:
+
+**Keep it from coming back** (**Admin**): a new detector report can add a withdrawn rule again.
+- Dashboard: open **Settings → Protected addresses**, click **Protect an address** and save the address.
+- CLI (Admin token or `--session-cookie`):
   ```bash
-  prefixdctl safelist add 203.0.113.10/32 --reason "hold off during investigation"
+  prefixdctl safelist add 203.0.113.10/32 --reason "hold off while investigating"
   ```
-  Safelisting blocks all new rules (FlowSpec, blackholes, provider blackholes, diversions),
-  withdraws overlapping blackholes and subnet FlowSpec rules and drains diversions within 5 s.
-  **It does not withdraw an existing `/32` or `/128` FlowSpec rule**; withdraw that rule too. Remove later with `prefixdctl safelist remove 203.0.113.10/32`.
+- Safelisting blocks all new FlowSpec rules, blackholes, provider blackholes and diversions.
+- It withdraws overlapping blackholes and subnet FlowSpec rules at once, and drains overlapping diversions within 5 seconds.
+- It does not withdraw an existing `/32` or `/128` FlowSpec rule; withdraw that rule too.
+- Remove the entry later with `prefixdctl safelist remove 203.0.113.10/32`.
 
-## 2. Stop all automatic rules (pause)
+## 2. Stop all automatic rules
 
-Role: **Admin**. Open **Settings → System → Pause automation**, give a reason and confirm.
-`prefixdctl` has no pause command; from the CLI, use an Admin `$PREFIXD_TOKEN`:
-
-```bash
-printf 'header = "Authorization: Bearer %s"\n' "$PREFIXD_TOKEN" |
-  curl -sS --fail-with-body -K - -X POST "$PREFIXD_API/v1/automation/pause" \
-    -H 'Content-Type: application/json' -d '{"reason":"bad detector reports"}'
-```
-
-- **Stopped:** new automatic rules and TTL extensions at this POP (FlowSpec and detector
-  blackholes). Held events do not replay on resume. Pause persists across restarts and failovers.
-- **Left in place:** active FlowSpec, blackholes, provider blackholes and diversions stay until
-  expiry or withdrawal. Unbans, TTL expiry, reconciliation, lease renewal, safelist and manual actions continue.
-
-Never use `mode: dry-run` as a pause: leased rustbgpd rules lapse within one lease, while GoBGP
-rules stay and dry-run cannot withdraw them. Review and resume: [Automation Pause](../reference/api.md#automation-pause), [Automatic Mitigations Are Paused](troubleshooting.md#automatic-mitigations-are-paused).
+Role: **Admin**.
+- Dashboard: open **Settings → System**, click **Pause automation**, enter a reason and confirm.
+- CLI (Admin token or `--session-cookie`):
+  ```bash
+  prefixdctl automation pause --reason "bad detector reports"
+  ```
+- **Stopped:** new automatic FlowSpec rules, detector blackholes and automatic TTL extensions at this POP.
+- **Left in place:** active FlowSpec rules, blackholes, provider blackholes and diversions.
+- **Still running:** detector unbans, TTL expiry, reconciliation, lease renewal, safelist and manual actions.
+- Pause survives restarts and failovers; held events never replay on resume.
+- Never switch a live enforced stack to `mode: dry-run` as a pause.
+- Check or resume later with `prefixdctl automation status` or `prefixdctl automation resume --reason "detector fixed"`.
+- See [Automation Pause](../reference/api.md#automation-pause) and [Automatic Mitigations Are Paused](troubleshooting.md#automatic-mitigations-are-paused).
 
 ## 3. Withdraw everything
 
-Pause first (step 2) so detectors do not add rules back during cleanup.
+Pause automation first (step 2) so detectors do not add rules back.
 
-- **FlowSpec, local blackholes and provider blackholes** (**Operator** or **Admin**): in
-  **Rules** (**Active**), select rows (up to 100 at once), click **Withdraw selected (N)**,
-  give a reason and confirm; repeat per page. CLI (`POST /v1/mitigations/withdraw` takes up to
-  100 IDs per call; see [Bulk Withdraw Mitigations](../reference/api.md#bulk-withdraw-mitigations)):
+**FlowSpec, local blackholes and provider blackholes** (**Operator** or **Admin**):
+- Dashboard: open **Rules**, select rows (up to 100 at once), click **Withdraw selected** and confirm.
+- Repeat for remaining pages.
+- CLI (lists targets and asks for confirmation; add `--yes` without a terminal):
   ```bash
-  prefixdctl -f json mitigations list --status active,escalated --all |
-    jq -r '.[].mitigation_id' |
-    while read -r id; do prefixdctl mitigations withdraw "$id" --reason "withdraw all"; done
-  ```
-- **Scrubber diversions** (**Admin**): click **Withdraw** on each active row in
-  **Settings → Scrubbers**, or CLI (Admin token or `--session-cookie`):
-  ```bash
-  prefixdctl diversions list | jq -r '.[] | select(.status != "withdrawn") | .id' |
-    while read -r id; do prefixdctl diversions withdraw "$id" --reason "withdraw all"; done
+  prefixdctl mitigations withdraw --all-active --reason "withdraw all"
   ```
 
-Confirm nothing stays active or pending (**Viewer** or higher):
+**Scrubber diversions** (**Admin**): withdraw each active row in **Settings → Scrubbers**, or use the CLI:
+```bash
+prefixdctl diversions list
+prefixdctl diversions withdraw <id> --reason "withdraw all"
+```
 
+Confirm nothing remains active or pending (**Viewer** or higher):
 ```bash
 prefixdctl mitigations list --status active,escalated,withdrawing --all
 prefixdctl diversions list
@@ -91,84 +86,93 @@ prefixdctl diversions list
 
 ## 4. prefixd, its database or the dashboard does not answer
 
-- **Dashboard down only:** prefixd still answers. Run steps 1–3 with `prefixdctl` or `curl`.
-- **Database down, prefixd running:** writes return `503`. Diversions drop within 30 s. Leased
-  FlowSpec and leased/provider blackholes keep renewing until the TTL bound (latest leased
-  expiry plus margin and one lease); unleased rules stay. Stop prefixd or act below to clear sooner.
-- **Warning before touching the speaker:** never delete FlowSpec or blackhole rules at rustbgpd
-  or GoBGP while prefixd (or a standby) is running; reconciliation (30 s default) puts them back.
-  Deleting a diversion at rustbgpd latches and drains it, but stop prefixd first so no writer races.
-- **At the speaker:** if every active rule is leased on rustbgpd, stop prefixd
-  (`docker compose stop prefixd-rustbgpd` or its service) and wait one lease (60 s; 30 s for
-  diversions). To drop **all** rules immediately, including unleased blackholes and GoBGP rules,
-  stop the speaker (`docker compose stop rustbgpd` or `docker compose stop gobgp`). For one
-  leftover rule with all controllers stopped, see [Possible late FlowSpec add](troubleshooting.md#possible-late-flowspec-add).
-  Never clear a router's rules from another tool.
-- **At the router:** if the speaker is unreachable or Graceful Restart holds stale routes,
-  shut down the BGP session to the speaker. This withdraws every prefixd rule on that router
-  (FlowSpec, blackholes, provider blackholes and diversions). Use your own AS, neighbor and
-  group name:
-  - **FRR** (run on FRR 10.7.1 in the [upstream-blackhole lab](../reference/qualification/upstream-blackhole-controller-frr-2026-12-25.md); edge and providers cleared in 0.2–0.3 s):
-    ```text
-    configure terminal
-    router bgp 64500
-     neighbor 198.51.100.1 shutdown
-    end
-    ```
-  - **Junos** (vendor-documented; not run by this project; see [Remove the route by hand](transit-blackhole.md#remove-the-route-by-hand)):
-    ```junos
-    configure
-    deactivate protocols bgp group PREFIXD
-    commit and-quit
-    ```
-  Re-enable the session or restart prefixd only after unwanted rules are withdrawn or expired,
-  or prefixd will re-announce active intent on startup.
+Check this table first to judge urgency ([controller stop and failure behavior](../reference/speaker-backends.md#controller-stop-and-failure-behavior)).
+
+| Rule kind | Speaker and setting | When prefixd stops |
+| --- | --- | --- |
+| FlowSpec | rustbgpd, shipped (`leased_flowspec: true`) | Ends within one lease (60 s default) |
+| FlowSpec | rustbgpd (`leased_flowspec: false` or omitted) or GoBGP | Stays announced |
+| Local blackhole | rustbgpd (`blackhole.leased: false`, default) | Stays announced |
+| Local blackhole | rustbgpd (`blackhole.leased: true`) | Ends within one lease (60 s default) |
+| Provider blackhole | rustbgpd (requires `blackhole.leased: true`) | Ends within one lease (60 s default) |
+| Scrubber diversion | rustbgpd (always guarded) | Ends within 30 s |
+
+- **Dashboard down only:** run steps 1–3 with `prefixdctl`.
+- **Database down, prefixd running:** writes return `503` and diversions drop within 30 seconds.
+- Leased FlowSpec and leased blackholes renew until the TTL bound; unleased rules stay.
+- **Stop prefixd and any standby before touching the speaker.**
+- A running controller puts deleted FlowSpec and blackhole routes back on reconciliation (30 s default).
+- **At the speaker:** stop prefixd (`docker compose stop prefixd-rustbgpd`) so leased rules lapse within one lease.
+- Stop the speaker (`docker compose stop rustbgpd` or `gobgp`) to drop unleased blackholes and GoBGP rules too.
+- With Graceful Restart off, routers drop routes at session close, or within one hold time (30 s default).
+- With Graceful Restart on, a silent break can hold routes for hold plus restart time (150 s default).
+- Long-lived Graceful Restart can hold routes even longer; Junos Graceful Restart retention was not tested.
+- To delete one leftover speaker rule while controllers are stopped, see [Possible late FlowSpec add](troubleshooting.md#possible-late-flowspec-add).
+- Do not delete rules on the router that another tool put there.
+- **At the router:** shut down only the BGP session to the prefixd speaker.
+- On FRR, session shutdown cleared routes at edge and providers in 0.2–0.3 seconds ([upstream-blackhole lab](../reference/qualification/upstream-blackhole-controller-frr-2026-12-25.md)).
+- Replace the AS, speaker address and group name with your own:
+
+FRR (run on FRR 10.7.1):
+```text
+configure terminal
+router bgp 64500
+ neighbor 198.51.100.1 shutdown
+end
+```
+Junos (not run by this project; [Remove the route by hand](transit-blackhole.md#remove-the-route-by-hand)):
+```junos
+configure
+deactivate protocols bgp group PREFIXD
+commit and-quit
+```
+Bring the session or controller back only after unwanted rules are withdrawn or expired.
 
 ## 5. Check that the router is clean
 
-Speaker read-back checks local state only; check the router too. On rustbgpd:
-`rbgp --addr unix:///run/rustbgpd/grpc.sock flowspec -a ipv4_flowspec` (repeat for `ipv6_flowspec`,
-`l3vpn_ipv4_flowspec`, `l3vpn_ipv6_flowspec`) and `rbgp --addr unix:///run/rustbgpd/grpc.sock rib received 0.0.0.0 -a ipv4_unicast`
-(and `ipv6_unicast`). On GoBGP: `gobgp global rib -a ipv4-flowspec` and `-a ipv6-flowspec`.
+Speaker read-back checks local state only; check the router too.
+- **rustbgpd FlowSpec:** `rbgp --addr unix:///run/rustbgpd/grpc.sock flowspec -a ipv4_flowspec` (repeat for `ipv6_flowspec` and VPN families).
+- **rustbgpd blackholes:** `rbgp --addr unix:///run/rustbgpd/grpc.sock rib received 0.0.0.0 -a ipv4_unicast` (and `ipv6_unicast`).
+- **GoBGP:** `gobgp global rib -a ipv4-flowspec` and `gobgp global rib -a ipv6-flowspec`.
 
-- **Junos** (run on vJunos-router 25.4R1.12; [FlowSpec](../reference/qualification/junos-end-to-end-2026-12-20.md), [filter evidence](../reference/qualification/junos-router-evidence-2026-12-22.md), [blackhole](../reference/qualification/upstream-blackhole-junos-2026-12-25.md); check route tables because filters disappear when empty; use your provider peer for `198.51.100.6`):
-  ```junos
-  show route table inetflow.0
-  show route table inet6flow.0
-  show firewall filter __flowspec_default_inet__
-  show firewall filter __flowspec_default_inet6__
-  show route 203.0.113.10/32 exact
-  show route forwarding-table destination 203.0.113.10/32
-  show route advertising-protocol bgp 198.51.100.6 203.0.113.10/32 exact
-  ```
-- **FRR** (run on FRR 10.7.1; [FlowSpec](../reference/qualification/attack-to-review-2026-12-23.md), [redirect](../reference/qualification/redirect-frr-2026-12-23.md), [blackhole](../reference/qualification/upstream-blackhole-frr-2026-12-25.md); repeat unicast lines for `ipv6` and `show ipv6 route`):
-  ```text
-  show bgp ipv4 flowspec
-  show bgp ipv6 flowspec
-  show bgp ipv4 unicast 203.0.113.10/32 json
-  show ip route 203.0.113.10 json
-  show bgp ipv4 unicast neighbors 198.51.100.6 advertised-routes 203.0.113.10/32 json
-  ```
-- **Cisco IOS XR** (vendor-documented; not run by this project): `show flowspec ipv4 detail`, `show flowspec vrf <name> ipv4 detail`, `show bgp vpnv4 flowspec` (and `ipv6` / `vpnv6`).
-- **Arista EOS** (vendor-documented; not run by this project): `show bgp flow-spec ipv4`, `show flow-spec ipv4`.
+**Junos** (run on vJunos-router 25.4R1.12; [FlowSpec](../reference/qualification/junos-end-to-end-2026-12-20.md), [filter evidence](../reference/qualification/junos-router-evidence-2026-12-22.md), [blackhole](../reference/qualification/upstream-blackhole-junos-2026-12-25.md)):
+```junos
+show route table inetflow.0
+show route table inet6flow.0
+show firewall filter __flowspec_default_inet__
+show firewall filter __flowspec_default_inet6__
+show route 203.0.113.10/32 exact
+show route forwarding-table destination 203.0.113.10/32
+show route advertising-protocol bgp 198.51.100.6 203.0.113.10/32 exact
+```
+Check the route tables, because empty firewall filters disappear; replace `198.51.100.6` with your provider peer.
 
-For provider blackholes and scrubber diversions, confirm absence with the provider or scrubber
-and test traffic directly ([Is my rule working?](is-my-rule-working.md), [After it ended](transit-blackhole.md#after-it-ended)).
+**FRR** (run on FRR 10.7.1; [FlowSpec](../reference/qualification/attack-to-review-2026-12-23.md), [redirect](../reference/qualification/redirect-frr-2026-12-23.md), [blackhole](../reference/qualification/upstream-blackhole-frr-2026-12-25.md)):
+```text
+show bgp ipv4 flowspec
+show bgp ipv6 flowspec
+show bgp ipv4 unicast 203.0.113.10/32 json
+show ip route 203.0.113.10 json
+show bgp ipv4 unicast neighbors 198.51.100.6 advertised-routes 203.0.113.10/32 json
+```
+Repeat the unicast commands for `ipv6` and `show ipv6 route`.
+
+- **Cisco IOS XR** (not run by this project): `show flowspec ipv4 detail` and `show bgp vpnv4 flowspec`.
+- For VRF rules on IOS XR (not run by this project): `show flowspec vrf <name> ipv4 detail`.
+- **Arista EOS** (not run by this project): `show bgp flow-spec ipv4` and `show flow-spec ipv4`.
+- Confirm provider blackholes and diversions are gone at the provider or scrubber, and test traffic ([Is my rule working?](is-my-rule-working.md)).
 
 ## 6. Remove prefixd
 
-Keep this order. Do not start by stopping prefixd.
+Keep this order; do not start by stopping prefixd.
 
-1. **Pause and disconnect detectors.** Run step 2, disable detector webhooks or notify scripts
-   and revoke detector tokens on the database host (`prefixdctl tokens revoke <name>`).
-2. **Withdraw everything.** Run step 3 until active rules, pending withdrawals and diversions are empty.
-3. **Verify clean.** Confirm the speaker and every router hold no prefixd routes (step 5).
-4. **Save data to keep.** Dump PostgreSQL (`pg_dump`; [Back up a recoverable set](failover-and-backup.md#back-up-a-recoverable-set))
-   for audit logs and incident history, and copy `configs/` (or the `prefixd-config` volume).
-5. **Remove router sessions and policy.** Roll back provider-blackhole policies in reverse order
-   ([Junos](../reference/vendors.md#juniper-junos--guarded-upstream-blackhole-recipe),
-   [FRR](../reference/vendors.md#frr--guarded-upstream-blackhole-recipe)), then remove the speaker
-   BGP neighbor and FlowSpec import policies ([Take it out again](juniper.md#take-it-out-again)).
-6. **Stop and delete prefixd.** On Compose, `docker compose down` removes containers and keeps
-   volumes; add `-v` after your backup to delete volumes, then delete `.prefixd/` and `.env`.
-   On bare metal, stop and disable `prefixd` and the speaker, remove credentials and drop the database after archiving the dump.
+1. Pause automation (step 2).
+2. Disable detector webhooks and notify scripts, then revoke detector tokens (`prefixdctl tokens revoke <name>`).
+3. Withdraw every active rule and diversion (step 3) until nothing stays active or pending.
+4. Confirm the speaker and every router are clean (step 5).
+5. Back up PostgreSQL if audit logs or incident history must stay ([Back up a recoverable set](failover-and-backup.md#back-up-a-recoverable-set)).
+6. Copy `configs/` or archive the `prefixd-config` volume.
+7. Roll back provider-blackhole router policies in reverse order ([Junos](../reference/vendors.md#juniper-junos--guarded-upstream-blackhole-recipe), [FRR](../reference/vendors.md#frr--guarded-upstream-blackhole-recipe)).
+8. Remove the speaker BGP session and FlowSpec import policies ([Take it out again](juniper.md#take-it-out-again)).
+9. Run `docker compose down` to keep volumes, or `docker compose down -v` after backup to delete them.
+10. Delete `.prefixd/` and `.env`; on bare metal, disable services, remove credentials and drop the archived database.
