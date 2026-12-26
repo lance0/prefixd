@@ -192,7 +192,11 @@ describe("what it shows", () => {
   it("shows a waiting attack at the location without a rule, also when another location has one", async () => {
     live = [rule("203.0.113.1"), rule("203.0.113.2"), rule("198.51.100.40")]
     groups = [{ ...group("198.51.100.40"), primary_dimensions: { pops: ["ams1", "iad1"] } }]
-    events = [report("203.0.113.1"), report("203.0.113.2"), report("198.51.100.40", "awaiting_corroboration")]
+    events = [
+      report("203.0.113.1"), report("203.0.113.2"),
+      { ...report("198.51.100.40", "awaiting_corroboration"), event_id: "event-ams", pop: "ams1" },
+      { ...report("198.51.100.40", "mitigated"), event_id: "event-iad", ingested_at: at(-1) },
+    ]
     open(WALL.href)
     await settled()
     await waitFor(() => expect(screen.getByRole("region", { name: "Attacks" })).toHaveTextContent("Waiting for another detector at ams1"))

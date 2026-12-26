@@ -126,9 +126,11 @@ function waitingWords(group: SignalGroup, requirement: CorroborationRequirement,
  * of this group, or with one that has no outcome, the reason is not known.
  *
  * Each location of the group is decided on its own: it waits while any of them
- * has no rule, and its `places` names those that still need one. `events` are
- * the loaded reports, `liveRules` the active ones: a new group can open for an
- * attack that still has its earlier rule, so that is not "no rule yet".
+ * has no rule and no later report settled it another way, and its `places`
+ * names those that still need one. The reason and report labels come from the
+ * latest report of those places. `events` are the loaded reports, `liveRules`
+ * the active ones: a new group can open for an attack that still has its
+ * earlier rule, so that is not "no rule yet".
  */
 export function waitingAttack(
   group: SignalGroup,
@@ -143,20 +145,41 @@ export function waitingAttack(
 
   if (requirement.kind === "correlation_off") return null
 
-  const places = placesOf(group)
-  const withoutRule = places.filter((place) => !liveRules.some((rule) => sameAttack(rule, place)))
-
-  if (places.length > 0 && withoutRule.length === 0) return null
   // The report that opens a group is stored just before the group.
   const since = Date.parse(group.created_at) - ONE_REQUEST_MS
+  const reports = events.filter((event) => event.action === "ban" && isOfGroup(group, event) && Date.parse(event.ingested_at) >= since)
+  const places = placesOf(group)
 
-  const [latest] = events
-    .filter((event) => event.action === "ban" && isOfGroup(group, event) && Date.parse(event.ingested_at) >= since)
-    .toSorted((a, b) => Date.parse(b.ingested_at) - Date.parse(a.ingested_at))
+  if (places.length === 0) {
+    const [latest] = reports.toSorted((a, b) => Date.parse(b.ingested_at) - Date.parse(a.ingested_at))
+    if (latest?.outcome && latest.outcome !== "awaiting_corroboration" && latest.outcome !== "not_recorded") return null
 
-  if (latest?.outcome && latest.outcome !== "awaiting_corroboration" && latest.outcome !== "not_recorded") return null
+    return waitingWords(group, requirement, latest, [], false)
+  }
 
-  return waitingWords(group, requirement, latest, withoutRule, places.length > 1)
+  const latestAt = new Map<string, Event>()
+  for (const report of reports) {
+    if (report.pop === null) continue
+    const earlier = latestAt.get(report.pop)
+    if (!earlier || Date.parse(report.ingested_at) > Date.parse(earlier.ingested_at)) latestAt.set(report.pop, report)
+  }
+
+  const waiting = places.flatMap((place) => {
+    if (place.pop === null || liveRules.some((rule) => sameAttack(rule, place))) return []
+    const latest = latestAt.get(place.pop)
+    // Another location's report does not settle this one.
+    if (latest?.outcome && latest.outcome !== "awaiting_corroboration" && latest.outcome !== "not_recorded") return []
+
+    return [{ place, latest }]
+  })
+
+  if (waiting.length === 0) return null
+
+  const latest = waiting
+    .flatMap(({ latest: report }) => (report ? [report] : []))
+    .toSorted((a, b) => Date.parse(b.ingested_at) - Date.parse(a.ingested_at))[0]
+
+  return waitingWords(group, requirement, latest, waiting.map(({ place }) => place), places.length > 1)
 }
 
 /** As long as a rule usually lasts after its last report. */

@@ -97,13 +97,28 @@ describe("a waiting attack", () => {
     const both = { ...group, primary_dimensions: { pops: ["ams1", "iad1"] } }
     const { victim_ip, vector } = group
     const atIad = { victim_ip, vector, pop: "iad1" }
-    const found = waitingAttack(both, { requirement: two, events: [event], liveRules: [atIad], now })
+    const atAms = { ...event, pop: "ams1" }
+    const covered = { ...event, event_id: "covered", pop: "iad1", ingested_at: at(-1), outcome: "mitigated" as const }
+    const found = waitingAttack(both, { requirement: two, events: [covered, atAms], liveRules: [atIad], now })
 
     expect(found?.problem).toBe("Waiting for a second detector at ams1.")
     expect(found?.places).toEqual([{ victim_ip, vector, pop: "ams1" }])
-    expect(waiting(both, { liveRules: [{ victim_ip, vector, pop: "ams1" }] })).toBe("Waiting for a second detector at iad1. This playbook needs 2. Only edge-sflow has reported it.")
+    expect(waiting(both, { events: [atAms, { ...event, event_id: "at-iad", pop: "iad1" }], liveRules: [{ victim_ip, vector, pop: "ams1" }] })).toBe("Waiting for a second detector at iad1. This playbook needs 2. Only edge-sflow has reported it.")
     expect(waiting(both, { liveRules: [{ victim_ip, vector, pop: "ams1" }, atIad] })).toBeNull()
-    expect(waiting(both)).toBe("Waiting for a second detector at ams1 and iad1. This playbook needs 2. Only edge-sflow has reported it.")
+    expect(waiting(both, { events: [atAms] })).toBe("Waiting for a second detector at ams1 and iad1. This playbook needs 2. Only edge-sflow has reported it.")
+    expect(waiting({ ...group, primary_dimensions: undefined }, { liveRules: [atIad] })).toBe("Not known what this attack waits for. One detector has reported it.")
+  })
+
+  it("leaves out a location that its own latest report settled, and labels the rest", () => {
+    const both = { ...group, primary_dimensions: { pops: ["ams1", "iad1", "fra1"] } }
+    const events = [
+      { ...event, event_id: "iad-settled", pop: "iad1", ingested_at: at(-1), outcome: "mitigated" as const },
+      { ...event, event_id: "ams-waiting", pop: "ams1", ingested_at: at(-9) },
+    ]
+
+    expect(waiting(both, { events })).toBe("Waiting for a second detector at ams1 and fra1. This playbook needs 2. Only edge-sflow has reported it.")
+    expect(waiting(both, { events: [...events, { ...event, event_id: "fra-no-outcome", pop: "fra1", ingested_at: at(-1), outcome: "not_recorded" }] }))
+      .toBe("Not known what this attack waits for at ams1 and fra1. Only edge-sflow has reported it.")
   })
 
   it("counts a waiting group at a location without a rule that still reports it", () => {
