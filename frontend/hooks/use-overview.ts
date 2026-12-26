@@ -34,7 +34,7 @@ export interface OverviewData {
   status: NowView["status"]
   /** One sentence about now. It never says more than is known. */
   title: string
-  /** What the addresses in the title need a person for, and which are offline at transit providers. Null when there is neither. */
+  /** What the addresses in the title need a person for, and which have a blackhole at transit providers. Null when there is neither. */
   titleNote: string | null
   /** The attacks that the title speaks of. */
   counts: AttackCounts

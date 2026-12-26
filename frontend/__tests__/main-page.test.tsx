@@ -583,8 +583,8 @@ describe.each(views)("a blackhole at transit providers, on the %s", (view) => {
   const lead = () => screen.getByRole("heading", { level: 1 }).parentElement
 
   it.each<[string, Mitigation[], string]>([
-    ["one address", [sent("one", "203.0.113.1")], "203.0.113.1 is offline at transit providers. The attack can still go on."],
-    ["several", [sent("one", "203.0.113.1"), sent("two", "203.0.113.2")], "2 addresses are offline at transit providers. The attacks can still go on."],
+    ["one address", [sent("one", "203.0.113.1")], "203.0.113.1 has a blackhole at transit providers. The attack can still go on."],
+    ["several", [sent("one", "203.0.113.1"), sent("two", "203.0.113.2")], "2 addresses have a blackhole at transit providers. The attacks can still go on."],
   ])("is never quiet about %s, also without a report", async (_, rules, words) => {
     live = rules
     events = []

@@ -139,7 +139,7 @@ it says why. If the controller did not confirm that it saved, the dashboard says
 has no button to send again: look at the rules for the address and at **Changes** first.
 
 As long as such a blackhole runs, the Overview, the Live view and the wall say that the
-address is offline at transit providers and that the attack can still go on. The attack
+address has a blackhole at transit providers and that the attack can still go on. The attack
 itself can leave the list: your detector may not see it any more.
 
 ## Change a running blackhole

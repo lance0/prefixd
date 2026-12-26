@@ -129,7 +129,7 @@ try {
   // The attack can go on where the detector does not see it.
   for (const path of ["/", "/?view=live", "/?view=live&wall=1"]) {
     await page.goto(`${origin}${path}`)
-    await page.getByText(`${ADDRESS} is offline at transit providers. The attack can still go on.`).waitFor()
+    await page.getByText(`${ADDRESS} has a blackhole at transit providers. The attack can still go on.`).waitFor()
   }
 
   const over = await page.request.post(`${api}/mitigations/${id}/withdraw`, { data: { reason: "browser check over" } })

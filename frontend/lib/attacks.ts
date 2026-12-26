@@ -395,8 +395,8 @@ export function offlineWords(rules: Mitigation[], isOld: boolean): string | null
   if (first === undefined) return null
 
   return others.length === 0
-    ? `${first} ${isOld ? "was" : "is"} offline at transit providers. The attack can still go on.`
-    : `${others.length + 1} addresses ${isOld ? "were" : "are"} offline at transit providers. The attacks can still go on.`
+    ? `${first} ${isOld ? "had" : "has"} a blackhole at transit providers. The attack can still go on.`
+    : `${others.length + 1} addresses ${isOld ? "had" : "have"} a blackhole at transit providers. The attacks can still go on.`
 }
 
 /** Rules that no loaded report explains. Says "by hand" only when that is known of each. */

@@ -307,7 +307,7 @@ describe("what it shows", () => {
       open(WALL.href)
       await settled()
       expect(title()).toHaveTextContent("No attacks reported.")
-      expect(screen.getByText("203.0.113.9 is offline at transit providers. The attack can still go on.")).toBeInTheDocument()
+      expect(screen.getByText("203.0.113.9 has a blackhole at transit providers. The attack can still go on.")).toBeInTheDocument()
       expect(screen.queryByText("All quiet")).not.toBeInTheDocument()
     })
 
