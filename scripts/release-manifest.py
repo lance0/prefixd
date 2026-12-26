@@ -427,8 +427,17 @@ def note_coverage(root: Path, policy: dict, version: str, *, pending: bool):
                     guide_heading(root, "docs/how-to/upgrading.md", anchor, "Upgrade notes")
                     yield anchor, bullet
 
+    def add_notes(expected, section):
+        for anchor, bullet in notes(section):
+            if anchor in expected:
+                fail(
+                    f"Two Upgrade notes link first to #{anchor}; give each its own section: {bullet[:90]}"
+                )
+            expected[anchor] = bullet
+
     releases = policy["releases"]
-    current = dict(notes(unreleased))
+    current = {}
+    add_notes(current, unreleased)
     if pending:
         targets = [v for v in releases if version_key(v) > version_key(version)]
         if not targets and current:
@@ -447,7 +456,7 @@ def note_coverage(root: Path, policy: dict, version: str, *, pending: bool):
                 if VERSION_RE.fullmatch(name) and version_key(source) < version_key(
                     name
                 ) <= version_key(target):
-                    expected.update(notes(section))
+                    add_notes(expected, section)
             if hop.get("compose") not in ("images_only", "files"):
                 fail(f"{where}.compose must be images_only or files")
             points = hop.get("points")
