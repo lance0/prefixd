@@ -2024,6 +2024,9 @@ def refusal_case(ctx, major):
             require(code == 7 and "speaker in prefixd.yaml" in out, out)
             require("other.sock" not in out and "Type 0.32.0" not in out, out)
             require(not stack.state_path().exists() and stack.db_oids() == before["oids"], out)
+            require(not (stack.project / "prefixd-backup").exists(), out)
+            require(stack.env_path().read_text() == before["env"], out)
+            require(stack.container_snapshot("prefixd-rustbgpd") == before["controller"], out)
         finally:
             config.write_text(original)
         # Active rules refuse --confirm.

@@ -248,15 +248,27 @@ pub(crate) async fn run(
 }
 
 async fn start(client: &crate::Client, confirmation: Option<&str>) -> Result<ExitCode> {
-    let parent = bridge::backup_parent()?;
-    // An interrupted scratch database would itself fail the inventory check.
-    let mut probe = Plan::default();
-    host::preview(client, &mut probe).await;
-    if let Some(from) = probe.from.clone()
-        && let Ok(platform) = compose::platform().await
-        && let Some(d) = compose::preview(&from, platform, &mut probe).await
+    // A stale scratch database itself fails inventory. Check the speaker before
+    // cleaning it up, then assess the deployment again with a fresh inventory.
+    if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty())
+        && PathBuf::from(home).join("prefixd-backup").is_dir()
     {
-        bridge::cleanup_rehearsal(&d.postgres_id, &parent).await?;
+        let mut probe = Plan::default();
+        host::preview(client, &mut probe).await;
+        if let Some(from) = probe.from.clone()
+            && let Ok(platform) = compose::platform().await
+            && let Some(d) = compose::preview(&from, platform, &mut probe).await
+        {
+            database::inspect(&d, &mut probe).await;
+            let inventory_refusals = probe.refusals.len();
+            configuration::inspect(&d, &mut probe).await;
+            if probe.bound_speaker.is_some()
+                && probe.unverified.is_empty()
+                && probe.refusals.len() == inventory_refusals
+            {
+                bridge::cleanup_rehearsal(&d.postgres_id, &bridge::backup_parent()?).await?;
+            }
+        }
     }
     let target = plan::target_version();
     let (plan, admission) = plan::assess(target.into(), Some(client)).await;
@@ -272,6 +284,7 @@ async fn start(client: &crate::Client, confirmation: Option<&str>) -> Result<Exi
     if !automated(&plan, confirmation) {
         return Err("--confirm requires the exact target and no active rules or manual steps.");
     }
+    let parent = bridge::backup_parent()?;
     let from = plan.from.as_deref().ok_or(UNKNOWN)?;
     say!(
         "Upgrade prefixd {from} to {target}\nRelease verified. Both versions accept the configuration."
