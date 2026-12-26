@@ -285,7 +285,7 @@ rustbgpd turns Graceful Restart on for a neighbor unless you set
 | | Graceful Restart on | Off, or a short `gr_restart_time` |
 | --- | --- | --- |
 | The connection to the edge router breaks | An address that you unblock stays blocked for up to the hold time plus the restart time if the session does not come back: for example 30 + 120 = 150 seconds. If it comes back without End-of-RIB, the stale-path timer of the router counts | It stays blocked for up to the hold time, plus the short restart time if there is one |
-| rustbgpd restarts | The edge router can keep the routes meanwhile, but not always. Before a planned stop you need `rbgp prepare-restart` or notification Graceful Restart. FRR 10.7.1 drops FlowSpec rules in any case and keeps a blackhole only until End-of-RIB; prefixd then adds it again. See [restarts](upgrading.md#move-rustbgpd-to-0901) | The edge router drops **all** blackholes and FlowSpec rules of this session until rustbgpd is back and prefixd has added them again. The attack comes through in that time |
+| rustbgpd restarts | The edge router can keep the routes meanwhile, but not always. Before a planned stop you need `rbgp prepare-restart` or notification Graceful Restart. FRR 10.7.1 drops FlowSpec rules in any case and keeps a blackhole only until End-of-RIB; prefixd then adds it again. See [restarts](upgrading.md#move-rustbgpd-to-0903) | The edge router drops **all** blackholes and FlowSpec rules of this session until rustbgpd is back and prefixd has added them again. The attack comes through in that time |
 
 Choose what hurts more: an address that stays offline for two minutes longer, or less
 protection while rustbgpd restarts. With Graceful Restart on, removing the route by hand
