@@ -8,6 +8,8 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::process::ExitCode;
 
+#[path = "prefixdctl/automation.rs"]
+mod automation;
 #[path = "prefixdctl/doctor.rs"]
 mod doctor;
 #[path = "prefixdctl/event_preview.rs"]
@@ -22,6 +24,8 @@ mod rollback;
 mod router_rules;
 #[path = "prefixdctl/update.rs"]
 mod update;
+#[path = "prefixdctl/withdraw.rs"]
+mod withdraw;
 
 #[derive(Subcommand)]
 enum RollbackCommand {
@@ -73,6 +77,9 @@ enum OutputFormat {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Inspect, pause or resume automatic mitigations at this POP
+    #[command(subcommand)]
+    Automation(automation::AutomationCommands),
     /// Inspect or explicitly re-arm configured scrubber profiles
     #[command(subcommand)]
     Scrubbers(ScrubberCommands),
@@ -410,10 +417,23 @@ enum MitigationCommands {
         change: UpstreamChangeArgs,
     },
 
-    /// Withdraw a mitigation
+    /// Withdraw one or more mitigations
     Withdraw {
-        /// Mitigation ID
-        id: String,
+        /// Mitigation IDs (one uses the single route; two or more use the bulk route)
+        #[arg(
+            value_name = "ID",
+            required_unless_present = "all_active",
+            conflicts_with = "all_active"
+        )]
+        ids: Vec<String>,
+
+        /// Withdraw every active mitigation (lists targets and asks for confirmation)
+        #[arg(long)]
+        all_active: bool,
+
+        /// Confirm --all-active without a terminal prompt
+        #[arg(long, requires = "all_active")]
+        yes: bool,
 
         /// Nonblank reason for withdrawal, at most 1,024 UTF-8 bytes
         #[arg(short, long, value_parser = parse_reason)]
@@ -863,6 +883,9 @@ struct MitigationResponse {
     mitigation_id: String,
     status: String,
     customer_id: Option<String>,
+    /// Read for `--all-active`; left out of the JSON output, as before.
+    #[serde(default, skip_serializing)]
+    pop: Option<String>,
     victim_ip: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dst_prefix: Option<String>,
@@ -1566,6 +1589,7 @@ impl HttpFailure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExitCategory {
     Failure,
+    Usage,
     Connection,
     Auth,
     NotFound,
@@ -1581,6 +1605,7 @@ impl ExitCategory {
     fn code(self) -> u8 {
         match self {
             Self::Failure => 1,
+            Self::Usage => 2,
             Self::Connection => 3,
             Self::Auth => 4,
             Self::NotFound => 5,
@@ -1913,7 +1938,8 @@ fn secrets(token: Option<&str>, cookie: Option<&str>) -> Vec<String> {
         .into_iter()
         .flat_map(|header| header.split(';'))
         .filter_map(|pair| pair.split_once('='))
-        .map(|(_, value)| value.trim())
+        // Without its quotes: JSON output escapes them.
+        .map(|(_, value)| value.trim().trim_matches('"'))
         .filter(|value| value.len() >= 8);
     let mut secrets: Vec<String> = token
         .into_iter()
@@ -1940,6 +1966,36 @@ fn diagnostic(text: &str) -> std::io::Result<()> {
     let mut stderr = std::io::stderr().lock();
     writeln!(stderr, "{text}")?;
     stderr.flush()
+}
+
+/// Print a line to stdout with configured credentials redacted.
+fn println_redacted(text: &str) {
+    let text = redact(text, SECRETS.get().map_or(&[], Vec::as_slice));
+    println!("{text}");
+}
+
+/// Ask a yes/no confirmation on stderr and read one line from `reader`.
+fn confirm_prompt_from(
+    prompt: &str,
+    mut reader: impl std::io::BufRead,
+    mut writer: impl std::io::Write,
+) -> Result<bool, CliError> {
+    write!(writer, "{prompt}").map_err(|e| CliError::failure(format!("prompt failed: {e}")))?;
+    writer
+        .flush()
+        .map_err(|e| CliError::failure(format!("prompt failed: {e}")))?;
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|e| CliError::failure(format!("could not read confirmation: {e}")))?;
+    let answer = line.trim().to_ascii_lowercase();
+    Ok(matches!(answer.as_str(), "y" | "yes"))
+}
+
+fn confirm_prompt(prompt: &str) -> Result<bool, CliError> {
+    let stdin = std::io::stdin();
+    let stderr = std::io::stderr();
+    confirm_prompt_from(prompt, stdin.lock(), stderr.lock())
 }
 
 #[tokio::main]
@@ -2087,6 +2143,9 @@ async fn main() -> ExitCode {
             }
             Commands::Update(UpdateCommands::Verify(args)) => {
                 return Ok(update::verify::run(args, format, &client(cli.api)?).await);
+            }
+            Commands::Automation(command) => {
+                automation::run(&client(cli.api)?, command, format).await
             }
             Commands::Scrubbers(command) => cmd_scrubbers(&client(cli.api)?, command).await,
             Commands::Diversions(command) => cmd_diversions(&client(cli.api)?, command).await,
@@ -2388,6 +2447,8 @@ const SETTINGS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 
 /// Most per-item detail lines `status` prints under one heading.
 const STATUS_DETAIL_LINES: usize = 32;
+const ROUTER_GUIDE: &str =
+    "https://github.com/lance0/prefixd/blob/main/docs/tutorials/quickstart.md#peer-with-a-router";
 
 /// Human lines for degraded health reasons, including the bounded export reason
 /// from the existing speaker summary when an unexported condition is reported.
@@ -2470,7 +2531,9 @@ fn router_session_lines(sessions: &RouterSessionsHealth) -> Vec<String> {
             }
             lines
         }
-        "no_peers" => vec!["  No BGP peers configured".into()],
+        "no_peers" => vec![format!(
+            "  No BGP peers configured. To connect a router, see {ROUTER_GUIDE}"
+        )],
         "unknown" => vec!["  Router session state unknown".into()],
         "error" => vec!["  Router session state unavailable".into()],
         _ => vec!["  Router session state unknown".into()],
@@ -3134,8 +3197,20 @@ async fn cmd_mitigations(
             cmd_change_upstreams(client, id, change, format).await?;
         }
 
-        MitigationCommands::Withdraw { id, reason, .. } => {
-            cmd_withdraw_mitigation(client, &id, reason, format).await?;
+        MitigationCommands::Withdraw {
+            ids,
+            all_active,
+            yes,
+            reason,
+            ..
+        } => {
+            if all_active {
+                withdraw::cmd_withdraw_all_active(client, reason, yes, format).await?;
+            } else if ids.len() == 1 {
+                cmd_withdraw_mitigation(client, &ids[0], reason, format).await?;
+            } else {
+                withdraw::cmd_withdraw_bulk(client, ids, reason, format).await?;
+            }
         }
     }
 
@@ -3247,6 +3322,110 @@ fn unreadable_withdrawal_answer(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WithdrawalErrorKind {
+    NotSaved,
+    AuthRefusal,
+    Unknown,
+}
+
+fn classify_withdrawal_error(
+    failure: &HttpFailure,
+    body: &serde_json::Value,
+) -> WithdrawalErrorKind {
+    match body["withdrawal"].as_str() {
+        Some("not_saved") if failure.confirms_refusal() => WithdrawalErrorKind::NotSaved,
+        None if failure.auth_refusal() => WithdrawalErrorKind::AuthRefusal,
+        _ => WithdrawalErrorKind::Unknown,
+    }
+}
+
+fn format_withdrawal_http_error(
+    status: reqwest::StatusCode,
+    body: &serde_json::Value,
+    credential: Option<&str>,
+    include_role_hint: bool,
+) -> (CliError, bool) {
+    let failure = HttpFailure::new(status, body);
+    let detail = body["error"]
+        .as_str()
+        .map(human_text)
+        .filter(|text| !text.trim().is_empty());
+    let retry_after = (status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+        .then(|| body["retry_after_seconds"].as_u64())
+        .flatten()
+        .map(|seconds| format!(" Retry after {seconds}s."));
+    let retry = retry_after.as_deref().unwrap_or("");
+    match classify_withdrawal_error(&failure, body) {
+        WithdrawalErrorKind::AuthRefusal => {
+            let err = if include_role_hint && status == reqwest::StatusCode::FORBIDDEN {
+                automation::role_error(
+                    status,
+                    body,
+                    credential,
+                    "withdraw mitigations",
+                    "Operator or Admin",
+                )
+            } else {
+                format_http_error(failure, detail, credential)
+            };
+            (err, true)
+        }
+        WithdrawalErrorKind::NotSaved => {
+            if include_role_hint
+                && status == reqwest::StatusCode::FORBIDDEN
+                && failure.auth_refusal()
+            {
+                let err = automation::role_error(
+                    status,
+                    body,
+                    credential,
+                    "withdraw mitigations",
+                    "Operator or Admin",
+                );
+                return (err, true);
+            }
+            let message = match detail.as_deref() {
+                Some(text) if text.ends_with('.') => {
+                    format!(
+                        "withdrawal not saved: {text}{retry} This attempt saved nothing and sent no delete."
+                    )
+                }
+                Some(text) => {
+                    format!(
+                        "withdrawal not saved: {text}.{retry} This attempt saved nothing and sent no delete."
+                    )
+                }
+                None => format!(
+                    "withdrawal not saved.{retry} This attempt saved nothing and sent no delete."
+                ),
+            };
+            (format_http_error(failure, Some(message), credential), true)
+        }
+        WithdrawalErrorKind::Unknown => {
+            let message = match detail.as_deref() {
+                Some(text) if text.ends_with('.') => {
+                    format!(
+                        "withdrawal outcome unknown: {text} Check pending withdrawals and audit before retrying; do not recreate the rule."
+                    )
+                }
+                Some(text) => {
+                    format!(
+                        "withdrawal outcome unknown: {text}. Check pending withdrawals and audit before retrying; do not recreate the rule."
+                    )
+                }
+                None => "withdrawal outcome unknown. Check pending withdrawals and audit before retrying; do not recreate the rule.".to_owned(),
+            };
+            (format_http_error(failure, Some(message), credential), false)
+        }
+    }
+}
+
+fn valid_pending_withdrawal(mitigation_status: Option<&str>, operation_id: Option<&str>) -> bool {
+    matches!(mitigation_status, Some("active" | "escalated"))
+        && operation_id.is_some_and(|op| uuid::Uuid::parse_str(op).is_ok())
+}
+
 async fn cmd_withdraw_mitigation(
     client: &Client,
     id: &str,
@@ -3262,20 +3441,8 @@ async fn cmd_withdraw_mitigation(
     let status = resp.status();
     if !status.is_success() {
         let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
-        let failure = HttpFailure::new(status, &body);
-        let detail = body["error"].as_str().map(human_text);
-        let message = match body["withdrawal"].as_str() {
-            Some("not_saved") if failure.confirms_refusal() => Some(format!(
-                "withdrawal not saved: {} This attempt saved nothing and sent no delete.",
-                detail.as_deref().unwrap_or_default()
-            )),
-            None if failure.auth_refusal() => detail,
-            _ => Some(format!(
-                "withdrawal outcome unknown: {} Check pending withdrawals and audit before retrying; do not recreate the rule.",
-                detail.as_deref().unwrap_or_default()
-            )),
-        };
-        return Err(format_http_error(failure, message, client.credential()));
+        let (err, _) = format_withdrawal_http_error(status, &body, client.credential(), false);
+        return Err(err);
     }
     let answer: serde_json::Value = response_json(resp).await.map_err(|error| {
         unreadable_withdrawal_answer(MITIGATION_WITHDRAWAL, Some(status), error)
@@ -3292,25 +3459,24 @@ async fn cmd_withdraw_mitigation(
             (reqwest::StatusCode::OK, Some("withdrawn" | "expired"), None) => {
                 match format {
                     OutputFormat::Json => {
-                        println!("{}", serde_json::to_string_pretty(&answer).unwrap());
+                        println_redacted(&serde_json::to_string_pretty(&answer).unwrap());
                     }
                     OutputFormat::Table => {
-                        println!("Withdrawn mitigation {}", human_text(id));
+                        println_redacted(&format!("Withdrawn mitigation {}", human_text(id)));
                         let upstreams = answer["upstreams"].as_array();
                         for line in upstream_lines(upstreams.map_or(&[], Vec::as_slice)) {
-                            println!("{line}");
+                            println_redacted(&line);
                         }
                     }
                 }
                 return Ok(());
             }
-            (
-                reqwest::StatusCode::ACCEPTED,
-                Some(last @ ("active" | "escalated")),
-                Some(operation),
-            ) if answer["withdrawal"] == "pending" && uuid::Uuid::parse_str(operation).is_ok() => {
+            (reqwest::StatusCode::ACCEPTED, Some(last), Some(operation))
+                if answer["withdrawal"] == "pending"
+                    && valid_pending_withdrawal(Some(last), Some(operation)) =>
+            {
                 if matches!(format, OutputFormat::Json) {
-                    println!("{}", serde_json::to_string_pretty(&answer).unwrap());
+                    println_redacted(&serde_json::to_string_pretty(&answer).unwrap());
                 }
                 return Err(CliError::failure(format!(
                     "withdrawal pending for {} (operation_id {operation}). Saved; prefixd retries until completion. Don't create the rule again. Last known status: {last}.",
@@ -4742,6 +4908,24 @@ mod tests {
     }
 
     #[test]
+    fn status_no_peers_points_to_the_router_guide() {
+        let lines = router_session_lines(&RouterSessionsHealth {
+            status: "no_peers".into(),
+            configured: Some(0),
+            disabled: Some(0),
+            established: Some(0),
+            admin_state: None,
+            down: Vec::new(),
+        });
+        assert_eq!(
+            lines,
+            vec![format!(
+                "  No BGP peers configured. To connect a router, see {ROUTER_GUIDE}"
+            )]
+        );
+    }
+
+    #[test]
     fn router_session_admin_state_distinguishes_omitted_empty_and_observed() {
         let health = |router_sessions: serde_json::Value| -> HealthResponse {
             serde_json::from_value(serde_json::json!({
@@ -5806,6 +5990,14 @@ mod tests {
             let args = command.iter().copied().chain(["--reason", "attack ended"]);
             assert!(Cli::try_parse_from(args).is_ok(), "{command:?}");
         }
+    }
+
+    #[test]
+    fn a_quoted_cookie_value_is_redacted_from_json() {
+        let cookie = "session=\"secret_value_888888\"";
+        let echoed = serde_json::json!({ "error": format!("bad cookie {cookie}") }).to_string();
+        let shown = redact(&echoed, &secrets(None, Some(cookie)));
+        assert!(!shown.contains("secret_value_888888"), "{shown}");
     }
 
     #[tokio::test]
@@ -7797,6 +7989,25 @@ mod tests {
             server.abort();
             let message = cli_error(result, exit);
             assert!(!message.contains("raw-server-detail") && !message.contains("not saved"));
+        }
+    }
+
+    #[test]
+    fn confirm_prompt_accepts_only_yes() {
+        for (input, expected) in [
+            ("y\n", true),
+            ("YES\n", true),
+            ("  Yes  \n", true),
+            ("n\n", false),
+            ("no\n", false),
+            ("\n", false),
+            ("", false),
+        ] {
+            let mut out = Vec::new();
+            let accepted =
+                confirm_prompt_from("Proceed? [y/N]: ", input.as_bytes(), &mut out).unwrap();
+            assert_eq!(accepted, expected, "input={input:?}");
+            assert_eq!(String::from_utf8(out).unwrap(), "Proceed? [y/N]: ");
         }
     }
 }

@@ -10,8 +10,8 @@ detector uses and leave a reason behind for the next shift.
 **Proven by:** the [dated profile qualification](../reference/qualification/speaker-profiles-2026-10-18.md)
 ran this flow against published images on both profiles: exact local rules,
 withdrawal with the original actor and reason, and absence of the rule
-afterwards. Its documentation peers stayed Idle, so it says nothing about
-router export or enforcement.
+afterwards. Its documentation router addresses stayed Idle, so it says nothing
+about router export or enforcement.
 
 For an existing active enforced FlowSpec rule, use the detail page's **Extend
 lifetime** action instead of creating another rule. It rechecks current safety

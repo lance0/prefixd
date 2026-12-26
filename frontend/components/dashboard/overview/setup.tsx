@@ -8,7 +8,7 @@ import { useSWR } from "@/hooks/use-swr"
 import * as api from "@/lib/api"
 import type { EventsResponse, HealthResponse } from "@/lib/api"
 import { STALE_AFTER_MS } from "@/lib/freshness"
-import { Ready } from "./parts"
+import { noRouterSetUp, Ready, ROUTER_GUIDE } from "./parts"
 
 const REFRESH = 5_000
 const SPEAKER_GUIDE = "https://github.com/lance0/prefixd/blob/main/docs/reference/speaker-backends.md"
@@ -58,6 +58,10 @@ export function setupLines(health: HealthResponse, totalCustomers: number): Line
 
   if (health.gobgp.status !== "connected") {
     lines.push({ title: "Connect the speaker", detail: "The controller cannot reach its speaker.", href: SPEAKER_GUIDE, link: "Speaker backends" })
+  }
+
+  if (noRouterSetUp(health)) {
+    lines.push({ title: "Connect a router", detail: "No router is set up yet, so no rule leaves the speaker.", href: ROUTER_GUIDE, link: "Peer with a router" })
   }
 
   if (totalCustomers === 0) {
