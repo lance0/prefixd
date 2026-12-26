@@ -635,6 +635,10 @@ impl MitigationResponse {
         if row.is_dry_run_origin() {
             return;
         }
+        // Wait first: what the fence says must not be old in the answer.
+        let owned = (state.inventory.read().await)
+            .lookup_ip(&row.victim_ip)
+            .is_some();
         let (active, evidence) = state.fence.with_observation_epoch(|epoch| {
             let evidence = state.export_evidence.get(row.mitigation_id, epoch);
             (epoch.is_some(), evidence)
@@ -644,9 +648,6 @@ impl MitigationResponse {
             (true, true) => Checks::DryRun,
             (true, false) => Checks::Every(state.settings.timers.reconciliation_interval_seconds),
         };
-        let owned = (state.inventory.read().await)
-            .lookup_ip(&row.victim_ip)
-            .is_some();
         let victim = row.victim_ip.parse::<std::net::IpAddr>().ok();
         for line in &mut self.upstreams {
             let selected = (stored.providers.iter()).find(|provider| provider.name == line.name);

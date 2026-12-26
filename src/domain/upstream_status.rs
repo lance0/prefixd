@@ -120,9 +120,12 @@ fn path(
         return Path::Unknown(Cause::NotChecked);
     };
     // PostgreSQL keeps microseconds; a row just created can carry more.
-    let seen = evidence.row.as_ref().filter(|row| {
-        !evidence.historical && row.updated_at.as_microsecond() == updated_at.as_microsecond()
-    });
+    // A failed read keeps the peers of an earlier owner, but the row is its own.
+    let usable = !evidence.historical || evidence.status == ExportObservation::Error;
+    let seen = evidence
+        .row
+        .as_ref()
+        .filter(|row| usable && row.updated_at.as_microsecond() == updated_at.as_microsecond());
     let Some(seen) = seen else {
         return Path::Unknown(Cause::NotChecked);
     };
@@ -189,7 +192,10 @@ pub(crate) fn upstream_line(
         Path::Unknown(cause) => cause,
     };
     let text = match cause {
-        Cause::NotChecked => match checks {
+        Cause::ReadFailed if !matches!(checks, Checks::Standby) => {
+            "The last check failed. See the controller log.".into()
+        }
+        Cause::NotChecked | Cause::ReadFailed => match checks {
             Checks::Standby => "This controller is in standby and does not check rules.".into(),
             Checks::DryRun => "Not checked yet. This controller is in dry-run mode.".into(),
             Checks::Every(seconds) => {
@@ -201,7 +207,6 @@ pub(crate) fn upstream_line(
              prefixd cannot check its edge routers.",
             provider.name
         ),
-        Cause::ReadFailed => "The last check failed. See the controller log.".into(),
         Cause::RouteMissing => {
             let next = match checks {
                 Checks::DryRun => "This controller is in dry-run mode and does not add it.",

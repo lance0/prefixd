@@ -287,6 +287,13 @@ async fn a_controller_that_cannot_act_promises_nothing(db: Db) {
         assert_eq!(line, a("unknown", Some(standby)), "{fail:?}");
         w.state.fence.set(true);
     }
+    // The peers are still those of the earlier turn as owner, the failure is new.
+    let hole = w.speaker.routes().await[0].prefix();
+    let failed = Err("ABORTED".to_owned());
+    w.speaker.inner.set_exports(hole, failed);
+    reconcile(&w).await;
+    let line = detail(&w, &rule).await["upstreams"].take();
+    assert_eq!(line, a("unknown", Some(FAILED)));
 
     let dry = World::at(&db, w.clock.clone(), |settings| {
         two_routers(settings);
