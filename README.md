@@ -121,8 +121,11 @@ docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin prefixd-rustbgpd prefixd
 
 Open `http://localhost` and sign in. nginx serves the dashboard and API on port
 80, and rustbgpd publishes BGP on 179. Prometheus (9091) and Grafana (3001) bind
-host loopback only. The sample peer uses a documentation address, so it stays
-Idle until you configure your edge router in `configs/rustbgpd.toml`.
+host loopback only. The shipped speaker config has no active neighbor: its
+example neighbor is commented out, so the speaker starts without a router.
+Uncomment the example in `configs/rustbgpd.toml`, replace its documentation
+address and AS with your edge router, and recreate the speaker to connect one.
+See [configure the edge](docs/tutorials/quickstart.md#configure-the-edge).
 
 The dashboard shows **Live** through nginx and **Polling** when the realtime
 feed is unavailable, including direct Next.js servers. It shows **Stale** or

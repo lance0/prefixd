@@ -77,6 +77,38 @@ describe.each(["overview", "live"] as const)("the setup card on the %s", (view) 
     expect(within(card).getAllByRole("listitem")).toHaveLength(1)
   })
 
+  it("shows the router row when the speaker reports no peers", async () => {
+    health = { ...health, router_sessions: { status: "no_peers", configured: 0, disabled: 0, established: 0, down: [], admin_state: {} } }
+    await open(view)
+    const card = await setup()
+
+    expect(within(card).getByText("Connect a router")).toBeInTheDocument()
+    expect(within(card).getByText("No router is set up yet, so no rule leaves the speaker.")).toBeInTheDocument()
+    expect(within(card).getByRole("link", { name: /Peer with a router/ })).toHaveAttribute("href", "https://github.com/lance0/prefixd/blob/main/docs/tutorials/quickstart.md#peer-with-a-router")
+    expect(within(card).getAllByRole("listitem")).toHaveLength(2)
+  })
+
+  it("does not show the router row when the speaker did not report no peers", async () => {
+    health = { ...health, router_sessions: { status: "observed", configured: 0, disabled: 0, established: 0, down: [], admin_state: {} } }
+    await open(view)
+    const card = await setup()
+
+    expect(within(card).queryByText("Connect a router")).not.toBeInTheDocument()
+  })
+
+  it("shows no router set up and its guide in the ready list after a report", async () => {
+    health = { ...health, router_sessions: { status: "no_peers", configured: 0, disabled: 0, established: 0, down: [], admin_state: {} } }
+    stored = [report("203.0.113.1")]
+    await open(view)
+    const card = await ready()
+    const row = within(card).getByText("Routers").parentElement!
+
+    expect(row).toHaveTextContent("No router set up")
+    expect(within(row).getByRole("link", { name: /Peer with a router/ })).toHaveAttribute("href", "https://github.com/lance0/prefixd/blob/main/docs/tutorials/quickstart.md#peer-with-a-router")
+    expect(row.querySelector('[data-tone="muted"]')).not.toBeNull()
+    expect(row.querySelector('[data-tone="bad"]')).toBeNull()
+  })
+
   it("shows the speaker row when it is the only setup gap", async () => {
     health = { ...health, gobgp: { status: "error" } }
     await open(view)
@@ -271,6 +303,15 @@ describe.each(["overview", "live"] as const)("the setup card on the %s", (view) 
       vi.useRealTimers()
     }
   })
+})
+
+it("does not call the router count not observed when there are no peers", async () => {
+  health = { ...health, router_sessions: { status: "no_peers", configured: 0, disabled: 0, established: 0, down: [], admin_state: {} } }
+  await open("overview")
+  const value = screen.getByText("Routers connected", { selector: "dt" }).nextElementSibling
+
+  expect(value).toHaveTextContent("None")
+  expect(value).not.toHaveTextContent("Not observed")
 })
 
 it("does not show the card while an active rule exists", async () => {

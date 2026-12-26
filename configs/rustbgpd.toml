@@ -1,5 +1,6 @@
 # FlowSpec-only adaptation of rustbgpd v0.88.0 examples/flowspec-controller/config.toml.
-# Replace documentation peer addresses with your edge routers before deployment.
+# Uncomment the example neighbor below and replace its documentation address with
+# your edge router before deployment.
 config_epoch = 2
 
 [global]
@@ -33,16 +34,21 @@ default_action = "permit"
 import_chain = ["reject-edge-routes"]
 export_chain = ["distribute-mitigation"]
 
-[[neighbors]]
-address = "192.0.2.1"
-remote_asn = 65001
-description = "edge-router-example"
-# VPN FlowSpec needs the l3vpn families here and on the receiver. Leave them
-# out for a global-only peer:
-# families = ["ipv4_flowspec", "ipv6_flowspec", "l3vpn_ipv4_flowspec", "l3vpn_ipv6_flowspec"]
-families = ["ipv4_flowspec", "ipv6_flowspec"]
-hold_time = 30
-# Off because this placeholder is not a real router. Enable Graceful Restart
-# only on real peers that support it. prefixd's host blackholes and FlowSpec
-# rules bypass Graceful Restart selection deferral after a speaker restart.
-graceful_restart = false
+# # Example neighbor. Remove the leading "# " from every line to use it, then
+# # replace the documentation address and AS with your edge router's.
+#
+# [[neighbors]]
+# address = "192.0.2.1"
+# remote_asn = 65001
+# description = "edge-router-example"
+#
+# # VPN FlowSpec needs the l3vpn families here and on the receiver. Leave them
+# # out for a global-only peer:
+# # families = ["ipv4_flowspec", "ipv6_flowspec", "l3vpn_ipv4_flowspec", "l3vpn_ipv6_flowspec"]
+# families = ["ipv4_flowspec", "ipv6_flowspec"]
+# hold_time = 30
+#
+# # Off because this example is not a real router. Enable Graceful Restart
+# # only on real peers that support it. prefixd's host blackholes and FlowSpec
+# # rules bypass Graceful Restart selection deferral after a speaker restart.
+# graceful_restart = false

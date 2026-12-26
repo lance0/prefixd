@@ -240,7 +240,8 @@ covers peer and policy settings beyond this example.
 
 `configs/rustbgpd.toml` adapts the released rustbgpd DDoS example: both IPv4 and
 IPv6 FlowSpec, explicit reject-import/permit-export policy, and no unicast/RTBH
-family. Replace the documentation peer `192.0.2.1` and AS numbers with your edge
+family. It has no active neighbor; uncomment its example `[[neighbors]]` block
+and replace the documentation address `192.0.2.1` and AS numbers with your edge
 router. Configure that router to accept the selected FlowSpec families and
 appropriate import policy. Check the config before restarting the speaker:
 
@@ -482,6 +483,11 @@ list.
 
 ### Peer with a router
 
+Uncomment the example `[[neighbors]]` block in `configs/rustbgpd.toml`, or in
+`configs/gobgp.conf` for GoBGP, and put in your router's address and AS. On the
+router, limit what it accepts from prefixd first: see
+[router configuration](../how-to/deployment.md#router-configuration).
+
 How the speaker container reaches the network depends on where the router is:
 
 | Router | Use |
@@ -503,12 +509,16 @@ Add the file to `COMPOSE_FILE` in `.env`; if that line already exists, append
 COMPOSE_FILE=docker-compose.yml:docker-compose.router.yml
 ```
 
-Then recreate the speaker and look at the session:
+With or without the overlay, recreate the speaker now; it does not notice a
+changed file by itself. Then look at the session:
 
 ```bash
-docker compose up -d --no-build rustbgpd
+docker compose up -d --no-build --force-recreate rustbgpd
 docker compose exec rustbgpd rbgp --addr unix:///run/rustbgpd/grpc.sock neighbor
 ```
+
+For GoBGP, the first command is
+`docker compose --profile gobgp up -d --no-build --force-recreate gobgp`.
 
 On the router, the neighbor address is the host's own address on that subnet.
 Recreating the speaker ends its BGP sessions and withdraws its rules; prefixd
@@ -561,9 +571,9 @@ Adapt the sample policy to your network, then connect a signal source:
    [create API tokens](../how-to/deployment.md#create-api-tokens). On this
    stack a detector reaches prefixd through nginx at `http://<host>` on port
    80; the controller's port 8080 is not published.
-5. **Peer with your routers.** Replace the documentation peer in
-   `configs/rustbgpd.toml` (or `configs/gobgp.conf`) and configure FlowSpec
-   import on the router. An eBGP router on the host's own subnet also needs the
-   [router overlay](#peer-with-a-router). See
+5. **Peer with your routers.** Uncomment the example neighbor in
+   `configs/rustbgpd.toml` (or `configs/gobgp.conf`), replace its address and AS,
+   and configure FlowSpec import on the router. An eBGP router on the host's own
+   subnet also needs the [router overlay](#peer-with-a-router). See
    [router configuration](../how-to/deployment.md#router-configuration)
    and the [speaker semantics and qualification limits](../reference/speaker-backends.md).
