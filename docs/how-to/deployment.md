@@ -203,6 +203,34 @@ the account is deleted. In `none` mode that page is read-only.
 In `mtls` mode the dashboard is unavailable. Use `prefixdctl operators` to
 manage accounts in either mode.
 
+### Forgotten password
+
+An Admin signed in to the dashboard can set another account's password under
+**Settings → Access**: select the account, then **Change password**. That ends
+every session of the account. When the only Admin has forgotten the password
+and nobody can sign in, create a temporary Admin with `prefixdctl` and its
+hidden password prompt. Do not pass `--password`: it would stay in shell
+history and process arguments. On the Compose stack run:
+
+```bash
+docker compose exec prefixd-rustbgpd prefixdctl operators create --username recovery --role admin
+```
+
+Enter a password at each prompt. Sign in as `recovery`, open **Settings →
+Access**, select the old account, and choose **Change password** to set its new
+password. Sign out, sign in as the old account, then select `recovery` under
+**Settings → Access** and delete it.
+
+On a bare-metal installation, root reads `DATABASE_URL` from
+`/etc/default/prefixd` and runs the same command as the service user:
+
+```bash
+sudo sh -c 'set -a; . /etc/default/prefixd; exec runuser -u rustbgpd -- /usr/local/bin/prefixdctl operators create --username recovery --role admin'
+```
+
+With directory sign-in (OIDC), the directory owns the password; reset it
+there. `prefixdctl operators` manages local accounts only.
+
 ### Create API Tokens
 
 Detectors and automation authenticate with named API tokens, created the same
@@ -635,8 +663,13 @@ docker compose --profile gobgp restart gobgp
 `gobgp-net` only holds the network. Set ports, addresses and extra networks for
 GoBGP on that service. Restart it through Compose, which then restarts GoBGP and
 the controller too; a plain `docker restart prefixd-gobgp-net` leaves both
-without a network. Restart it only when needed: each time, about ten PostgreSQL
-sessions of the old controller stay open for up to two hours.
+without a network. Restart it only when needed. On a direct Linux TCP
+connection, PostgreSQL normally detects a lost controller in about 25 seconds
+on idle pool sessions (10 seconds idle, then three probes 5 seconds apart).
+The controller also sets a 25-second TCP user timeout for unacknowledged
+server data and a 25-second ceiling for idle transactions. Shorter limits
+still apply. None of these cancels a running query after 25 seconds. A proxy
+that keeps acknowledging traffic needs its own client disconnect policy.
 
 The published port suits iBGP and IPv4 eBGP routers several hops away. For eBGP
 across hops, set multihop on both sides. In `configs/gobgp.conf`, inside that

@@ -3970,7 +3970,8 @@ async fn cmd_operators(cmd: OperatorCommands, format: OutputFormat) -> Result<()
     let database_url =
         std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL environment variable not set")?;
 
-    let pool = sqlx::PgPool::connect(&database_url)
+    let pool = prefixd::db::pool_options()
+        .connect(&database_url)
         .await
         .map_err(|e| format!("failed to connect to database: {}", database_error_text(&e)))?;
 
@@ -4123,7 +4124,8 @@ async fn cmd_tokens(cmd: TokenCommands, format: OutputFormat) -> Result<(), CliE
 
     let database_url =
         std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL environment variable not set")?;
-    let pool = sqlx::PgPool::connect(&database_url)
+    let pool = prefixd::db::pool_options()
+        .connect(&database_url)
         .await
         .map_err(|e| format!("failed to connect to database: {}", database_error_text(&e)))?;
     let repo = prefixd::db::Repository::new(pool);
@@ -4294,7 +4296,8 @@ async fn cmd_migrations(format: OutputFormat) -> Result<(), CliError> {
     let database_url =
         std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL environment variable not set")?;
 
-    let pool = sqlx::PgPool::connect(&database_url)
+    let pool = prefixd::db::pool_options()
+        .connect(&database_url)
         .await
         .map_err(|e| format!("failed to connect to database: {}", database_error_text(&e)))?;
 

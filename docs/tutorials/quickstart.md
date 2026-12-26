@@ -67,7 +67,8 @@ one.
   hidden password prompt, unless an Admin already exists. Enter the password
   twice to confirm it, then sign in to the dashboard with that account. One
   local account with a password is all a single operator needs.
-  [Directory sign-in (SSO)](../how-to/oidc.md) is optional.
+  [Directory sign-in (SSO)](../how-to/oidc.md) is optional. If the password is
+  forgotten, follow [Forgotten password](../how-to/deployment.md#forgotten-password).
 - **A detector token.** An ingest token bound to the `fastnetmon` source, in
   `.prefixd/fastnetmon.token`. It can post events as `fastnetmon` and nothing
   else.

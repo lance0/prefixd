@@ -380,7 +380,7 @@ impl AppState {
         const SEARCHES: u32 = 2;
         let audit_search: Arc<dyn RepositoryTrait> = match &db_pool {
             Some(pool) => Arc::new(crate::db::Repository::new(
-                sqlx::postgres::PgPoolOptions::new()
+                crate::db::pool_options()
                     .max_connections(SEARCHES)
                     .connect_lazy_with(
                         pool.connect_options()
