@@ -240,7 +240,8 @@ covers peer and policy settings beyond this example.
 
 `configs/rustbgpd.toml` adapts the released rustbgpd DDoS example: both IPv4 and
 IPv6 FlowSpec, explicit reject-import/permit-export policy, and no unicast/RTBH
-family. Replace the documentation peer `192.0.2.1` and AS numbers with your edge
+family. It has no active neighbor; uncomment its example `[[neighbors]]` block
+and replace the documentation address `192.0.2.1` and AS numbers with your edge
 router. Configure that router to accept the selected FlowSpec families and
 appropriate import policy. Check the config before restarting the speaker:
 
@@ -559,9 +560,9 @@ Adapt the sample policy to your network, then connect a signal source:
    [create API tokens](../how-to/deployment.md#create-api-tokens). On this
    stack a detector reaches prefixd through nginx at `http://<host>` on port
    80; the controller's port 8080 is not published.
-5. **Peer with your routers.** Replace the documentation peer in
-   `configs/rustbgpd.toml` (or `configs/gobgp.conf`) and configure FlowSpec
-   import on the router. An eBGP router on the host's own subnet also needs the
-   [router overlay](#peer-with-a-router). See
+5. **Peer with your routers.** Uncomment the example neighbor in
+   `configs/rustbgpd.toml` (or `configs/gobgp.conf`), replace its address and AS,
+   and configure FlowSpec import on the router. An eBGP router on the host's own
+   subnet also needs the [router overlay](#peer-with-a-router). See
    [router configuration](../how-to/deployment.md#router-configuration)
    and the [speaker semantics and qualification limits](../reference/speaker-backends.md).

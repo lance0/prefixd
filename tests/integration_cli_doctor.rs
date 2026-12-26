@@ -92,6 +92,26 @@ async fn doctor_formats_and_result_precedence() {
 }
 
 #[tokio::test]
+async fn doctor_empty_roster_fails_and_points_to_router_guide() {
+    let rows = json!([{"check":"roster","state":"fail","reason":"empty","count":0}]);
+    let text = run(report("fail", rows.clone()), &["doctor"], 10).await;
+    assert!(text.contains("fail roster count=0 empty"), "{text}");
+    assert!(
+        text.contains("No router is configured: the speaker has no BGP neighbor."),
+        "{text}"
+    );
+    assert!(
+        text.contains("docs/how-to/deployment.md#router-configuration"),
+        "{text}"
+    );
+    let json = run(report("fail", rows), &["-f", "json", "doctor"], 10).await;
+    let body: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(body["result"], "fail");
+    assert_eq!(body["checks"][0]["reason"], "empty");
+    assert!(!json.contains("router-configuration"), "{json}");
+}
+
+#[tokio::test]
 async fn doctor_detector_checks_cover_every_state_in_order() {
     let cases = [
         (

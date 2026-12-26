@@ -26,6 +26,55 @@ and upgrade all controllers together with the dashboard following the
 - [Migration 046](#ready-record-and-migration-046): creates `controller_ready` and
   locks no existing table.
 
+## Example router neighbor
+
+The shipped `configs/rustbgpd.toml` and `configs/gobgp.conf` now keep the
+documentation neighbor `192.0.2.1` (AS 65001) in a commented block. A fresh
+speaker starts without a BGP peer, so prefixd reports no configured routers
+instead of an idle placeholder. Existing installs keep the old neighbor in
+their mounted config until it is removed and the speaker is recreated.
+
+Remove the example neighbor from the active speaker config:
+
+1. In `configs/rustbgpd.toml` (or `configs/gobgp.conf`), delete or comment out
+   the `[[neighbors]]` block for `192.0.2.1` and AS 65001. Keep every block for
+   a real router. For a different router, uncomment the new example block only
+   after replacing its address and AS.
+2. Check the speaker config before replacing the container:
+
+   ```bash
+   docker compose run --rm --no-deps rustbgpd rustbgpd --check --strict /etc/rustbgpd/config.toml
+   ```
+
+3. Recreate the speaker so the container reads the new file:
+
+   ```bash
+   docker compose --profile rustbgpd up -d --no-build --force-recreate rustbgpd
+   ```
+
+   For GoBGP:
+
+   ```bash
+   docker compose --profile gobgp up -d --no-build --force-recreate gobgp
+   ```
+
+   [Recreating the speaker ends its BGP sessions and withdraws its rules; prefixd
+   announces active mitigations again](../tutorials/quickstart.md#peer-with-a-router).
+   Rules added by another tool do not come back.
+
+If Git refuses to replace an edited speaker config, preserve the real neighbor
+blocks instead of discarding them. Save a copy of the file, restore the release
+version, and copy the real `[[neighbors]]` blocks back by hand. If the local
+file held only the old example neighbor, leave the new commented example in
+place instead of restoring it. Check the result with `git diff` and the
+`rustbgpd --check --strict` command above before recreating the speaker.
+
+Existing installs that keep the old example neighbor keep its old behavior:
+the speaker reports the peer as Idle, `prefixdctl doctor` fails on it, and an
+active enforced rule is reported as unexported. Removing the block moves health,
+the dashboard, `prefixdctl status` and `prefixdctl doctor` to the no-router
+messages and removes the fake peer from metrics and alerts.
+
 ## Dashboard CSV exports
 
 Every dashboard CSV export now quotes every cell and prefixes formula-like values
@@ -5596,6 +5645,15 @@ prefixdctl migrations
 ---
 
 ## Version-Specific Notes
+
+### v0.32.0 → 0.33.0
+
+No database migration: 0.32.0 and 0.33.0 use schema 46. The shipped speaker
+configs now comment out the example neighbor; existing installs keep it until
+it is removed. Follow [Example router neighbor](#example-router-neighbor) before
+or after staging the new controller and dashboard. Recreating the speaker ends
+its BGP sessions and withdraws its rules; prefixd announces active mitigations
+again.
 
 ### v0.31.1 → 0.32.0
 

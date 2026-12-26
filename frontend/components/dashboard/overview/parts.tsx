@@ -22,6 +22,12 @@ import { cn } from "@/lib/utils"
 /** Whether there is a time to draw, and a rate in it. */
 export const canDraw = ({ span, attacks }: AttackRatesView) => span[0] < span[1] && attacks.some(({ peak }) => peak !== null)
 
+export const ROUTER_GUIDE = "https://github.com/lance0/prefixd/blob/main/docs/how-to/deployment.md#router-configuration"
+
+/** The speaker answered and reported no BGP peers. */
+export const noRouterSetUp = (health: HealthResponse | undefined) =>
+  health?.gobgp.status === "connected" && health.router_sessions?.status === "no_peers"
+
 /** How many attacks there are, as the title says it. "3+" when there can be more. */
 export function openWords({ counts, countsKnown }: Pick<OverviewData, "counts" | "countsKnown">): string {
   return `${counts.on || counts.from}${countsKnown ? "" : "+"}`
@@ -150,6 +156,9 @@ interface Check {
   label: string
   value: string
   tone: Tone
+  /** Optional guide link on this row. */
+  href?: string
+  link?: string
 }
 
 /** Whether prefixd would act on the next attack. */
@@ -163,12 +172,17 @@ export function readiness(health: HealthResponse): Check[] {
     { label: "Automation", value: isOn ? "On" : automation?.state === "paused" ? "Paused" : "Unknown", tone: isOn ? "ok" : "warn" },
     { label: "Mode", value: mode === "enforced" ? "Enforced" : mode === "dry-run" ? "Dry run" : "Unknown", tone: mode === "enforced" ? "ok" : "warn" },
     { label: "Speaker", value: isConnected ? "Connected" : gobgp.status === "unsupported" ? "Not known" : "Not connected", tone: isConnected ? "ok" : gobgp.status === "unsupported" ? "muted" : "bad" },
-    ...(routers ? [{ label: "Routers", value: `${routers.up} of ${routers.watched} connected`, tone: routers.up >= routers.watched ? "ok" as const : "bad" as const }] : []),
+    ...(routers === "none"
+      ? [{ label: "Routers", value: "No router set up", tone: "muted" as const, href: ROUTER_GUIDE, link: "Router configuration" }]
+      : routers
+        ? [{ label: "Routers", value: `${routers.up} of ${routers.watched} connected`, tone: routers.up >= routers.watched ? "ok" as const : "bad" as const }]
+        : []),
   ]
 }
 
-/** The sessions of the routers that should be up, or null when they are not observed. */
-export function routersOf(health: HealthResponse | undefined): { up: number; watched: number } | null {
+/** The sessions of the routers that should be up, "none" when the speaker reports no peers, or null when not observed. */
+export function routersOf(health: HealthResponse | undefined): { up: number; watched: number } | "none" | null {
+  if (health && noRouterSetUp(health)) return "none"
   const routers = health?.router_sessions
 
   if (!health?.speaker?.capabilities.peer_observer || routers?.status !== "observed") return null
@@ -184,10 +198,13 @@ export function Ready({ health }: { health: HealthResponse | undefined }) {
     <Card className="gap-0 py-0" role="region" aria-label="Ready for the next attack">
       <h2 className="flex h-14 items-center border-b px-4 font-medium">Ready for the next attack</h2>
       <dl className="divide-y">
-        {readiness(health).map(({ label, value, tone }) => (
-          <div key={label} className="flex h-12 items-center justify-between px-4">
-            <dt className="text-muted-foreground">{label}</dt>
-            <dd className="flex items-center gap-2"><StatusDot tone={tone} />{value}</dd>
+        {readiness(health).map(({ label, value, tone, href, link }) => (
+          <div key={label} className="flex min-h-12 items-center justify-between gap-4 px-4">
+            <dt className="shrink-0 text-muted-foreground">{label}</dt>
+            <dd className="flex min-w-0 flex-wrap items-center justify-end gap-2 text-right">
+              <StatusDot tone={tone} />{value}
+              {href && link ? <a href={href} target="_blank" rel="noopener noreferrer" className="rounded-sm underline underline-offset-4 hover:text-foreground">{link}<span className="sr-only"> (opens in a new tab)</span></a> : null}
+            </dd>
           </div>
         ))}
       </dl>

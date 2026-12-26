@@ -2388,6 +2388,8 @@ const SETTINGS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 
 /// Most per-item detail lines `status` prints under one heading.
 const STATUS_DETAIL_LINES: usize = 32;
+const ROUTER_GUIDE: &str =
+    "https://github.com/lance0/prefixd/blob/main/docs/how-to/deployment.md#router-configuration";
 
 /// Human lines for degraded health reasons, including the bounded export reason
 /// from the existing speaker summary when an unexported condition is reported.
@@ -2470,7 +2472,9 @@ fn router_session_lines(sessions: &RouterSessionsHealth) -> Vec<String> {
             }
             lines
         }
-        "no_peers" => vec!["  No BGP peers configured".into()],
+        "no_peers" => vec![format!(
+            "  No BGP peers configured. To connect a router, see {ROUTER_GUIDE}"
+        )],
         "unknown" => vec!["  Router session state unknown".into()],
         "error" => vec!["  Router session state unavailable".into()],
         _ => vec!["  Router session state unknown".into()],
@@ -4739,6 +4743,24 @@ mod tests {
             32
         );
         assert_eq!(lines.last().unwrap(), "  and 8 more");
+    }
+
+    #[test]
+    fn status_no_peers_points_to_the_router_guide() {
+        let lines = router_session_lines(&RouterSessionsHealth {
+            status: "no_peers".into(),
+            configured: Some(0),
+            disabled: Some(0),
+            established: Some(0),
+            admin_state: None,
+            down: Vec::new(),
+        });
+        assert_eq!(
+            lines,
+            vec![format!(
+                "  No BGP peers configured. To connect a router, see {ROUTER_GUIDE}"
+            )]
+        );
     }
 
     #[test]

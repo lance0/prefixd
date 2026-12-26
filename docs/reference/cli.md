@@ -329,7 +329,9 @@ count unchanged.
 `Scrubber readiness: unavailable` means the enabled scrubber's profile
 read timed out, not that every profile is unready.
 
-When health is `degraded`, status prints one `Reason: <code>: <message>` line
+A successful empty peer read prints `No BGP peers configured.` followed by a
+sentence that names the router configuration guide. When health is `degraded`,
+status prints one `Reason: <code>: <message>` line
 for each entry in the health response's stable `reasons` list (for example
 `router_session_down` when active rules reach no Established enabled router, or
 `flowspec_export_unexported`). For `flowspec_export_unexported` and
@@ -467,7 +469,10 @@ weaker check.
 
 On an `export` row with `read_failed` or `export_budget_exhausted`,
 `last_complete_read` gives the last successful read time or `none`. In JSON
-this is `observed_at` or `null`. It does not date the failure.
+this is `observed_at` or `null`. It does not date the failure. When the
+`roster` row fails as `empty`, the table ends with a line that no router is
+configured and names the router configuration guide; JSON keeps the `empty`
+reason and its fields.
 
 Repeat `--expect-peer ADDR=FAMILY` to check the speaker's configured scope
 locally. Use `ipv4_flowspec`, `ipv6_flowspec`, `l3vpn_ipv4_flowspec` or

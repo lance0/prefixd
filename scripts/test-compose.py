@@ -373,14 +373,21 @@ class Profiles(unittest.TestCase):
         self.assertIn("neighbor 192.0.2.2 remote-as 65010", frr_conf)
         rustbgpd = tomllib.loads((ROOT / "configs/rustbgpd.toml").read_text())
         gobgp = tomllib.loads((ROOT / "configs/gobgp.conf").read_text())
+        self.assertNotIn("neighbors", rustbgpd)
+        self.assertNotIn("neighbors", gobgp)
+        lab_rustbgpd = tomllib.loads((ROOT / "lab/compose/rustbgpd.toml").read_text())
+        lab_gobgp = tomllib.loads((ROOT / "lab/compose/gobgp.conf").read_text())
         self.assertEqual(
-            (rustbgpd["neighbors"][0]["address"], rustbgpd["neighbors"][0]["remote_asn"]),
+            (
+                lab_rustbgpd["neighbors"][0]["address"],
+                lab_rustbgpd["neighbors"][0]["remote_asn"],
+            ),
             ("192.0.2.1", 65001),
         )
         self.assertEqual(
             (
-                gobgp["neighbors"][0]["config"]["neighbor-address"],
-                gobgp["neighbors"][0]["config"]["peer-as"],
+                lab_gobgp["neighbors"][0]["config"]["neighbor-address"],
+                lab_gobgp["neighbors"][0]["config"]["peer-as"],
             ),
             ("192.0.2.1", 65001),
         )
@@ -396,6 +403,22 @@ class Profiles(unittest.TestCase):
                 speaker = "gobgp-net" if profile == "gobgp" else profile
                 self.assertEqual(services[speaker]["networks"]["lab"]["ipv4_address"], "192.0.2.2")
                 self.assertFalse(services[speaker].get("ports"))
+                config_service = "gobgp" if profile == "gobgp" else "rustbgpd"
+                config_target = (
+                    "/etc/gobgp/gobgp.conf" if profile == "gobgp" else "/etc/rustbgpd/config.toml"
+                )
+                config_source = (
+                    "lab/compose/gobgp.conf" if profile == "gobgp" else "lab/compose/rustbgpd.toml"
+                )
+                mounts = {
+                    volume["target"]: volume for volume in services[config_service]["volumes"]
+                }
+                self.assertEqual(mounts[config_target]["source"], str(ROOT / config_source))
+                self.assertTrue(mounts[config_target]["read_only"])
+                self.assertEqual(
+                    {k: v for k, v in services[config_service].items() if k != "volumes"},
+                    {k: v for k, v in base["services"][config_service].items() if k != "volumes"},
+                )
                 self.assertEqual(
                     {volume["target"] for volume in frr["volumes"]},
                     {"/etc/frr/frr.conf", "/etc/frr/vtysh.conf", "/etc/frr/daemons"},
@@ -404,7 +427,7 @@ class Profiles(unittest.TestCase):
                     self.assertEqual(volume["type"], "bind")
                     self.assertTrue(Path(volume["source"]).is_file(), volume["source"])
                 for name, service in services.items():
-                    if name not in ("frr", speaker):
+                    if name not in ("frr", speaker, config_service):
                         self.assertEqual(service, base["services"][name])
                 lab = model["networks"]["lab"]
                 self.assertTrue(lab["enable_ipv6"])
@@ -1314,6 +1337,7 @@ class DirectRouter(unittest.TestCase):
             shutil.copy(ROOT / file, self.root)
 
         speaker = self.root / "configs/rustbgpd.toml"
+        speaker.write_text((ROOT / "lab/compose/rustbgpd.toml").read_text())
         text = speaker.read_text()
         start = text.index("[[neighbors]]")
         peers = [text[start:].replace("192.0.2.1", address) for address in self.ROUTER]

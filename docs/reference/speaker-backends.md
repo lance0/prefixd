@@ -386,9 +386,10 @@ v0.81.0, local FlowSpec and RTBH injections compete during that hold: IPv4
 prefixd's host blackholes and FlowSpec rules. Export policy and admission still
 apply; local acceptance does not prove router receipt. A configured peer that
 never reconnects no longer holds selection. `MarkReplayComplete` releases only
-the separate End-of-RIB replay grace window. The shipped example keeps Graceful
-Restart disabled on its placeholder neighbor; enable it on real peers that
-support it. With Graceful Restart on, use v0.90.3: on v0.88.0, a FlowSpec rule
+the separate End-of-RIB replay grace window. The shipped config's commented
+example neighbor sets `graceful_restart = false`; keep it off on peers that do
+not support Graceful Restart, and enable it only on real peers that support it.
+With Graceful Restart on, use v0.90.3: on v0.88.0, a FlowSpec rule
 or host blackhole removed around that hold
 [can stay at a router until it ends](../how-to/upgrading.md#move-rustbgpd-to-0903).
 v0.90.1 fixes the v0.90.0 limits after a planned restart for clients with both
