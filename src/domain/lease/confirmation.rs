@@ -164,8 +164,14 @@ impl LeaseKeeper {
             Ok(Ok(Some(row))) => {
                 // Only a new positive observation revises the protected end.
                 // Failed reads leave the previous monotonic countdown running.
+                let lease = self.lease_duration();
                 if let Some(end) = &mut held.adopted_until {
-                    *end = now + Duration::from_millis(u64::from(row.remaining_ms));
+                    let was_long = *end >= now + lease;
+                    *end = started + Duration::from_millis(u64::from(row.remaining_ms));
+                    // Somebody shortened it: the next tick can be too late.
+                    if was_long && *end < now + lease {
+                        self.renew_requested.notify_one();
+                    }
                 }
                 // The wire value rounds up to ms. Use the lower edge and
                 // charge transit to the sample, never to the next retry.

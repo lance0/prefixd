@@ -17,7 +17,7 @@ Max(a,b) == IF a > b THEN a ELSE b
 On(name) == Fault # name
 Upgrade == Case = "upgrade"
 Healthy == Case \in {"healthy", "shared", "upgrade"}
-InitialEnd == IF Upgrade THEN 2 * Lease ELSE Lease
+InitialEnd == IF Upgrade THEN 2 * Lease + 2 ELSE Lease
 
 \* In shared and batch both rows use the same lease. high is
 \* historical evidence, never an input to renewal. zero means no active row.
@@ -157,7 +157,7 @@ Status ==
                 ELSE IF ~On("empty") THEN 0 ELSE IF ~On("plenty") THEN Horizon ELSE @]
 Ready ==
     /\ Upgrade /\ s.now < s.ready /\ s.k[1].phase = "up"
-    /\ s' = [s EXCEPT !.ready = s.now, !.k[1].tried = FALSE]
+    /\ s' = [s EXCEPT !.ready = s.now, !.k[1].tried = IF On("ready wake") THEN FALSE ELSE @]
 SpeakerRestart ==
     /\ Case = "speaker" /\ s.incarnation = 1 /\ s.now <= Window
     /\ s' = [s EXCEPT !.incarnation = 2, !.until = 0, !.route = FALSE]
