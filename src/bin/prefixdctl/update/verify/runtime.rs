@@ -372,6 +372,20 @@ impl Runtime {
             })
     }
 
+    // Start exactly the container that passed admission. Do not let a changed
+    // Compose file or a full deployment filesystem force a recreation.
+    pub(super) async fn restart_original(&self, id: &str) -> Result<(), &'static str> {
+        if !valid_container_id(id) {
+            return Err(CONTAINER_INSPECT);
+        }
+        let mut cmd = compose::docker();
+        cmd.args(["start", id]);
+        capture_with(cmd, UP_LIMIT, None)
+            .await
+            .map(|_| ())
+            .map_err(|_| "Docker could not restart the original controller.")
+    }
+
     pub(super) async fn stop_controller_quick(&self) -> Result<(), &'static str> {
         let service = self.controller_service();
         self.compose_call(&["stop", "-t", "10", &service], QUICK_STOP_LIMIT)

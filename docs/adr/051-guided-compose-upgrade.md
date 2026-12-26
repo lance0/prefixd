@@ -253,9 +253,12 @@ image digest. The row only decides whether the command may go back.
    database name. Stop the controller with 10 seconds of grace. Check readiness again
    after it stops. If it became ready, restart the new version, never the old one.
 2. If the old version knows every committed migration, keep the live data. No swap.
-3. Otherwise compare both databases, including changes to existing rows and deletions.
-   Only migrations and proven startup writes may differ. If acknowledged work could
-   disappear, name the affected table without its contents and refuse the swap.
+3. Otherwise check for work accepted after the copy, under the same connection guard
+   as the swap. Compare the latest receipt and change times and counts on the large
+   tables and PostgreSQL digests of durable fields on the small ones. Ignore the
+   startup audit entry and configured safelist refreshes, not operator actions.
+   This checks for intervening writes, not arbitrary database corruption. A difference
+   or an unreadable column refuses the swap and names the table, never its contents.
 4. Swap in one transaction: `prefixd` becomes `prefixd_failed_<time>`, the copy becomes
    `prefixd`. Nothing is deleted. Only now pin the old images and start the old version.
 
@@ -282,11 +285,13 @@ digests, the configuration digests, the backup folder, the latest time and "the 
 final". It is written before the stop and synced to disk. "Final" is set before the images
 are pinned and counts only with the new pins. With old pins the old controller may have
 worked in the meantime. Preserve that copy under a unique name, start the old version
-on its live data and get fresh confirmation before making a new copy. A rerun checks
+on its live data and get fresh confirmation before making a new copy. After a confirmed
+copy, a failure before pinning must start the original container even if archiving or
+writing the journal fails. Keep the journal for another attempt in that case. A rerun checks
 containers, `.env`, database names and OIDs, and the speaker. Skip checks that require
 a running controller only while recovering a stopped installation.
 
-One lock beside the file covers `apply` and `back`. After the stop, the command ignores
+One lock on the directory covers `apply` and `back`. After the stop, the command ignores
 Ctrl-C and a closed terminal until it reaches a named state.
 
 Exit codes: 0 done, 7 refused, 8 not verified, 1 failed and the old or new version runs, and
@@ -317,66 +322,53 @@ A good run:
 ```text
 Upgrade prefixd 0.31.1 to 0.32.0
 
-  Release                   ok, signature verified
-  Your configuration        ok with 0.32.0, and with 0.31.1 for the way back
-  Backup                    ok, tested: /home/ops/prefixd-backup/20261225-2110
-  Database change           39 to 46, took 2 s on a copy
-  Active rules              3 with a lease, 1 without
-
-prefixd will be stopped for about a minute. BGP sessions and active rules stay.
-  - New attacks get no rule until prefixd is back.
-  - Nobody can withdraw a rule during the stop. If neither version starts, leased
-    rules end about four to five minutes after the stop. A slow stop can delay that.
-    If this command is killed and 0.32.0 keeps failing, the limit is not enforced.
-  - If 0.32.0 does not start, prefixd goes back to 0.31.1 by itself.
-
-Before you continue: scripts that read operations.incident need a change.  <guide link>
-
+Release verified. Both versions accept the configuration.
+Backup tested: /home/ops/prefixd-backup/prefixd-rehearsal-<id>/prefixd.dump
+Database change: 39 to 46, 2000 ms on the copy.
+Active rules: 3 with a lease, 1 without.
+For about a minute nobody can withdraw a rule or protect a new attack. Allow up to four minutes for both starts.
+If neither version starts, leased rules end between 240 and 300 seconds after the stop. A slow stop or late renewal can delay that planned latest end.
+If this command is killed and the new version keeps failing, the limit is not enforced. Run the command again.
+If 0.32.0 never becomes ready, prefixd goes back by itself only if the old configuration passes and no accepted work would be lost.
+Before you continue: Update SQL reports that read mitigations.unban_hold_until.  <guide link>
 Type 0.32.0 to start, or press Enter to stop: 0.32.0
-
-  Stopping 0.31.1           21:14:10 UTC, rules held until 21:19:10 UTC at the latest
-  Database copied           ok
-  0.32.0 started            ok, ready at 21:14:52 UTC
-  Rules                     4 of 4 still there
-  Dashboard                 ok
-
-Done. prefixd 0.32.0 is running. Still to do, no hurry:
-  - Install the new alert rules.  <guide link>
-  - In a few days, delete the old copy:
-    docker compose exec postgres dropdb -U prefixd prefixd_before_0_32_0
+Stopping 0.31.1 at 2026-12-25T21:14:10Z.
+Planned latest lease end: 2026-12-25T21:19:10Z.
+Database copied.
+0.32.0 ready at 2026-12-25T21:14:52Z.
+Speaker: 3 leased rules, 1 unleased, 0 expired blackholes.
+Observed lease end: 2026-12-25T21:15:52Z.
+Dashboard ready. Done. prefixd 0.32.0 is running.
+- Move rustbgpd to 0.90.2 when a BGP session restart is safe.  <guide link>
+After checking the upgrade, remove the old copy: docker compose exec postgres dropdb -U prefixd prefixd_before_0_32_0
 ```
 
 The new version does not start:
 
 ```text
-  0.32.0 started            FAILED, it stopped twice:
-                            "Cannot assign requested address (os error 99)"
-  Going back to 0.31.1      ok, ready at 21:15:20 UTC
-  Rules                     4 of 4 still there
-
+0.32.0 failed: The controller exited twice.
+The failed database is kept: prefixd_failed_20261225_211410
+Going back to 0.31.1.
+Speaker: 3 leased rules, 1 unleased, 0 expired blackholes.
+Observed lease end: 2026-12-25T21:16:20Z.
 prefixd 0.31.1 is running again with your data. The upgrade was not done.
-The failed database is kept: prefixd_failed_20261225_2115
+Next: prefixdctl update apply 0.32.0
 ```
 
 The worst case, neither version starts:
 
 ```text
-PREFIXD IS NOT RUNNING.
-
-  New attacks get no rule.
-  3 rules with a lease stay until 21:19:10 UTC (3 minutes), then they are removed.
-  1 rule without a lease stays until prefixd runs again.
-  Your data is safe in the database prefixd.
-
-  0.32.0 did not start:  "Cannot assign requested address (os error 99)"
-  0.31.1 did not start:  "Cannot assign requested address (os error 99)"
-
-Do not run "docker compose up" or "docker compose down" now.
-Fix the cause, then run:
-
-    /home/ops/prefixdctl update back
-
-If you need a rule before that, set it on the router:  <guide link>
+0.32.0 failed: The controller exited twice.
+The failed database is kept: prefixd_failed_20261225_211410
+Going back to 0.31.1.
+0.31.1 failed: The controller stopped making progress.
+Speaker: 3 leased rules, 1 unleased, 0 expired blackholes.
+Observed lease end: 2026-12-25T21:19:03Z.
+Neither version started. Fix the cause before retrying.
+PREFIXD IS NOT RUNNING OR COULD NOT BE REACHED. New attacks may get no rule.
+Tested backup: /home/ops/prefixd-backup/prefixd-rehearsal-<id>/prefixd.dump
+https://github.com/lance0/prefixd/blob/main/docs/how-to/upgrading.md#one-way-restore-drill
+Next: prefixdctl update back
 ```
 
 ## Slices
@@ -394,9 +386,10 @@ a source can bring the command, so 0.32.0 need not wait.
 | 5. `apply` and `back` | The previous release with its unchanged files and the full stack, on PostgreSQL 16 and 18, upgrades: rule IDs, deadlines and lease generation stay, no repairs, speaker and PostgreSQL not recreated | Kill at every row of the table, then reboot, `up -d` or `down`, and continue; a version that dies or hangs before ready goes back; one that was ready does not; both fail; the test without the copy step fails |
 | 6. Later | GoBGP; own override files; download by the installed version; dashboard shows the command | Set with each one |
 
-Slices 2, 4 and 5 get a second review. Slice 5 is the proof for `images_only`, and the
-release workflow runs it for every listed source. Tests accept a test signature only in a
-`test-utils` build; the release workflow checks that a release has none.
+Slices 2, 4 and 5 get a second review. The release checklist requires the slice 5 proof
+for every `images_only` source. Only a debug build with `test-utils` can load local lab
+manifests instead of authenticating the releases. The lab uses a private registry for the
+candidate images. Release builds have no such switch.
 
 ## Consequences
 

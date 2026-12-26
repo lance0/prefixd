@@ -51,6 +51,7 @@ impl Attempt {
             || lease.latest_boot_ms?
                 <= bridge::boot_ms().ok()? + (u64::from(lease.seconds) + 5) * 1000
         {
+            say!("The original hold cannot be extended. Starting a controller without it.");
             return None;
         }
         match Hold::resume(helper, &self.request, READ).await {
@@ -442,6 +443,47 @@ impl Attempt {
         self.restore(pg, helper, watch).await
     }
 
+    pub(super) async fn restart_original(
+        &mut self,
+        pg: &str,
+        helper: &str,
+        id: &str,
+        copied: bool,
+    ) -> Result<ExitCode> {
+        // No migration or pin change was dispatched. Neither a fresh catalog
+        // read nor space for another journal write is needed to start this ID.
+        say!("Going back to {}.", self.from);
+        self.runtime.restart_original(id).await?;
+        self.wait_controller(pg, false, &mut None).await?;
+        self.report(helper).await;
+        if copied {
+            let db = self.status(pg).await?;
+            if db.live != self.live_oid
+                || db.copy.is_none()
+                || (self.copy_oid.is_some() && db.copy != self.copy_oid)
+                || db.schema != self.schema
+                || db.ready
+            {
+                return Err(UNKNOWN);
+            }
+            self.copy_oid = db.copy;
+            self.phase = Phase::Restored;
+            journal::save(self)?;
+            self.archive(pg, &db).await?;
+        }
+        self.restored()
+    }
+
+    fn restored(&self) -> Result<ExitCode> {
+        journal::clear()?;
+        say!(
+            "prefixd {} is running again with your data. The upgrade was not done.",
+            self.from
+        );
+        retry(false);
+        Ok(ExitCode::FAILURE)
+    }
+
     pub(super) async fn restore(
         &mut self,
         pg: &str,
@@ -469,12 +511,6 @@ impl Attempt {
         }
         stop_watch(watch).await;
         self.report(helper).await;
-        journal::clear()?;
-        say!(
-            "prefixd {} is running again with your data. The upgrade was not done.",
-            self.from
-        );
-        retry(false);
-        Ok(ExitCode::FAILURE)
+        self.restored()
     }
 }

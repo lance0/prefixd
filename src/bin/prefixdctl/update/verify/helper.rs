@@ -524,7 +524,14 @@ async fn hold_and_copy(
 ) -> Result<()> {
     let key = prefixd::fence::fence_lock_key(plan.owner);
     let (mut session, required, pid, backend_start, probe) = before_input(lines, async {
-        let mut session = timeout(lease::READ, PgConnection::connect_with(&options))
+        // A killed client cannot cancel pg_advisory_lock. Without server-side
+        // disconnect checks the waiter survives until the old controller stops,
+        // blocking admission of the next upgrade while that controller runs.
+        let fence = options.clone().options([
+            ("client_connection_check_interval", "250ms"),
+            ("statement_timeout", "65s"),
+        ]);
+        let mut session = timeout(lease::READ, PgConnection::connect_with(&fence))
             .await
             .map_err(|_| DB)?
             .map_err(copy::connection_error)?;

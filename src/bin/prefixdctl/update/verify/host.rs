@@ -63,6 +63,24 @@ async fn detail(client: &Client, offline: bool) -> Result<Detail, &'static str> 
     serde_json::from_slice(&body).map_err(|_| UNKNOWN)
 }
 
+// Container readiness can precede the first reconciliation and the bundled
+// proxy's next DNS lookup. Never bypass health admission on a resumed apply.
+pub(super) async fn wait_for_restart(client: &Client) -> Result<(), &'static str> {
+    tokio::time::timeout(std::time::Duration::from_secs(45), async {
+        loop {
+            match detail(client, false).await {
+                Ok(d) if d.status.as_deref() == Some("healthy") => return Ok(()),
+                Err("health detail refused credentials") => {
+                    return Err("Check the health credentials.");
+                }
+                _ => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
+            }
+        }
+    })
+    .await
+    .map_err(|_| "The old controller is running. Check its health and the API address.")?
+}
+
 pub(super) async fn preview(client: &Client, plan: &mut super::plan::Plan) {
     let Ok(detail) = detail(client, false).await else {
         plan.unknown(

@@ -42,6 +42,14 @@ enum Phase {
     Ready,
 }
 
+#[derive(PartialEq)]
+enum Handoff {
+    BeforeCopy,
+    Uncertain,
+    Copied,
+    Pinned,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Attempt {
@@ -189,6 +197,9 @@ pub(crate) async fn run(
             }
             if let Some(code) = state.resume(back).await? {
                 return Ok(code);
+            }
+            if let Some(client) = &client {
+                host::wait_for_restart(client).await?;
             }
         }
         if back {
@@ -357,7 +368,12 @@ async fn start(client: &crate::Client, confirmation: Option<&str>) -> Result<Exi
             latest: None,
         };
         state
-            .forward(pg, &helper.id, plan.postgres_major.ok_or(UNKNOWN)?)
+            .forward(
+                pg,
+                &helper.id,
+                plan.postgres_major.ok_or(UNKNOWN)?,
+                &current.controller_id,
+            )
             .await
     }
     .await;
@@ -393,7 +409,13 @@ impl Attempt {
         ExitCode::from(if running { 1 } else { 14 })
     }
 
-    async fn forward(&mut self, pg: &str, helper: &str, major: u64) -> Result<ExitCode> {
+    async fn forward(
+        &mut self,
+        pg: &str,
+        helper: &str,
+        major: u64,
+        old_id: &str,
+    ) -> Result<ExitCode> {
         let seconds = self.request.lease.as_ref().map_or(0, |l| l.seconds);
         let prepared = bridge::prepare(
             helper,
@@ -423,24 +445,21 @@ impl Attempt {
         }
         self.runtime.stop_controller().await?;
         barrier("stopped")?;
-        let mut dispatched = false;
-        let result = self
-            .copy_and_pin(pg, helper, major, &mut hold, &mut dispatched)
-            .await;
-        if let Err(reason) = result {
+        let mut handoff = Handoff::BeforeCopy;
+        if let Err(reason) = self
+            .copy_and_pin(pg, helper, major, &mut hold, &mut handoff)
+            .await
+        {
             let _ = hold.close(READ).await;
-            if dispatched || self.pins.new_active()? {
+            if matches!(handoff, Handoff::Uncertain | Handoff::Pinned)
+                || matches!(self.pins.new_active(), Ok(true))
+            {
                 return Err(reason);
             }
             say!("Upgrade stopped before handoff: {reason}");
-            let db = self.status(pg).await?;
-            if db.live != self.live_oid || db.schema != self.schema || db.ready || db.migrating {
-                return Err(UNKNOWN);
-            }
-            self.runtime.verify_config_in(helper).await?;
-            self.runtime.verify_layout().await?;
-            let mut watch = self.watch(helper).await;
-            return self.restore(pg, helper, &mut watch).await;
+            return self
+                .restart_original(pg, helper, old_id, handoff == Handoff::Copied)
+                .await;
         }
         let mut watch = if seconds == 0 {
             hold.wait_exit(READ).await?;
@@ -457,7 +476,7 @@ impl Attempt {
         helper: &str,
         major: u64,
         hold: &mut Hold,
-        dispatched: &mut bool,
+        handoff: &mut Handoff,
     ) -> Result<()> {
         if hold.next(READ).await? != HoldEvent::Fenced
             || (self.request.lease.is_some() && hold.next(READ).await? != HoldEvent::Held)
@@ -485,7 +504,7 @@ impl Attempt {
             if hold.try_wait()? {
                 return Err("The helper stopped before the space check completed.");
             }
-            *dispatched = true;
+            *handoff = Handoff::Uncertain;
             hold.space(free).await?;
             event = hold
                 .next(Duration::from_millis(
@@ -493,7 +512,7 @@ impl Attempt {
                 ))
                 .await?;
             if event == HoldEvent::NotCopied {
-                *dispatched = false;
+                *handoff = Handoff::BeforeCopy;
                 return Err("PostgreSQL did not make the copy.");
             }
             if event == HoldEvent::Copied {
@@ -503,6 +522,7 @@ impl Attempt {
         if event != HoldEvent::Copied {
             return Err(UNKNOWN);
         }
+        *handoff = Handoff::Copied;
         barrier("copied")?;
         let db = self.status(pg).await?;
         if db.live != self.live_oid || db.ready || db.schema != self.schema || db.failed.is_some() {
@@ -516,6 +536,7 @@ impl Attempt {
         say!("Database copied.");
         barrier("final")?;
         self.pins.set(&self.runtime.new, true)?;
+        *handoff = Handoff::Pinned;
         hold.release(READ).await?;
         barrier("pinned")
     }
