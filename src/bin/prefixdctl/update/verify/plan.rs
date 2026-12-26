@@ -279,11 +279,7 @@ pub(crate) fn credential_error(format: OutputFormat) -> ExitCode {
 }
 
 pub(super) fn target_version() -> &'static str {
-    if lab() {
-        "0.32.0"
-    } else {
-        env!("CARGO_PKG_VERSION")
-    }
+    env!("CARGO_PKG_VERSION")
 }
 
 pub(crate) fn lab() -> bool {

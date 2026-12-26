@@ -10,6 +10,19 @@ fn promoted(state: &Attempt, db: &Status) -> bool {
     Some(db.live) == state.copy_oid && db.failed == Some(state.live_oid) && db.copy.is_none()
 }
 
+fn remigrated(phase: Phase, swapped: bool, original: u32, current: u32) -> bool {
+    current > original && (swapped || phase == Phase::Restored)
+}
+
+#[test]
+fn only_a_retired_copy_forces_forward_after_another_migration() {
+    assert!(remigrated(Phase::Restored, false, 46, 47));
+    assert!(remigrated(Phase::Returning, true, 46, 47));
+    assert!(!remigrated(Phase::Restored, false, 46, 46));
+    assert!(!remigrated(Phase::Returning, false, 46, 47));
+    assert!(!remigrated(Phase::Final, false, 46, 47));
+}
+
 async fn stop_watch(watch: &mut Option<Hold>) {
     if let Some(mut hold) = watch.take()
         && !hold.try_wait().unwrap_or(true)
@@ -134,16 +147,34 @@ impl Attempt {
                 || db.failed.is_some()
                 || (self.copy_oid.is_some()
                     && db.copy != self.copy_oid
-                    && !matches!(self.phase, Phase::Ready | Phase::Restored)))
+                    && !matches!(
+                        self.phase,
+                        Phase::Ready | Phase::Restored | Phase::ForwardOnly
+                    )))
         {
             return Err(UNKNOWN);
         }
-        if db.ready || self.phase == Phase::Ready || (swapped && db.schema > self.schema) {
+        // Once a return retired the copy, it can no longer prove that it is
+        // safe to swap, even if the archive rename never ran.
+        if remigrated(self.phase, swapped, self.schema, db.schema) {
+            say!("The restored database was migrated again.");
+            match db.copy {
+                Some(oid) if Some(oid) == self.copy_oid => {
+                    say!("Unused copy kept as {}.", self.copy)
+                }
+                Some(_) => return Err(UNKNOWN),
+                None => say!("No unused copy remains."),
+            }
+            self.phase = Phase::ForwardOnly;
+        }
+        if db.ready || matches!(self.phase, Phase::Ready | Phase::ForwardOnly) {
             if back {
                 say!("No automatic rollback is possible. Continue with the new version.");
             }
             self.pins.set(&self.runtime.new, true)?;
-            self.phase = Phase::Ready;
+            if db.ready {
+                self.phase = Phase::Ready;
+            }
             journal::save(self)?;
             let mut watch = if db.ready {
                 None
@@ -349,10 +380,12 @@ impl Attempt {
                     return Err(reason);
                 }
             };
-            if db.ready || self.phase == Phase::Ready || promoted(self, &db) {
-                if !db.ready && promoted(self, &db) {
-                    self.runtime.stop_controller_quick().await?;
-                    say!("The restored database was migrated again. No unused copy remains.");
+            if db.ready
+                || matches!(self.phase, Phase::Ready | Phase::ForwardOnly)
+                || promoted(self, &db)
+            {
+                if !db.ready && (self.phase == Phase::ForwardOnly || promoted(self, &db)) {
+                    self.stop_target(pg).await?;
                 }
                 stop_watch(watch).await;
                 return Err(RETURNING);
@@ -420,13 +453,39 @@ impl Attempt {
         Ok(ExitCode::SUCCESS)
     }
 
+    async fn stop_target(&self, pg: &str) -> Result<()> {
+        let capture = async {
+            let ip = self.runtime.controller_ip().await?;
+            rollback::controller_sessions(pg, &ip).await
+        };
+        // Never hold up the stop for a failed probe. Without identities we
+        // cannot terminate anything; the migration and swap guards still apply.
+        let sessions = timeout(READ, capture).await.ok().and_then(Result::ok);
+        self.runtime.stop_controller_quick().await?;
+        if self
+            .runtime
+            .container(Role::Controller)
+            .await?
+            .is_some_and(|c| c.running || c.restarting)
+        {
+            return Err(CHANGED);
+        }
+        if sessions
+            .as_ref()
+            .is_some_and(|s| s.cluster != self.cluster || s.live != self.live_oid)
+        {
+            return Err(UNKNOWN);
+        }
+        rollback::drain_controller(pg, sessions.as_ref()).await
+    }
+
     async fn go_back(
         &mut self,
         pg: &str,
         helper: &str,
         watch: &mut Option<Hold>,
     ) -> Result<ExitCode> {
-        self.runtime.stop_controller_quick().await?;
+        self.stop_target(pg).await?;
         self.phase = Phase::Returning;
         journal::save(self).map_err(|_| "prefixd is stopped. Cannot save the return to the old version. Check free space and permissions before running back.")?;
         barrier("rollback")?;
@@ -438,7 +497,7 @@ impl Attempt {
             .await?
             .is_some_and(|c| c.running || c.restarting)
         {
-            self.runtime.stop_controller_quick().await?;
+            self.stop_target(pg).await?;
         }
         let db = self.status(pg).await?;
         if db.ready {
@@ -448,6 +507,9 @@ impl Attempt {
             self.launch(true).await?;
             self.wait_controller(pg, true, watch).await?;
             return self.finish(pg, helper, watch).await;
+        }
+        if db.migrating {
+            return Err("A migration is still running. Wait for it to finish before retrying.");
         }
         if db.live != self.live_oid
             || db.failed.is_some()
@@ -486,7 +548,9 @@ impl Attempt {
             // Save the no-swap decision before retiring the old copy.
             self.phase = Phase::Restored;
             journal::save(self)?;
+            barrier("restored")?;
             self.archive(pg, &db).await?;
+            barrier("archived")?;
         } else {
             return Err(UNKNOWN);
         }
@@ -525,10 +589,14 @@ impl Attempt {
     }
 
     async fn complete(&self) -> Result<()> {
-        if self.ingress {
-            self.runtime.ensure_ingress().await?;
+        journal::clear()?;
+        if self.ingress
+            && let Err(reason) = self.runtime.ensure_ingress().await
+        {
+            say!("Warning: {reason}");
+            say!("Check docker compose ps nginx and verify /v1/ready at your public address.");
         }
-        journal::clear()
+        Ok(())
     }
 
     async fn restored(&self, dashboard: Result<()>) -> Result<ExitCode> {

@@ -94,14 +94,8 @@ struct Journal {
     restore: String,
     copy: String,
     folder: String,
-    #[serde(default = "default_true")]
     restore_attempted: bool,
-    #[serde(default = "default_true")]
     copy_attempted: bool,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn valid_run(run: &str) -> bool {
@@ -451,6 +445,13 @@ async fn check_source(
         return Err(REHEARSAL_COLLISION);
     }
     Ok(())
+}
+
+pub(super) fn has_rehearsal(parent: &Path) -> Result<bool, &'static str> {
+    if !parent.is_dir() {
+        return Ok(false);
+    }
+    Ok(!journal_entries(parent)?.is_empty())
 }
 
 fn journal_entries(parent: &Path) -> Result<Vec<PathBuf>, &'static str> {

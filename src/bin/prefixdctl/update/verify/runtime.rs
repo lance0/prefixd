@@ -107,6 +107,30 @@ fn valid_reference(reference: &str) -> bool {
         && valid_digest(digest)
 }
 
+fn ingress_status(output: &[u8]) -> Option<u16> {
+    std::str::from_utf8(output)
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn controller_network_ip(output: &[u8], network: &str) -> Option<String> {
+    let networks: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(output).ok()?;
+    if networks.len() != 1 {
+        return None;
+    }
+    let (name, settings) = networks.iter().next()?;
+    if name != network {
+        return None;
+    }
+    let ip = settings["IPAddress"].as_str()?.trim();
+    ip.parse::<std::net::IpAddr>().ok()?;
+    Some(ip.to_owned())
+}
+
 impl Runtime {
     pub(super) fn derive(
         deployment: &Deployment,
@@ -280,6 +304,28 @@ impl Runtime {
         Ok(Some(info))
     }
 
+    pub(super) async fn controller_ip(&self) -> Result<String, &'static str> {
+        const UNAVAILABLE: &str =
+            "The controller container address could not be read; check Docker and retry.";
+        let Some(container) = self.container(Role::Controller).await? else {
+            return Err(UNAVAILABLE);
+        };
+        if !container.running || container.image_id != self.local_image_id(&self.new[0]).await? {
+            return Err(UNAVAILABLE);
+        }
+        let mut inspect = compose::docker();
+        inspect.args([
+            "inspect",
+            "--type",
+            "container",
+            "--format",
+            "{{json .NetworkSettings.Networks}}",
+            &container.id,
+        ]);
+        let output = capture(inspect).await.map_err(|_| UNAVAILABLE)?;
+        controller_network_ip(&output, &self.network).ok_or(UNAVAILABLE)
+    }
+
     pub(super) async fn container_matches(
         &self,
         role: Role,
@@ -448,39 +494,96 @@ impl Runtime {
     }
 
     pub(super) async fn ensure_ingress(&self) -> Result<(), &'static str> {
-        const FAILED: &str = "The API through nginx is unavailable. Check the nginx container and port 80 before retrying.";
+        const UNAVAILABLE: &str = "The API through nginx did not answer within 30 seconds.";
+        const UNVERIFIED: &str = "The HTTPS proxy answered, but the API through nginx could not be verified with certificate validation.";
         let id = match self.container(Role::Ingress).await? {
             Some(c) if c.running => c.id,
             _ => {
                 self.start_existing_or_create(&["nginx"])
                     .await
-                    .map_err(|_| FAILED)?;
-                self.container(Role::Ingress).await?.ok_or(FAILED)?.id
+                    .map_err(|_| UNAVAILABLE)?;
+                self.container(Role::Ingress).await?.ok_or(UNAVAILABLE)?.id
             }
         };
         // The bundled proxy caches the old controller address for ten seconds.
-        tokio::time::timeout(Duration::from_secs(30), async {
+        // Ask the HTTP listener; without following redirects, an HTTPS nginx
+        // answers 301 rather than failing on its certificate. Only a verified
+        // HTTPS response counts as API ready.
+        let mut redirected = false;
+        let mut verified = false;
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let mut cmd = compose::docker();
                 cmd.args([
                     "exec",
                     &id,
-                    "wget",
-                    "-q",
-                    "-T",
+                    "curl",
+                    "--silent",
+                    "--max-time",
                     "3",
-                    "-O",
+                    "--output",
                     "/dev/null",
+                    "--write-out",
+                    "%{http_code}",
                     "http://127.0.0.1/v1/ready",
                 ]);
-                if capture_with(cmd, PROBE_LIMIT, None).await.is_ok() {
-                    return;
+                let output = capture_with(cmd, PROBE_LIMIT, None).await.ok();
+                if let Some(output) = output.as_deref() {
+                    if ingress_status(output) == Some(200) {
+                        return Ok(());
+                    }
+                    if ingress_status(output) == Some(301) {
+                        redirected = true;
+                        match self.https_ingress(&id).await {
+                            Ok(Some(true)) => return Ok(()),
+                            Ok(Some(false)) => verified = true,
+                            Ok(None) => return Err(UNVERIFIED),
+                            Err(()) => (),
+                        }
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
         })
-        .await
-        .map_err(|_| FAILED)
+        .await;
+        match result {
+            Ok(out) => out,
+            Err(_) if redirected && !verified => Err(UNVERIFIED),
+            Err(_) => Err(UNAVAILABLE),
+        }
+    }
+
+    // Validate the HTTPS listener against the certificate nginx mounts. Only a
+    // loopback name matching that certificate can be checked; an unrelated
+    // public hostname cannot be inferred safely, so that case is unverified.
+    async fn https_ingress(&self, id: &str) -> Result<Option<bool>, ()> {
+        let mut cmd = compose::docker();
+        cmd.args([
+            "exec",
+            id,
+            "curl",
+            "--silent",
+            "--max-time",
+            "3",
+            "--output",
+            "/dev/null",
+            "--write-out",
+            "%{http_code}",
+            "--cacert",
+            "/etc/nginx/ssl/server.crt",
+            "--resolve",
+            "localhost:443:127.0.0.1",
+            "https://localhost/v1/ready",
+        ]);
+        match capture_with(cmd, PROBE_LIMIT, None).await {
+            Ok(output) => match ingress_status(&output) {
+                Some(200) => Ok(Some(true)),
+                Some(_) => Ok(Some(false)),
+                None => Err(()),
+            },
+            Err(CommandError::Exited(51 | 58 | 59 | 60 | 66 | 77 | 80 | 90 | 91 | 127)) => Ok(None),
+            Err(_) => Err(()),
+        }
     }
 
     async fn start_existing_or_create(&self, services: &[&str]) -> Result<(), CommandError> {
@@ -687,6 +790,30 @@ mod tests {
     fn runtime_json_has_secret(runtime: &Runtime) -> bool {
         let text = serde_json::to_string(runtime).unwrap();
         text.contains("PREFIXD_OIDC_SECRET")
+    }
+
+    #[test]
+    fn ingress_probe_reads_only_http_status() {
+        assert_eq!(ingress_status(b"200\n"), Some(200));
+        assert_eq!(ingress_status(b"301"), Some(301));
+        assert_eq!(ingress_status(b"502 Bad Gateway\n"), Some(502));
+        assert_eq!(ingress_status(b""), None);
+        assert_eq!(ingress_status(b"not-http"), None);
+    }
+
+    #[test]
+    fn controller_network_ip_requires_one_matching_valid_address() {
+        let one = br#"{"prefixd_default":{"IPAddress":"172.18.0.9"}}"#;
+        assert_eq!(
+            controller_network_ip(one, "prefixd_default").as_deref(),
+            Some("172.18.0.9")
+        );
+        assert_eq!(controller_network_ip(one, "other"), None);
+        let many =
+            br#"{"prefixd_default":{"IPAddress":"172.18.0.9"},"extra":{"IPAddress":"172.19.0.9"}}"#;
+        assert_eq!(controller_network_ip(many, "prefixd_default"), None);
+        let bad = br#"{"prefixd_default":{"IPAddress":"not-an-ip"}}"#;
+        assert_eq!(controller_network_ip(bad, "prefixd_default"), None);
     }
 
     #[test]

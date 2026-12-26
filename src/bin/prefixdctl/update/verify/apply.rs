@@ -43,6 +43,7 @@ enum Phase {
     Final,
     Returning,
     Restored,
+    ForwardOnly,
     Ready,
 }
 
@@ -52,6 +53,12 @@ enum Handoff {
     Uncertain,
     Copied,
     Pinned,
+}
+
+impl Handoff {
+    fn restart_original(&self, new_pins: bool) -> bool {
+        !new_pins && matches!(self, Self::BeforeCopy | Self::Copied)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -124,13 +131,17 @@ fn automated(plan: &Plan, confirmation: Option<&str>) -> bool {
     })
 }
 
+fn check_rules(plan: &Plan, leased: u64, unleased: u64) -> Result<()> {
+    if (plan.leased.ok_or(UNKNOWN)? == 0) != (leased == 0)
+        || (plan.unleased.ok_or(UNKNOWN)? == 0) != (unleased == 0)
+    {
+        return Err("The mix of leased and unleased rules changed. Run the upgrade check again.");
+    }
+    Ok(())
+}
+
 fn confirm(plan: &Plan, confirmation: Option<&str>, request: &HelperRequest) -> bool {
     let target = plan::target_version();
-    say!(
-        "Active rules: {} with a lease, {} without.",
-        plan.leased.unwrap_or_default(),
-        plan.unleased.unwrap_or_default()
-    );
     say!("For about a minute nobody can withdraw a rule or protect a new attack.");
     if let Some(lease) = &request.lease {
         say!(
@@ -251,7 +262,7 @@ async fn start(client: &crate::Client, confirmation: Option<&str>) -> Result<Exi
     // A stale scratch database itself fails inventory. Check the speaker before
     // cleaning it up, then assess the deployment again with a fresh inventory.
     if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty())
-        && PathBuf::from(home).join("prefixd-backup").is_dir()
+        && bridge::has_rehearsal(&PathBuf::from(home).join("prefixd-backup"))?
     {
         let mut probe = Plan::default();
         host::preview(client, &mut probe).await;
@@ -336,6 +347,9 @@ async fn start(client: &crate::Client, confirmation: Option<&str>) -> Result<Exi
                 latest_boot_ms: None,
             });
         }
+        let (leased, unleased) = database::current_rules(pg).await?;
+        say!("Active rules: {leased} with a lease, {unleased} without.");
+        check_rules(&plan, leased, unleased)?;
         if !confirm(&plan, confirmation, &request) {
             return Err("Confirmation not received.");
         }
@@ -357,14 +371,17 @@ async fn start(client: &crate::Client, confirmation: Option<&str>) -> Result<Exi
                 7
             }));
         }
+        check_rules(
+            &plan,
+            fresh.leased.ok_or(UNKNOWN)?,
+            fresh.unleased.ok_or(UNKNOWN)?,
+        )?;
         if current.postgres_id != *pg
             || current.controller_id != deployment.controller_id
             || fresh.from != plan.from
             || fresh.schema != plan.schema
             || fresh.database_owner != plan.database_owner
             || fresh.config_digest != plan.config_digest
-            || fresh.leased != plan.leased
-            || fresh.unleased != plan.unleased
             || fresh.speaker_version != plan.speaker_version
             || fresh.running_schema != plan.running_schema
             || fresh.running_owner != plan.running_owner
@@ -502,17 +519,19 @@ impl Attempt {
         if let Some(end) = self.latest {
             say!("Planned latest lease end: {end}.");
         }
-        self.runtime.stop_controller().await?;
-        barrier("stopped")?;
         let mut handoff = Handoff::BeforeCopy;
-        if let Err(reason) = self
-            .copy_and_pin(pg, helper, major, &mut hold, &mut handoff)
-            .await
-        {
+        let result = async {
+            self.runtime.stop_controller().await?;
+            barrier("stopped")?;
+            self.copy_and_pin(pg, helper, major, &mut hold, &mut handoff)
+                .await
+        }
+        .await;
+        if let Err(reason) = result {
             let _ = hold.close(READ).await;
-            if matches!(handoff, Handoff::Uncertain | Handoff::Pinned)
-                || matches!(self.pins.new_active(), Ok(true))
-            {
+            // A hand edit can make the file unrecognizable. Before publication
+            // start the admitted ID directly, never recreate it from that file.
+            if !handoff.restart_original(matches!(self.pins.new_active(), Ok(true))) {
                 return Err(reason);
             }
             say!("Upgrade stopped before handoff: {reason}");
@@ -521,7 +540,8 @@ impl Attempt {
                 .await;
         }
         let mut watch = if seconds == 0 {
-            hold.wait_exit(READ).await?;
+            // Positive release, not docker exec teardown, ends this handoff.
+            drop(hold);
             None
         } else {
             Some(hold)
@@ -543,54 +563,49 @@ impl Attempt {
             return Err(UNKNOWN);
         }
         let dir = bridge::data_directory(major).ok_or(UNKNOWN)?;
+        let HoldEvent::Space { required } = hold.next(READ).await? else {
+            return Err(UNKNOWN);
+        };
+        let free = timeout(Duration::from_secs(4), bridge::container_free(pg, dir))
+            .await
+            .map_err(|_| "Docker timed out measuring database space.")?
+            .ok_or("Cannot measure free space on the database volume.")?;
+        if free < required {
+            say!("Database volume: {free} bytes free, {required} required.");
+            return Err("Insufficient space for the database copy.");
+        }
+        barrier("space-checked")?;
+        hold.space(free).await?;
         let mut event = hold.next(READ).await?;
-        for attempt in 0..2 {
-            let HoldEvent::Space { required } = event else {
-                return Err(UNKNOWN);
-            };
-            // Leave a second of the helper's reply window after Compose stop.
-            // A slow Docker exec must not turn into an ambiguous copy.
-            let free = timeout(Duration::from_secs(4), bridge::container_free(pg, dir))
-                .await
-                .map_err(|_| "Docker timed out measuring database space.")?
-                .ok_or("Cannot measure free space on the database volume.")?;
-            if free < required || attempt > 0 {
-                say!("Database volume: {free} bytes free, {required} required.");
-            }
-            if attempt == 0 && free < required {
-                return Err("Insufficient space for the database copy.");
-            }
-            if attempt == 0 {
-                barrier("space-checked")?;
-            }
-            if hold.try_wait()? {
-                return Err("The helper stopped before the space check completed.");
-            }
+        if event == HoldEvent::CopyReady {
+            // A failed write may still have delivered permission.
             *handoff = Handoff::Uncertain;
-            hold.space(free).await?;
+            hold.copy().await?;
             event = hold
                 .next(Duration::from_millis(
                     2 * self.request.copy_ms.max(5000) + 15_000,
                 ))
                 .await?;
-            if event == HoldEvent::NotCopied {
+        }
+        match event {
+            HoldEvent::NotCopied => {
                 *handoff = Handoff::BeforeCopy;
+                if let Ok(Some(free)) =
+                    timeout(Duration::from_secs(4), bridge::container_free(pg, dir)).await
+                {
+                    say!("Database volume: {free} bytes free, {required} required.");
+                }
                 return Err("PostgreSQL did not make the copy.");
             }
-            if event == HoldEvent::UnfencedCopy {
+            HoldEvent::UnfencedCopy if *handoff == Handoff::Uncertain => {
                 *handoff = Handoff::Copied;
                 return Err(
                     "The database copy was confirmed only after the controller fence was lost.",
                 );
             }
-            if event == HoldEvent::Copied {
-                break;
-            }
+            HoldEvent::Copied if *handoff == Handoff::Uncertain => *handoff = Handoff::Copied,
+            _ => return Err(UNKNOWN),
         }
-        if event != HoldEvent::Copied {
-            return Err(UNKNOWN);
-        }
-        *handoff = Handoff::Copied;
         // The helper accepts release for ten seconds. Leave time for the
         // write, and recheck the deadline after the synchronous file sync.
         let until = Instant::now() + Duration::from_secs(8);
@@ -630,4 +645,28 @@ impl Attempt {
         hold.release(READ).await?;
         barrier("pinned")
     }
+}
+
+#[test]
+fn a_lost_stop_reply_or_definite_rejection_can_restart_but_a_lost_copy_reply_cannot() {
+    assert!(Handoff::BeforeCopy.restart_original(false));
+    assert!(!Handoff::Uncertain.restart_original(false));
+    assert!(Handoff::Copied.restart_original(false));
+    assert!(!Handoff::Copied.restart_original(true));
+    assert!(!Handoff::Pinned.restart_original(false));
+}
+
+#[test]
+fn changing_rule_counts_only_invalidates_a_change_of_class() {
+    let mut plan = Plan::default();
+    plan.leased = Some(2);
+    plan.unleased = Some(1);
+    assert!(check_rules(&plan, 1, 3).is_ok());
+    assert!(check_rules(&plan, 0, 1).is_err());
+    assert!(check_rules(&plan, 2, 0).is_err());
+    plan.leased = Some(0);
+    plan.unleased = Some(0);
+    assert!(check_rules(&plan, 1, 0).is_err());
+    assert!(check_rules(&plan, 0, 1).is_err());
+    assert!(check_rules(&plan, 0, 0).is_ok());
 }

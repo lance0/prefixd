@@ -303,3 +303,345 @@ fn names_are_strict_and_match_rollback_allowlist() {
         "prefixd_before_0_32_0_20261226_211530_ABCDEF12"
     ));
 }
+
+fn ready_state(schema: u32, rows: &[(&str, &str, &str)]) -> State {
+    State {
+        recovering: false,
+        schema,
+        ready_table: schema >= 46,
+        ready: rows
+            .iter()
+            .map(|(owner, version, ready_at)| ReadyRow {
+                owner: (*owner).to_owned(),
+                version: (*version).to_owned(),
+                ready_at: (*ready_at).to_owned(),
+            })
+            .collect(),
+        migrating: false,
+    }
+}
+
+#[test]
+fn old_ready_row_does_not_prove_the_new_version_was_ready() {
+    let target = super::super::plan::target_version();
+    let old = format!("{target}-old");
+    let old_row = ("prefixd.pop.owner", old.as_str(), "2026-12-26 10:00:00+00");
+    let live = ready_state(46, &[old_row]);
+    assert_eq!(ready_proof(&live, None), Ok(false));
+    let copy = ready_state(46, &[old_row]);
+    assert_eq!(ready_proof(&live, Some(&copy)), Ok(false));
+    // A return starts the old version again; it writes its own new ready_at.
+    let rewritten = ready_state(
+        46,
+        &[("prefixd.pop.owner", old.as_str(), "2026-12-26 10:05:00+00")],
+    );
+    assert_eq!(ready_proof(&rewritten, None), Ok(false));
+    assert_eq!(ready_proof(&rewritten, Some(&copy)), Ok(false));
+}
+
+#[test]
+fn target_ready_row_proves_ready_and_same_target_retry_does_not() {
+    let target = super::super::plan::target_version();
+    let old = format!("{target}-old");
+    let copy = ready_state(
+        46,
+        &[("prefixd.pop.owner", old.as_str(), "2026-12-26 10:00:00+00")],
+    );
+    let old_live = ready_state(
+        46,
+        &[("prefixd.pop.owner", old.as_str(), "2026-12-26 10:05:00+00")],
+    );
+    assert_eq!(ready_proof(&old_live, Some(&copy)), Ok(false));
+    let new_live = ready_state(
+        47,
+        &[("prefixd.pop.owner", target, "2026-12-26 10:06:00+00")],
+    );
+    assert_eq!(ready_proof(&new_live, Some(&copy)), Ok(true));
+    assert_eq!(ready_proof(&new_live, None), Ok(true));
+    // A row that was already in the copy is not evidence of a new ready.
+    let same = ready_state(
+        46,
+        &[("prefixd.pop.owner", target, "2026-12-26 10:00:00+00")],
+    );
+    assert_eq!(ready_proof(&same, Some(&same)), Ok(false));
+    let rewritten = ready_state(
+        46,
+        &[("prefixd.pop.owner", target, "2026-12-26 10:01:00+00")],
+    );
+    assert_eq!(ready_proof(&rewritten, Some(&same)), Ok(true));
+}
+
+#[test]
+fn newer_copy_schema_is_still_refused_before_ready() {
+    let target = super::super::plan::target_version();
+    let live = ready_state(
+        46,
+        &[("prefixd.pop.owner", target, "2026-12-26 10:00:00+00")],
+    );
+    let copy = ready_state(47, &[]);
+    assert_eq!(ready_proof(&live, Some(&copy)), Err(SCHEMA));
+}
+
+#[test]
+fn session_sql_and_identity_avoid_unrelated_clients_and_pid_reuse() {
+    let address = "172.18.0.5";
+    let sql = controller_sessions_sql(address);
+    assert!(sql.contains("usename = 'prefixd'"), "{sql}");
+    assert!(sql.contains("datname = 'prefixd'"), "{sql}");
+    assert!(sql.contains("client_addr = '172.18.0.5'::inet"), "{sql}");
+    assert!(sql.contains("backend_type = 'client backend'"), "{sql}");
+    assert!(!sql.contains("client client"), "{sql}");
+    assert!(
+        sql.contains("datid = (SELECT oid FROM pg_catalog.pg_database WHERE datname = 'prefixd')")
+    );
+    assert_eq!(
+        session_filter(address),
+        "usename = 'prefixd' AND datname = 'prefixd' AND datid = (SELECT oid FROM pg_catalog.pg_database WHERE datname = 'prefixd') AND client_addr = '172.18.0.5'::inet AND backend_type = 'client backend' AND pid <> pg_backend_pid()"
+    );
+    let first = ControllerSession {
+        pid: 42,
+        started: 1_700_000_000_000_001,
+    };
+    let second = ControllerSession {
+        pid: 43,
+        started: 1_700_000_000_000_002,
+    };
+    let reused_pid = ControllerSession {
+        pid: 42,
+        started: 1_700_000_000_000_099,
+    };
+    assert_eq!(
+        still_present(&[reused_pid, second], &[first, second]),
+        vec![second]
+    );
+    let terminate = terminate_sessions_sql(address, 7, &[first, second]);
+    assert!(
+        terminate.contains("pg_terminate_backend(pid)"),
+        "{terminate}"
+    );
+    assert!(
+        terminate.contains(
+            "pid = 42 AND (extract(epoch FROM backend_start) * 1000000)::bigint = 1700000000000001"
+        ),
+        "{terminate}"
+    );
+    assert!(
+        terminate.contains(
+            "pid = 43 AND (extract(epoch FROM backend_start) * 1000000)::bigint = 1700000000000002"
+        ),
+        "{terminate}"
+    );
+    assert!(terminate.contains("datid = 7::oid"), "{terminate}");
+    assert!(
+        terminate.contains("client_addr = '172.18.0.5'::inet"),
+        "{terminate}"
+    );
+    assert!(terminate.contains("usename = 'prefixd'"), "{terminate}");
+}
+
+#[test]
+fn captured_sessions_parse_strictly() {
+    let parsed = parse_controller_sessions(
+        r#"{"cluster":"123456","live":42,"sessions":[{"pid":10,"started":20}]}"#,
+    )
+    .unwrap();
+    assert_eq!(parsed.cluster, "123456");
+    assert_eq!(parsed.live, 42);
+    assert_eq!(
+        parsed.sessions,
+        vec![ControllerSession {
+            pid: 10,
+            started: 20
+        }]
+    );
+    assert_eq!(
+        parse_controller_sessions(r#"{"live":42,"sessions":[]}"#).unwrap_err(),
+        SERVER
+    );
+    assert_eq!(
+        parse_controller_sessions(r#"{"cluster":"abc","live":42,"sessions":[]}"#).unwrap_err(),
+        CLUSTER
+    );
+    assert_eq!(
+        parse_controller_sessions(r#"{"cluster":"123","live":0,"sessions":[]}"#).unwrap_err(),
+        SERVER
+    );
+    assert_eq!(
+        parse_controller_sessions(
+            r#"{"cluster":"123","live":42,"sessions":[{"pid":0,"started":20}]}"#
+        )
+        .unwrap_err(),
+        SERVER
+    );
+}
+
+#[tokio::test]
+async fn drain_rejects_bad_names_and_missing_snapshot_without_touching_database() {
+    assert_eq!(
+        controller_sessions("--bad", "172.18.0.5")
+            .await
+            .unwrap_err(),
+        UNSAFE_NAME
+    );
+    assert_eq!(
+        controller_sessions("prefixd-postgres-1", "not-an-address")
+            .await
+            .unwrap_err(),
+        UNSAFE_NAME
+    );
+    assert_eq!(
+        drain_controller("--bad", None).await.unwrap_err(),
+        UNSAFE_NAME
+    );
+    assert_eq!(drain_controller("prefixd-postgres-1", None).await, Ok(()));
+}
+
+#[tokio::test]
+async fn drain_ends_only_recorded_controller_clients() {
+    use sqlx::Connection;
+    use testcontainers::{ImageExt, runners::AsyncRunner};
+    use testcontainers_modules::postgres::Postgres;
+
+    let pg = timeout(
+        QUERY_LIMIT,
+        Postgres::default()
+            .with_user(ROLE)
+            .with_password(ROLE)
+            .with_db_name(LIVE)
+            .with_tag(
+                std::env::var("PREFIXD_TEST_POSTGRES_TAG").unwrap_or_else(|_| "16-alpine".into()),
+            )
+            .start(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let url = format!(
+        "postgres://prefixd:prefixd@{}:{}/prefixd",
+        pg.get_host().await.unwrap(),
+        pg.get_host_port_ipv4(5432).await.unwrap()
+    );
+    let mut controller = sqlx::PgConnection::connect(&url).await.unwrap();
+    let controller_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut controller)
+        .await
+        .unwrap();
+    let controller_task = tokio::spawn(async move {
+        let _ = sqlx::query("SELECT pg_sleep(60)")
+            .execute(&mut controller)
+            .await;
+    });
+    let mut address = String::new();
+    let until = Instant::now() + Duration::from_secs(10);
+    while address.is_empty() {
+        let out = run_psql(
+            pg.id(),
+            "postgres",
+            &format!(
+                "SELECT host(client_addr) FROM pg_catalog.pg_stat_activity \
+                 WHERE pid = {controller_pid} AND state = 'active' AND query LIKE 'SELECT pg_sleep%';"
+            ),
+            CHECK_LIMIT,
+        )
+        .await
+        .unwrap();
+        address = out.trim().to_owned();
+        if address.is_empty() {
+            assert!(
+                Instant::now() < until,
+                "controller session never became active"
+            );
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+    let captured = controller_sessions(pg.id(), &address).await.unwrap();
+    assert!(captured.sessions.iter().any(|s| s.pid == controller_pid));
+
+    // A second client with the same address starts after capture. It is not
+    // part of the stopped controller's snapshot and must survive the drain.
+    let mut unrelated_tcp = sqlx::PgConnection::connect(&url).await.unwrap();
+    let unrelated_tcp_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut unrelated_tcp)
+        .await
+        .unwrap();
+    let unrelated_tcp_task = tokio::spawn(async move {
+        let _ = sqlx::query("SELECT pg_sleep(60)")
+            .execute(&mut unrelated_tcp)
+            .await;
+    });
+    // A Unix-socket client is also unrelated, even with the same role/database.
+    let mut unrelated_unix = PgSession::open(pg.id(), LIVE).await.unwrap();
+    let unrelated_unix_pid = unrelated_unix.pid().await.unwrap();
+    unrelated_unix.send("SELECT pg_sleep(60);").await.unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let out = run_psql(
+            pg.id(),
+            "postgres",
+            &format!(
+                "SELECT count(*) FROM pg_catalog.pg_stat_activity \
+                 WHERE pid IN ({unrelated_tcp_pid}, {unrelated_unix_pid}) AND state = 'active';"
+            ),
+            CHECK_LIMIT,
+        )
+        .await
+        .unwrap();
+        if out.trim() == "2" {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "unrelated clients never became active"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    timeout(DRAIN_LIMIT, drain_controller(pg.id(), Some(&captured)))
+        .await
+        .unwrap()
+        .unwrap();
+    let controller_gone = run_psql(
+        pg.id(),
+        "postgres",
+        &format!("SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE pid = {controller_pid};"),
+        CHECK_LIMIT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(controller_gone.trim(), "0");
+    timeout(Duration::from_secs(5), controller_task)
+        .await
+        .unwrap()
+        .unwrap();
+    let unrelated = run_psql(
+        pg.id(),
+        "postgres",
+        &format!(
+            "SELECT count(*) FROM pg_catalog.pg_stat_activity \
+             WHERE pid IN ({unrelated_tcp_pid}, {unrelated_unix_pid});"
+        ),
+        CHECK_LIMIT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(unrelated.trim(), "2");
+    assert!(!unrelated_tcp_task.is_finished());
+    // A second drain of the same snapshot has nothing left to end.
+    timeout(DRAIN_LIMIT, drain_controller(pg.id(), Some(&captured)))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let _ = run_psql(
+        pg.id(),
+        "postgres",
+        &format!(
+            "SELECT pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity \
+             WHERE pid IN ({unrelated_tcp_pid}, {unrelated_unix_pid});"
+        ),
+        CHECK_LIMIT,
+    )
+    .await;
+    let _ = timeout(Duration::from_secs(5), unrelated_tcp_task).await;
+    let _ = unrelated_unix.close().await;
+}

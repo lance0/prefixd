@@ -1,6 +1,6 @@
 # ADR 051: Upgrade a Compose install with one command
 
-**Accepted, 2026-12-25. Amended 2026-12-26: recovery and lease timing.**
+**Accepted, 2026-12-25. Amended 2026-12-26: recovery, copy permission and lease timing.**
 
 ## Context
 
@@ -201,6 +201,9 @@ window closes before the rename, it restarts the original controller and
 archives the copy. The helper waits 80 seconds for the fence, longer than
 the host's 75-second stop limit. Host handshakes allow 25 seconds plus any
 lease sampling period; the speaker report allows 30 seconds.
+If the stop times out or loses its reply, close the helper and start the exact
+admitted container by ID with unchanged pins. No copy has been authorized.
+After a positive `released` without a lease, do not wait for the helper to exit.
 
 After interruption, `watch` can resume the hold on the way back without taking the
 fence or making a second copy. It checks the database binding, speaker generation and
@@ -224,6 +227,12 @@ state before the migration. PostgreSQL makes it completely or not at all, and re
 another session is connected; later connections wait. `FILE_COPY` writes almost no WAL; the
 default writes the whole database again and stopped PostgreSQL in every full-disk test.
 
+A space measurement is not permission to copy. Only after `copy ready` may the host
+send `copy`. Before that send, a failed helper cannot have started the statement.
+Restart the old controller then, or on a definite `not copied` reply, even if a
+diagnostic space measurement fails. Once permission may have reached the helper,
+a lost reply without conclusive read-back is unknown. Never start either version
+on that evidence. A recovering server or a name collision is also inconclusive.
 The copy name uses the target version with each punctuation character replaced by `_`.
 After the host measures free space, the fenced session repeats the database checks and
 size calculation immediately before creation. Only insufficient space, a full disk or
@@ -249,8 +258,9 @@ the copy is complete, and the old version's check passes.** The confirmation say
 version and the time into one row for its lease owner, and only then starts its background
 tasks and answers requests. Only lease renewal runs earlier. A standby writes the row when
 it takes the fence. If the write fails, a starting controller exits and a standby stays in
-standby and tries again. The row counts if it differs
-from the one in the copy. Migrations commit one by one, so a failed one can leave a schema
+standby and tries again. Only the target version's row counts, and only if it is
+not already in the copy. Starting the old controller again can change its own row;
+that is not evidence for the target. Migrations commit one by one, so a failed one can leave a schema
 between both versions. If the table is missing and the migration that creates it is not
 recorded, the new version was never ready. If that migration is recorded and the table is
 missing, or either cannot be read, the command does not go back. Before this row, a
@@ -269,9 +279,12 @@ session is progress; a restart is not. Without leased rules it is 60 seconds and
 ready row, so for it "ready" means that `/v1/ready` answers 200 from a container with the old
 image digest. The row only decides whether the command may go back.
 
-1. Keep the new pins. Stop the controller with 10 seconds of grace, then sync the
-   intent to go back, both database OIDs and the failed database name. Check readiness again
-   after it stops. If it became ready, restart the new version, never the old one.
+1. Keep the new pins. Before stopping the target, identify its PostgreSQL sessions by
+   controller container address, role, database, PID and backend start. Stop with 10 seconds
+   of grace and record the return intent, OIDs and failed database name. Give those sessions
+   five seconds to leave. End only exact matches on the same cluster and live database,
+   then wait up to five seconds for them to disappear. Never end an unidentified session.
+   Re-read schema and readiness. If the new version became ready, restart it, never the old one.
 2. If the old version knows every committed migration, keep the live data. No swap.
 3. Otherwise check for work accepted after the copy, under the same connection guard
    as the swap. Compare event, mitigation, withdrawal and audit counts, latest times
@@ -295,7 +308,10 @@ restore its dashboard too; a dashboard failure does not undo the return.
 
 On a rerun the OIDs distinguish an interrupted swap from a completed one. Never swap
 twice. If the promoted database has already been migrated by a plain `up`, continue
-forward without a copy. On failure name the tested backup and the manual restore guide.
+forward without a copy. The same applies if the return kept the original database
+and a plain `up` migrated it before the old pins were written. A copy already retired
+by that decision may be stale. Name it if still present; never swap it in.
+On failure name the tested backup and the manual restore guide.
 
 Try once. If both versions fail, stop all controllers, read the speaker and print the
 observed end or "unknown", then the next command. A late `apply` or `back` skips an
@@ -307,6 +323,9 @@ as a dead disk, also leads to the swap, and then the old version fails too.
 
 ### 6. Confirmation, state and reruns
 
+Refresh rule counts after rehearsal and show them at confirmation. A change between
+zero and nonzero in either class requires a new check. A different positive count does
+not change the plan. Recheck the last leased expiry and all other gates after confirmation.
 The operator types the version again. Automation passes `--confirm 0.32.0`; it is refused if
 rules are active or a `before` point exists. `--plan` downloads only the new controller
 image, for the configuration check, and stops before the rehearsal.
@@ -333,9 +352,10 @@ Exit codes: 0 done, 7 refused, 8 not verified, 1 failed and the old or new versi
 This table is for a command that was killed. **A reboot and `docker compose down` also stop
 the speaker: BGP sessions drop, and all rules are gone until a controller runs.** Data and
 the state file stay. After `down`, `apply` and `back` first start PostgreSQL and speaker.
-The command records whether nginx was running. Restore that ingress and check
-`/v1/ready` through it before clearing the journal; do not publish a new port on
-an installation that had no proxy. A failed database read at the startup limit
+The command records whether nginx was running. Once the controller and dashboard are
+settled, clear the journal before restoring and checking that proxy. A proxy failure
+warns with a next step, never reopens a finished upgrade or return. Do not publish a
+port on an installation that had no proxy. A failed database read at the startup limit
 stops the unconfirmed new controller without authorizing a swap. A recovery
 error during the copy leaves the outcome unknown and both controllers stopped.
 

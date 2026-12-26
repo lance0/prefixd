@@ -11,6 +11,8 @@ const DIR: &str = ".prefixd";
 const FILE: &str = ".prefixd/update.json";
 const DISK: &str = "Cannot sync upgrade state. Check free space and permissions.";
 const CHANGED: &str = ".env changed. Restore the deployment's original settings before retrying.";
+const METADATA: &str =
+    "Cannot keep the .env owner and mode; run the command as the .env owner or as root and retry.";
 type Result<T, E = &'static str> = std::result::Result<T, E>;
 
 pub(super) fn lock() -> Result<File> {
@@ -50,20 +52,60 @@ pub(super) fn load<T: DeserializeOwned>() -> Result<Option<T>> {
 
 pub(super) const TOO_LATE: &str = "The copy handoff took too long. Keeping the old pins.";
 
+#[cfg(unix)]
+fn preserve_metadata(path: &Path, file: &File) -> Result<()> {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let target = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => return Err(CHANGED),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(CHANGED),
+        Err(_) => return Err(DISK),
+    };
+    let temp = file.metadata().map_err(|_| DISK)?;
+    if temp.uid() != target.uid() || temp.gid() != target.gid() {
+        rustix::fs::fchown(
+            file.as_fd(),
+            Some(rustix::fs::Uid::from_raw(target.uid())),
+            Some(rustix::fs::Gid::from_raw(target.gid())),
+        )
+        .map_err(|_| METADATA)?;
+    }
+    let mode = target.mode() & 0o7777;
+    file.set_permissions(fs::Permissions::from_mode(mode))
+        .map_err(|_| METADATA)?;
+    let actual = file.metadata().map_err(|_| DISK)?;
+    if actual.uid() != target.uid()
+        || actual.gid() != target.gid()
+        || actual.mode() & 0o7777 != mode
+    {
+        return Err(METADATA);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn preserve_metadata(_path: &Path, _file: &File) -> Result<()> {
+    Ok(())
+}
+
 fn replace(
     path: &Path,
     bytes: &[u8],
     original: Option<&str>,
     deadline: Option<tokio::time::Instant>,
+    keep_metadata: bool,
 ) -> Result<()> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|_| DISK)?;
-    temp.write_all(bytes)
-        .and_then(|()| temp.as_file().sync_all())
-        .map_err(|_| DISK)?;
+    temp.write_all(bytes).map_err(|_| DISK)?;
+    if keep_metadata {
+        preserve_metadata(path, temp.as_file())?;
+    }
+    temp.as_file().sync_all().map_err(|_| DISK)?;
     if let Some(original) = original
         && environment()? != original
     {
@@ -82,6 +124,7 @@ pub(super) fn save(state: &impl Serialize) -> Result<()> {
         &serde_json::to_vec(state).map_err(|_| DISK)?,
         None,
         None,
+        false,
     )
 }
 
@@ -91,11 +134,26 @@ pub(super) fn clear() -> Result<()> {
         .map_err(|_| DISK)
 }
 
-fn environment() -> Result<String> {
-    if !fs::symlink_metadata(".env").is_ok_and(|m| m.is_file()) {
+fn environment_at(path: &Path) -> Result<String> {
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
         return Err(CHANGED);
     }
-    fs::read_to_string(".env").map_err(|_| CHANGED)
+    fs::read_to_string(path).map_err(|_| CHANGED)
+}
+
+fn environment() -> Result<String> {
+    environment_at(Path::new(".env"))
+}
+
+#[cfg(unix)]
+fn check_environment_metadata() -> Result<()> {
+    let temp = tempfile::NamedTempFile::new_in(".").map_err(|_| DISK)?;
+    preserve_metadata(Path::new(".env"), temp.as_file())
+}
+
+#[cfg(not(unix))]
+fn check_environment_metadata() -> Result<()> {
+    Ok(())
 }
 
 fn render(text: &str, images: &[String; 2]) -> Result<String> {
@@ -153,6 +211,7 @@ pub(super) struct Pins {
 impl Pins {
     pub fn capture(old: &[String; 2], new: &[String; 2]) -> Result<Self> {
         let text = environment()?;
+        check_environment_metadata()?;
         Ok(Self {
             original: digest(&text),
             old: digest(&render(&text, old)?),
@@ -196,7 +255,13 @@ impl Pins {
             return Err(CHANGED);
         }
         if next != text {
-            replace(Path::new(".env"), next.as_bytes(), Some(&text), deadline)?;
+            replace(
+                Path::new(".env"),
+                next.as_bytes(),
+                Some(&text),
+                deadline,
+                true,
+            )?;
         }
         Ok(())
     }
@@ -222,5 +287,56 @@ mod tests {
         assert!(!serde_json::to_string(&pins).unwrap().contains("seeded"));
         assert!(pins.classify(&next.replace("seeded", "changed")).is_err());
         assert!(render(&format!("{text}PREFIXD_IMAGE=x"), &refs).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_replacement_keeps_mode_and_owner() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".env");
+        fs::write(&path, "POSTGRES_PASSWORD=seeded\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let before = fs::symlink_metadata(&path).unwrap();
+        replace(&path, b"PREFIXD_IMAGE=new\n", None, None, true).unwrap();
+        let after = fs::symlink_metadata(&path).unwrap();
+        assert_eq!(after.mode() & 0o7777, 0o640);
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+        assert_eq!(fs::read(&path).unwrap(), b"PREFIXD_IMAGE=new\n");
+    }
+
+    #[test]
+    fn env_must_be_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::write(&real, "A=1\n").unwrap();
+        let link = dir.path().join(".env");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        #[cfg(not(unix))]
+        fs::copy(&real, &link).unwrap();
+        #[cfg(unix)]
+        assert!(environment_at(&link).is_err());
+        assert!(environment_at(&dir.path().join("missing")).is_err());
+        assert!(environment_at(dir.path()).is_err());
+        assert_eq!(environment_at(&real).unwrap(), "A=1\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_refuses_symlink_target_without_touching_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::write(&real, b"original").unwrap();
+        let link = dir.path().join(".env");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(replace(&link, b"replacement", None, None, true).is_err());
+        assert_eq!(fs::read(&real).unwrap(), b"original");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 }

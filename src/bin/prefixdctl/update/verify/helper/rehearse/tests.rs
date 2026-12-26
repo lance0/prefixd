@@ -67,6 +67,35 @@ fn journal_must_match_its_name_and_derived_names() {
 }
 
 #[test]
+fn journal_rejects_missing_attempt_fields_and_has_rehearsal_creates_nothing() {
+    let run = "0123456789abcdef0123456789abcdef";
+    let parent = tempfile::tempdir().unwrap();
+    let missing = parent.path().join("missing");
+    assert_eq!(has_rehearsal(&missing), Ok(false));
+    assert!(!missing.exists());
+    assert_eq!(has_rehearsal(parent.path()), Ok(false));
+    let journal = Journal {
+        run: run.into(),
+        cluster: "123456789".into(),
+        owner: "prefixd".into(),
+        restore: restore_name(run),
+        copy: copy_name(run),
+        folder: folder_name(run),
+        restore_attempted: false,
+        copy_attempted: false,
+    };
+    create_journal(parent.path(), &journal).unwrap();
+    assert_eq!(has_rehearsal(parent.path()), Ok(true));
+    let path = parent.path().join(journal_name(run));
+    let mut value = serde_json::to_value(&journal).unwrap();
+    let object = value.as_object_mut().unwrap();
+    object.remove("restore_attempted");
+    object.remove("copy_attempted");
+    fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    assert!(parse_journal(&path).is_none());
+}
+
+#[test]
 fn journal_update_records_attempts_and_refuses_symlinks() {
     let run = "0123456789abcdef0123456789abcdef";
     let parent = tempfile::tempdir().unwrap();

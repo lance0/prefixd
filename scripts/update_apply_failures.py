@@ -2,6 +2,8 @@
 """Live regression cases for lease and helper failures during update apply."""
 
 import functools
+import shutil
+import sys
 import time
 
 
@@ -97,8 +99,64 @@ def _helper_dies_before_finish(h, ctx, major):
         h.finish_retry(stack, before, seed)
 
 
+def _before_handoff(h, ctx, major, *, fault):
+    with h.Stack(ctx, major, fault) as stack:
+        seed = stack.seed()
+        before = h.base_before(stack, seed)
+        real = shutil.which("docker")
+        h.require(real, "docker missing")
+        marker = stack.logs / "fault"
+        wrapper = stack.logs / "docker"
+        wrapper.write_text(f"""#!{sys.executable}
+import os, subprocess, sys, time
+from pathlib import Path
+real, mode, marker = {real!r}, {fault!r}, Path({str(marker)!r})
+args = sys.argv[1:]
+if args[-4:] == ["stop", "-t", "65", "prefixd-rustbgpd"]:
+    subprocess.run([real, *args], check=True, timeout=72)
+    marker.write_text("stopped")
+    if mode == "stop-timeout":
+        time.sleep(90)
+    sys.exit(int(mode == "stop-lost-reply"))
+if "df" in args and marker.exists() and mode == "slow-copy-diagnostic":
+    if marker.read_text() == "measured":
+        marker.write_text("delayed")
+        time.sleep(10)
+    else:
+        marker.write_text("measured")
+os.execv(real, [real, *args])
+""")
+        wrapper.chmod(0o700)
+        copy = fault in ("before-create", "slow-copy-diagnostic")
+        run = h.ApplyRun(
+            stack,
+            [],
+            path_prefix=stack.logs,
+            extra_env={"PREFIXD_UPDATE_COPY_FAULT": "before-create"} if copy else {},
+        )
+        code = run.wait(timeout=300)
+        out = run.stdout + run.stderr
+        expected = "delayed" if fault == "slow-copy-diagnostic" else "stopped"
+        h.require(marker.is_file() and marker.read_text() == expected, f"missed {fault}: {out}")
+        h.require(code == 1, f"{fault} exited {code}: {out}")
+        if copy:
+            h.require("PostgreSQL did not make the copy" in out, out)
+        h.wait_old_running(stack, timeout=30)
+        h.require(
+            stack.container_snapshot("prefixd-rustbgpd")["id"] == before["controller"]["id"], out
+        )
+        h.require(stack.db_oids() == before["oids"] and h.pins_kind(stack, before) == "old", out)
+        h.require(not stack.state_path().exists(), out)
+        h.assert_no_secrets(stack, out, fault)
+        h.assert_active_rules_survive(stack, before, seed)
+
+
 def register(harness):
     cases = {
+        **{
+            name: functools.partial(_before_handoff, fault=name)
+            for name in ("before-create", "slow-copy-diagnostic", "stop-lost-reply", "stop-timeout")
+        },
         "pg-down-past-start-timeout": _pg_down_past_start_timeout,
         "helper-dies-before-finish": _helper_dies_before_finish,
     }

@@ -10,10 +10,11 @@ mod lease;
 #[path = "helper/rehearse.rs"]
 mod rehearse;
 
+use super::bridge::{HelperRequest, LeaseSpec, ObservedLease, ReportRequest, SpeakerReport};
 use clock::Deadline;
 use lease::Keeper;
 use prefixd::config::{BgpMode, OperationMode, Settings};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sqlx::{Connection, PgConnection, postgres::PgConnectOptions};
 use std::{
     io::{BufRead, Write},
@@ -26,7 +27,6 @@ use tokio::{
     sync::{Mutex, mpsc},
     time::{Instant, timeout},
 };
-use uuid::Uuid;
 
 // A controller can renew just after a repair lands, before its reply.
 pub(super) const MIN_LEASE: u32 = 20;
@@ -91,6 +91,10 @@ pub(crate) async fn cleanup_rehearsal(
     rehearse::cleanup(postgres, parent).await
 }
 
+pub(crate) fn has_rehearsal(parent: &std::path::Path) -> Result<bool, &'static str> {
+    rehearse::has_rehearsal(parent)
+}
+
 fn emit(line: impl std::fmt::Display) -> Result<()> {
     let mut out = std::io::stdout().lock();
     writeln!(out, "{line}")
@@ -98,63 +102,14 @@ fn emit(line: impl std::fmt::Display) -> Result<()> {
         .map_err(|_| "caller closed")
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    owner: String,
-    lease: Option<RequestLease>,
-    copy_ms: u64,
-    migration_ms: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RequestLease {
-    seconds: u32,
-    #[serde(default)]
-    incarnation: Option<u64>,
-    #[serde(default)]
-    sequence: Option<u64>,
-    #[serde(default)]
-    boot_id: Option<Uuid>,
-    #[serde(default)]
-    latest_boot_ms: Option<u64>,
-}
-
-impl RequestLease {
-    fn lease(&self) -> Result<lease::Lease> {
-        Ok(lease::Lease {
-            seconds: self.seconds,
-            incarnation: self.incarnation.ok_or(INPUT)?,
-            sequence: self.sequence.ok_or(INPUT)?,
-            boot_id: self.boot_id,
-            latest_boot_ms: self.latest_boot_ms,
-        })
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReportRequest {
-    owner: String,
-    #[serde(default)]
-    check_intent: bool,
-}
-
-#[derive(Serialize)]
-struct ReportLease {
-    incarnation: u64,
-    sequence: u64,
-    remaining_ms: u32,
-}
-
-#[derive(Serialize)]
-struct SpeakerReport {
-    lease: Option<ReportLease>,
-    boot_ms: u64,
-    leased_rules: u64,
-    unleased_rules: u64,
-    expired_rules: u64,
+fn lease_for(spec: &LeaseSpec) -> Result<lease::Lease> {
+    Ok(lease::Lease {
+        seconds: spec.seconds,
+        incarnation: spec.incarnation.ok_or(INPUT)?,
+        sequence: spec.sequence.ok_or(INPUT)?,
+        boot_id: spec.boot_id,
+        latest_boot_ms: spec.latest_boot_ms,
+    })
 }
 
 async fn report() -> Result<()> {
@@ -194,7 +149,7 @@ async fn report() -> Result<()> {
         .await
         .map_err(|_| SPEAKER)?
         .map_err(|_| SPEAKER)?
-        .map(|observation| ReportLease {
+        .map(|observation| ObservedLease {
             incarnation: observation.generation.incarnation,
             sequence: observation.generation.sequence,
             remaining_ms: observation.remaining_ms,
@@ -245,7 +200,7 @@ async fn run(command: Command) -> Result<()> {
         .await
         .map_err(|_| INPUT)?
         .ok_or(INPUT)?;
-    let request: Request = serde_json::from_str(&line).map_err(|_| INPUT)?;
+    let request: HelperRequest = serde_json::from_str(&line).map_err(|_| INPUT)?;
     let seconds = request.lease.as_ref().map(|l| l.seconds);
     let copy_time =
         lease::budget(request.copy_ms, request.migration_ms, seconds).inspect_err(|_| {
@@ -277,17 +232,7 @@ async fn run(command: Command) -> Result<()> {
     if matches!(command, Command::Prepare) {
         match &request.lease {
             Some(spec) => {
-                let observed = if spec.incarnation.is_some() && spec.sequence.is_some() {
-                    let lease = spec.lease()?;
-                    let keeper = Keeper {
-                        speaker: leases,
-                        owner: &request.owner,
-                        lease: &lease,
-                    };
-                    keeper.prepare().await?
-                } else {
-                    lease::discover(leases, &request.owner, spec.seconds).await?
-                };
+                let observed = lease::discover(leases, &request.owner, spec.seconds).await?;
                 emit("prepared")?;
                 return emit(format_args!(
                     "generation {} {} {}",
@@ -302,11 +247,7 @@ async fn run(command: Command) -> Result<()> {
             }
         }
     }
-    let lease = request
-        .lease
-        .as_ref()
-        .map(RequestLease::lease)
-        .transpose()?;
+    let lease = request.lease.as_ref().map(lease_for).transpose()?;
     let keeper = lease.as_ref().map(|lease| Keeper {
         speaker: leases,
         owner: &request.owner,
@@ -333,6 +274,7 @@ async fn run(command: Command) -> Result<()> {
         leased: keeper.is_some(),
         copy_time,
         pending: None,
+        dispatched: false,
     };
     let result = tokio::select! {
         biased;
@@ -341,10 +283,15 @@ async fn run(command: Command) -> Result<()> {
     };
     // Dropping the copy future on EOF or a failed lease watch closes the
     // socket too. Resolve a dispatched statement even on those paths.
-    if let Some(attempt) = plan.pending {
+    if let Some(attempt) = plan.pending.take() {
         return attempt
-            .resolve(result.err().unwrap_or("copy interrupted"), &mut lines)
+            .resolve(result.err().unwrap_or("copy interrupted"))
             .await;
+    }
+    if result.is_err()
+        && let Some(line) = plan.undispatched_error()
+    {
+        let _ = emit(line);
     }
     result
 }
@@ -431,6 +378,13 @@ struct CopyPlan<'a> {
     leased: bool,
     copy_time: Duration,
     pending: Option<copy::Attempt>,
+    dispatched: bool,
+}
+
+impl CopyPlan<'_> {
+    fn undispatched_error(&self) -> Option<&'static str> {
+        (!self.dispatched && self.pending.is_none()).then_some("not copied")
+    }
 }
 
 async fn resume(
@@ -758,6 +712,16 @@ async fn release_input<T>(wait: impl Future<Output = Result<T>>) -> Result<T> {
         .map_err(|_| "release timed out")?
 }
 
+async fn copy_permission(lines: &mut Lines) -> Result<()> {
+    let until = Instant::now() + lease::READ;
+    match tokio::time::timeout_at(until, lines.recv()).await {
+        Ok(Some(line)) if line == "copy" => Ok(()),
+        Ok(None) => Err(EARLY),
+        Ok(Some(_)) => Err(EARLY),
+        Err(_) => Err("copy permission timed out"),
+    }
+}
+
 async fn copy_and_wait(
     session: &mut PgConnection,
     options: &PgConnectOptions,
@@ -769,8 +733,8 @@ async fn copy_and_wait(
 ) -> Result<bool> {
     // The fence can pass before `compose stop` returns to the host.
     let free = wait_with_ping(session, space(lines, required, stop_until)).await??;
-    before_input(lines, async {
-        let (attempt, copy_time) = timeout(lease::READ, async {
+    let needed = before_input(lines, async {
+        timeout(lease::READ, async {
             // A writer outside the controller fence could have disconnected
             // while the host was checking the volume.
             let needed =
@@ -779,21 +743,34 @@ async fn copy_and_wait(
                 eprintln!("{free} bytes free, {needed} bytes needed");
                 return Err("insufficient space for the database copy");
             }
-            let copy_time = copy::bounded(plan.copy_time, limit.left()?)?;
-            let attempt =
-                copy::Attempt::prepare(session, options.clone(), copy_time, free, needed).await?;
-            Ok((attempt, copy_time))
+            Ok(needed)
         })
         .await
-        .map_err(|_| "database recheck timed out")??;
-        plan.pending
-            .insert(attempt)
-            .execute(session, copy_time)
-            .await?;
-        plan.pending = None;
-        Ok(())
+        .map_err(|_| "database recheck timed out")?
     })
     .await?;
+    emit("copy ready")?;
+    wait_with_ping(session, copy_permission(lines)).await??;
+    #[cfg(all(debug_assertions, feature = "test-utils"))]
+    if std::env::var("PREFIXD_UPDATE_COPY_FAULT").as_deref() == Ok("before-create") {
+        return Err("database copy failed before dispatch");
+    }
+    let copy_time = copy::bounded(plan.copy_time, limit.left()?)?;
+    let attempt = timeout(
+        lease::READ,
+        copy::Attempt::prepare(session, options.clone(), copy_time, free, needed),
+    )
+    .await
+    .map_err(|_| "database copy preparation timed out")??;
+    plan.dispatched = true;
+    plan.pending = Some(attempt);
+    let outcome = before_input(lines, async {
+        let attempt = plan.pending.as_mut().ok_or(INPUT)?;
+        attempt.execute(session, copy_time).await
+    })
+    .await;
+    outcome?;
+    plan.pending = None;
     emit("copied")?;
     let wait = wait_with_ping(session, lines.recv());
     let line = release_input(wait).await?;
@@ -807,6 +784,7 @@ async fn copy_and_wait(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
 
     #[tokio::test(start_paused = true)]
     async fn space_reply_accounts_for_the_outstanding_stop_only_once() {
@@ -858,5 +836,45 @@ mod tests {
         assert!(!same_backend(true, Some(41), 42));
         assert!(!same_backend(true, None, 42));
         assert!(!same_backend(false, Some(42), 42));
+    }
+
+    #[test]
+    fn undispatched_copy_failure_reports_not_copied() {
+        let mut plan = CopyPlan {
+            owner: "owner",
+            pop: "pop",
+            leased: false,
+            copy_time: Duration::ZERO,
+            pending: None,
+            dispatched: false,
+        };
+        // A failure before dispatch is a known negative result; after dispatch
+        // the outcome belongs to resolve and must never become "not copied".
+        assert_eq!(plan.undispatched_error(), Some("not copied"));
+        plan.dispatched = true;
+        assert_eq!(plan.undispatched_error(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn copy_permission_requires_explicit_copy() {
+        let (tx, mut lines) = mpsc::channel(1);
+        tx.send("release".into()).await.unwrap();
+        assert_eq!(copy_permission(&mut lines).await, Err(EARLY));
+
+        let (tx, mut lines) = mpsc::channel(1);
+        drop(tx);
+        assert_eq!(copy_permission(&mut lines).await, Err(EARLY));
+
+        let (tx, mut lines) = mpsc::channel(1);
+        tx.send("copy".into()).await.unwrap();
+        assert_eq!(copy_permission(&mut lines).await, Ok(()));
+
+        let (_tx, mut lines) = mpsc::channel(1);
+        let started = Instant::now();
+        assert_eq!(
+            copy_permission(&mut lines).await,
+            Err("copy permission timed out")
+        );
+        assert_eq!(started.elapsed(), lease::READ);
     }
 }

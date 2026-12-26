@@ -15,6 +15,10 @@ Run:
       --pctl target/debug/prefixdctl \
       --controller-image prefixd:apply-lab \
       --dashboard-image prefixd-dashboard:apply-lab
+For the 0.32.0 -> 0.33.0 next-* cases, build the isolated target with
+`python3 scripts/update_apply_next.py build --tree . --out <dir> --controller-base
+<controller-image> --dashboard-base <dashboard-image>` and pass
+`--next-pctl <dir>/prefixdctl`.
 Use --case happy --postgres 16 for the smallest real upgrade.
 """
 
@@ -31,6 +35,7 @@ import secrets
 import select
 import shutil
 import signal
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -46,6 +51,7 @@ from types import SimpleNamespace
 import update_apply_cases
 import update_apply_copy
 import update_apply_failures
+import update_apply_next
 from upgrade_lab import boot_ms, clean_env, docker, require, run, wait_for
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -113,6 +119,74 @@ OLD_DASHBOARD = (
     PUBLISHED_SOURCE["images"]["dashboard"]["repository"]
     + "@"
     + PUBLISHED_SOURCE["images"]["dashboard"]["index_digest"]
+)
+
+# Published v0.32.0 source manifest. Digests and commit are read from the
+# locally verified published images; artifacts are not fetched by the lab.
+NEXT_SOURCE = "0.32.0"
+NEXT_TARGET = "0.33.0"
+NEXT_SOURCE_SCHEMA = 46
+NEXT_TARGET_SCHEMA = 47
+NEXT_COPY = "prefixd_before_0_33_0"
+PUBLISHED_SOURCE_032 = {
+    "schema": "prefixd.release-manifest/v1",
+    "release": {
+        "repository": "lance0/prefixd",
+        "version": NEXT_SOURCE,
+        "tag": f"v{NEXT_SOURCE}",
+        "commit": "44b079cc794f485840aa2f957a5da7f546c248f3",
+        "channel": "stable",
+    },
+    "signing": {
+        "kind": "sigstore-keyless",
+        "issuer": "https://token.actions.githubusercontent.com",
+        "repository": "lance0/prefixd",
+        "workflow": ".github/workflows/release.yml",
+    },
+    "images": {
+        "controller": {
+            "repository": "ghcr.io/lance0/prefixd",
+            "index_digest": "sha256:13880a0a9fe95a6686139cdd3a73178d350d1947776e981fcf7bc85e1bc1d93c",
+        },
+        "dashboard": {
+            "repository": "ghcr.io/lance0/prefixd-dashboard",
+            "index_digest": "sha256:3a853b1038fc2e2fa6e7de6b8e9c91a70f9e576782a3194557129d5d476bf293",
+        },
+    },
+    "platforms": ["linux/amd64", "linux/arm64"],
+    "artifacts": {
+        "prefixd-linux-amd64.tar.gz": "sha256:c982e06f77add5e639af36863ebd921fa8ab43acaaca7bdf29354380751c38ac",
+        "prefixd-linux-arm64.tar.gz": "sha256:84da9b24b81f07113aad58897c98f5a1e8094b1fa6bd5a53388dfa4409d4dcf6",
+        "prefixd-sbom.cdx.json": "sha256:0646d5b0b7093e144267671eccbb79651e71de4f47ac2ac423a0a00e61ddc4c6",
+    },
+    "speaker": {
+        "rustbgpd": {
+            "minimum_version": "0.88.0",
+            "qualified_versions": ["0.88.0", "0.90.0", "0.90.2"],
+        }
+    },
+    "upgrades": [
+        {
+            "from": "0.31.1",
+            "guide": "https://github.com/lance0/prefixd/blob/v0.32.0/docs/how-to/upgrading.md#v0311--0320",
+            "migration": {"kind": "one_way", "schema_before": 39, "schema_after": 46},
+        },
+        {
+            "from": "0.31.0",
+            "guide": "https://github.com/lance0/prefixd/blob/v0.32.0/docs/how-to/upgrading.md#v0310--0320",
+            "migration": {"kind": "one_way", "schema_before": 28, "schema_after": 46},
+        },
+    ],
+}
+NEXT_OLD_CONTROLLER = (
+    PUBLISHED_SOURCE_032["images"]["controller"]["repository"]
+    + "@"
+    + PUBLISHED_SOURCE_032["images"]["controller"]["index_digest"]
+)
+NEXT_OLD_DASHBOARD = (
+    PUBLISHED_SOURCE_032["images"]["dashboard"]["repository"]
+    + "@"
+    + PUBLISHED_SOURCE_032["images"]["dashboard"]["index_digest"]
 )
 
 FIXED_NAMES = [
@@ -311,14 +385,27 @@ class Registry:
 
 
 class Lab:
-    def __init__(self, root, registry, commit, controller_tag, dashboard_tag):
+    def __init__(
+        self,
+        root,
+        registry,
+        commit,
+        controller_tag,
+        dashboard_tag,
+        next_controller_tag=None,
+        next_dashboard_tag=None,
+    ):
         self.root = root
         self.dir = root / "manifests"
         self.dir.mkdir(mode=0o700, parents=True)
+        self.next_dir = root / "next-manifests"
+        self.next_dir.mkdir(mode=0o700, parents=True)
         self.registry = registry
         self.commit = commit
         self.controller_tag = controller_tag
         self.dashboard_tag = dashboard_tag
+        self.next_controller_tag = next_controller_tag
+        self.next_dashboard_tag = next_dashboard_tag
         self.reached = self.dir / "reached"
 
     def build(self):
@@ -332,6 +419,56 @@ class Lab:
         self.dashboard_ref = f"{self.registry.authority}/prefixd-dashboard@{dashboard_digest}"
         self.controller_digest = controller_digest
         self.dashboard_digest = dashboard_digest
+        if self.next_controller_tag:
+            next_controller_digest = self.registry.push(
+                self.next_controller_tag, "prefixd", f"apply-lab-next-{self.registry.run_id}"
+            )
+            next_dashboard_digest = self.registry.push(
+                self.next_dashboard_tag,
+                "prefixd-dashboard",
+                f"apply-lab-next-{self.registry.run_id}",
+            )
+            self.next_controller_ref = f"{self.registry.authority}/prefixd@{next_controller_digest}"
+            self.next_dashboard_ref = (
+                f"{self.registry.authority}/prefixd-dashboard@{next_dashboard_digest}"
+            )
+            next_source = copy.deepcopy(PUBLISHED_SOURCE_032)
+            (self.next_dir / f"v{NEXT_SOURCE}.json").write_text(
+                json.dumps(next_source, indent=2) + "\n"
+            )
+            next_target = copy.deepcopy(PUBLISHED_SOURCE_032)
+            next_target["release"]["version"] = NEXT_TARGET
+            next_target["release"]["tag"] = f"v{NEXT_TARGET}"
+            next_target["release"]["commit"] = self.commit
+            next_target["images"]["controller"]["index_digest"] = next_controller_digest
+            next_target["images"]["dashboard"]["index_digest"] = next_dashboard_digest
+            next_target["speaker"]["rustbgpd"]["qualified_versions"] = [
+                "0.88.0",
+                "0.90.0",
+                "0.90.2",
+            ]
+            next_target["upgrades"] = [
+                {
+                    "from": NEXT_SOURCE,
+                    "guide": f"https://github.com/lance0/prefixd/blob/v{NEXT_TARGET}/docs/how-to/upgrading.md#v0320--0330",
+                    "migration": {
+                        "kind": "one_way",
+                        "schema_before": NEXT_SOURCE_SCHEMA,
+                        "schema_after": NEXT_TARGET_SCHEMA,
+                    },
+                }
+            ]
+            (self.next_dir / f"v{NEXT_TARGET}.json").write_text(
+                json.dumps(next_target, indent=2) + "\n"
+            )
+            self.next_old_controller_id = image_id(NEXT_OLD_CONTROLLER)
+            self.next_old_dashboard_id = image_id(NEXT_OLD_DASHBOARD)
+            self.next_controller_id = image_id(self.next_controller_ref)
+            self.next_dashboard_id = image_id(self.next_dashboard_ref)
+            require(self.next_old_controller_id, "published v0.32.0 controller image is not local")
+            require(self.next_old_dashboard_id, "published v0.32.0 dashboard image is not local")
+            require(self.next_controller_id, "pushed next controller image is not local")
+            require(self.next_dashboard_id, "pushed next dashboard image is not local")
         source = copy.deepcopy(PUBLISHED_SOURCE)
         (self.dir / "v0.31.1.json").write_text(json.dumps(source, indent=2) + "\n")
         target = copy.deepcopy(PUBLISHED_SOURCE)
@@ -358,17 +495,22 @@ class Lab:
         require(self.new_controller_id, "pushed branch controller image is not local")
         require(self.new_dashboard_id, "pushed branch dashboard image is not local")
 
-    def env(self, barrier=None):
+    def env(self, barrier=None, next_lab=False):
         env = clean_env()
-        env["PREFIXD_UPDATE_LAB"] = str(self.dir)
+        env["PREFIXD_UPDATE_LAB"] = str(self.next_dir if next_lab else self.dir)
         env["PREFIXD_UPDATE_REGISTRY"] = self.registry.authority
         if barrier:
             env["PREFIXD_UPDATE_BARRIER"] = barrier
         return env
 
+    def reached_path(self):
+        next_lab = getattr(getattr(self, "current", None), "next_lab", False)
+        return (self.next_dir if next_lab else self.dir) / "reached"
+
     def clear_reached(self):
-        with contextlib.suppress(FileNotFoundError):
-            self.reached.unlink()
+        for path in (self.dir / "reached", self.next_dir / "reached"):
+            with contextlib.suppress(FileNotFoundError):
+                path.unlink()
 
     def wait_reached(self, step, timeout=90):
         def check():
@@ -378,7 +520,7 @@ class Lab:
                     f"exited {code} before {step}: {self.current.stdout} {self.current.stderr}"
                 )
             try:
-                text = self.reached.read_text().strip()
+                text = self.reached_path().read_text().strip()
             except OSError:
                 return False
             return text == step
@@ -386,11 +528,12 @@ class Lab:
         wait_for(f"barrier {step}", check, timeout=timeout, interval=0.02)
 
     def release(self, step):
+        path = self.reached_path()
         require(
-            self.reached.is_file() and self.reached.read_text().strip() == step,
+            path.is_file() and path.read_text().strip() == step,
             f"barrier {step} is not reached",
         )
-        self.reached.unlink()
+        path.unlink()
 
 
 # --------------------------------------------------------------------------
@@ -409,8 +552,9 @@ class Sample:
 
 
 class Sampler:
-    def __init__(self, stack, out_dir):
+    def __init__(self, stack, out_dir, *, binary=None):
         self.stack = stack
+        self.binary = binary or stack.ctx.sampler
         self.out_dir = out_dir
         self.out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.out_dir.chmod(0o777)
@@ -437,7 +581,7 @@ class Sampler:
             "-v",
             f"{volume}:/run/rustbgpd:ro",
             "-v",
-            f"{stack.ctx.sampler}:/update_sampler:ro",
+            f"{self.binary}:/update_sampler:ro",
             "-v",
             f"{self.out_dir}:/out",
             stack.controller_image_ref(),
@@ -537,8 +681,33 @@ class ContainerMonitor(threading.Thread):
 
 
 class Stack:
-    def __init__(self, ctx, major, case, *, tmpfs_mb=None, source=SOURCE):
-        self.source = source
+    def __init__(
+        self,
+        ctx,
+        major,
+        case,
+        *,
+        tmpfs_mb=None,
+        source=SOURCE,
+        next_lab=False,
+        https=False,
+        nginx=None,
+    ):
+        self.next_lab = next_lab
+        if next_lab:
+            self.source = NEXT_SOURCE
+            self.target = NEXT_TARGET
+            self.source_schema = NEXT_SOURCE_SCHEMA
+            self.target_schema = NEXT_TARGET_SCHEMA
+            self.copy = NEXT_COPY
+        else:
+            self.source = source
+            self.target = TARGET
+            self.source_schema = 39
+            self.target_schema = 46
+            self.copy = COPY
+        self.https = https
+        self.ca_cert = None
         self.ctx = ctx
         self.major = major
         self.case = case
@@ -556,6 +725,95 @@ class Stack:
         self.project_name = f"prefixd-ua-{self.run_id}-{case}-p{major}"
         self.controller_ip = None
         self.dashboard_ip = None
+        self.use_nginx = (
+            nginx
+            if nginx is not None
+            else (
+                case == "happy"
+                or case.startswith(("kill-", "up-", "env-", "reboot-", "copy-", "next-"))
+            )
+        )
+
+    def old_controller_id(self):
+        lab = self.ctx.lab
+        return lab.next_old_controller_id if self.next_lab else lab.old_controller_id
+
+    def old_dashboard_id(self):
+        lab = self.ctx.lab
+        return lab.next_old_dashboard_id if self.next_lab else lab.old_dashboard_id
+
+    def new_controller_id(self):
+        lab = self.ctx.lab
+        return lab.next_controller_id if self.next_lab else lab.new_controller_id
+
+    def new_dashboard_id(self):
+        lab = self.ctx.lab
+        return lab.next_dashboard_id if self.next_lab else lab.new_dashboard_id
+
+    def new_image_refs(self):
+        lab = self.ctx.lab
+        if self.next_lab:
+            return [lab.next_controller_ref, lab.next_dashboard_ref]
+        return [lab.controller_ref, lab.dashboard_ref]
+
+    def ingress_context(self):
+        require(self.https and self.ca_cert, "HTTPS ingress is not configured")
+        return ssl.create_default_context(cafile=str(self.ca_cert))
+
+    def ingress_get(self, path="/v1/ready", timeout=5):
+        if self.https:
+            request = urllib.request.Request(self.ingress + path)
+            with urllib.request.urlopen(
+                request, timeout=timeout, context=self.ingress_context()
+            ) as response:
+                return response.status, response.read().decode("utf-8", "replace")
+        return http_get(self.ingress + path, timeout=timeout)
+
+    def write_https_cert(self, ip):
+        tls = self.project / ".prefixd" / "tls"
+        tls.mkdir(mode=0o700, parents=True, exist_ok=True)
+        key, cert = tls / "server.key", tls / "server.crt"
+        run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:P-256",
+                "-nodes",
+                "-keyout",
+                str(key),
+                "-out",
+                str(cert),
+                "-days",
+                "2",
+                "-sha256",
+                "-subj",
+                "/CN=prefixd-lab",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+                "-addext",
+                "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign",
+                "-addext",
+                "extendedKeyUsage=serverAuth",
+                "-addext",
+                f"subjectAltName=IP:{ip},IP:127.0.0.1,DNS:localhost",
+            ],
+            timeout=30,
+        )
+        key.chmod(0o600)
+        self.ca_cert = cert
+
+    def controller_image_ref(self):
+        lab = self.ctx.lab
+        return lab.next_controller_ref if self.next_lab else lab.controller_ref
+
+    def sampler_binary(self):
+        if self.next_lab:
+            return self.ctx.next_sampler
+        return self.ctx.sampler
 
     @property
     def api_base(self):
@@ -602,9 +860,6 @@ class Stack:
         require(self.config is not None, "Compose config not rendered")
         entry = self.config["volumes"][key]
         return entry.get("name") or f"{self.config['name']}_{key}"
-
-    def controller_image_ref(self):
-        return self.ctx.lab.controller_ref
 
     def service_container(self, service):
         ids = docker(
@@ -741,6 +996,9 @@ class Stack:
         self.secrets.add(password)
 
         def source_image(role):
+            if self.next_lab:
+                image = PUBLISHED_SOURCE_032["images"][role]
+                return f"{image['repository']}@{image['index_digest']}"
             image = PUBLISHED_SOURCE["images"][role]
             if self.source != SOURCE:
                 return f"{image['repository']}:{self.source}"
@@ -749,7 +1007,8 @@ class Stack:
         env_text = (
             "# operator deployment notes: keep this comment and order\n"
             "COMPOSE_PROFILES=rustbgpd\n"
-            f"PREFIXD_POSTGRES_MAJOR={self.major}\n"
+            + ("COMPOSE_FILE=docker-compose.yml:docker-compose.https.yml\n" if self.https else "")
+            + f"PREFIXD_POSTGRES_MAJOR={self.major}\n"
             f"POSTGRES_PASSWORD={password}\n"
             "# speaker on the qualified 0.90.2 build\n"
             f"PREFIXD_RUSTBGPD_IMAGE={RUSTBGPD}\n"
@@ -801,16 +1060,26 @@ class Stack:
         self.compose("up", "-d", "--wait", "--no-build", *self.core_services(), timeout=360)
         # A new container can have a different address during a single
         # invocation. Use the shipped proxy as the stable operator endpoint.
-        if self.case == "happy" or self.case.startswith(
-            ("kill-", "up-", "env-", "reboot-", "copy-")
-        ):
+        if self.use_nginx:
+            if self.https:
+                self.write_https_cert("127.0.0.1")
             self.compose("run", "-d", "--no-deps", "nginx", timeout=60)
             if self.case == "happy":
                 for service in ("prometheus", "grafana"):
                     self.compose("run", "-d", "--no-deps", service, timeout=60)
-            self.ingress = "http://" + self.container_ip("nginx")
+            ip = self.container_ip("nginx")
+            if self.https:
+                self.write_https_cert(ip)
+                nginx = self.service_container("nginx")
+                require(nginx is not None, "nginx container missing")
+                docker("restart", nginx["Id"], timeout=30)
+                self.ingress = "https://" + ip
+            else:
+                self.ingress = "http://" + ip
             wait_for(
-                "nginx ready", lambda: http_get(self.ingress + "/v1/ready")[0] == 200, timeout=30
+                "nginx ready",
+                lambda: self.ingress_get("/v1/ready", timeout=5)[0] == 200,
+                timeout=30,
             )
         self.owned_ids = [item["Id"] for item in self.containers().values()]
         self.log_ids("core")
@@ -859,7 +1128,7 @@ class Stack:
         for path in (self.project / ".prefixd").glob("*.token"):
             self.secrets.add(path.read_text().strip())
         require(self.cli_token_path().is_file(), "bootstrap did not write cli.token")
-        self.sampler = Sampler(self, self.logs / "sampler")
+        self.sampler = Sampler(self, self.logs / "sampler", binary=self.sampler_binary())
         self.sampler.start()
         self.log_ids("after setup")
         self.note("setup complete")
@@ -1430,25 +1699,29 @@ class ApplyRun:
         api_override=None,
     ):
         self.stack = stack
+        self.next_lab = stack.next_lab
         self.barrier = barrier
-        self.answers = list(answers) if answers is not None else ["0.32.0\n"] * 4
+        self.answers = list(answers) if answers is not None else [stack.target + "\n"] * 4
         self.answered = 0
         self.out_parts = []
         self.err_parts = []
         self.lock = threading.Lock()
         ctx = stack.ctx
-        env = ctx.lab.env(barrier=barrier)
+        env = ctx.lab.env(barrier=barrier, next_lab=self.next_lab)
         env["HOME"] = str(stack.project)
+        if stack.https:
+            env["SSL_CERT_FILE"] = str(stack.ca_cert)
         if extra_env:
             env.update(extra_env)
         if path_prefix:
             env["PATH"] = str(path_prefix) + os.pathsep + env.get("PATH", "/usr/bin:/bin")
         api = api_override or getattr(stack, "ingress", stack.api_base)
-        base = [str(ctx.pctl), "--api", api, "--token-file", str(stack.cli_token_path())]
+        pctl = ctx.next_pctl if self.next_lab else ctx.pctl
+        base = [str(pctl), "--api", api, "--token-file", str(stack.cli_token_path())]
         if command == "apply":
-            cmd = [*base, "update", "apply", TARGET, *args]
+            cmd = [*base, "update", "apply", stack.target, *args]
         elif command == "plan":
-            cmd = [*base, "update", "apply", TARGET, *args, "--plan"]
+            cmd = [*base, "update", "apply", stack.target, *args, "--plan"]
         elif command == "back":
             cmd = [*base, "update", "back", *args]
         else:
@@ -1488,7 +1761,7 @@ class ApplyRun:
     def _maybe_answer(self):
         text = "".join(self.out_parts)
         # Each confirmation prompt is answered when it appears.
-        prompts = len(re.findall(r"Type\s+0\.32\.0[^\n]*:", text))
+        prompts = len(re.findall(rf"Type\s+{re.escape(self.stack.target)}[^\n]*:", text))
         while self.answered < prompts and self.answered < len(self.answers):
             try:
                 self.stdin.write(self.answers[self.answered].encode())
@@ -1566,6 +1839,7 @@ def assert_no_secrets(stack, text, where):
 
 
 def assert_confirmation(text, stack):
+    target = getattr(stack, "target", TARGET)
     low = text.lower()
     require(re.search(r"nobody can withdraw a rule", low), "confirmation misses withdrawal hold")
     require(
@@ -1583,7 +1857,7 @@ def assert_confirmation(text, stack):
         re.search(r"if .*(does not start|never becomes ready).*goes back", low),
         "confirmation misses automatic rollback sentence",
     )
-    require("Type 0.32.0 to start" in text, "confirmation prompt missing")
+    require(f"Type {target} to start" in text, "confirmation prompt missing")
     assert_no_secrets(stack, text, "apply stdout")
 
 
@@ -2121,16 +2395,16 @@ def wait_running(stack, image, schema, timeout):
 
 
 def wait_old_running(stack, timeout=150):
-    return wait_running(stack, stack.ctx.lab.old_controller_id, 39, timeout)
+    return wait_running(stack, stack.old_controller_id(), stack.source_schema, timeout)
 
 
 def wait_new_running(stack, timeout=150):
-    return wait_running(stack, stack.ctx.lab.new_controller_id, 46, timeout)
+    return wait_running(stack, stack.new_controller_id(), stack.target_schema, timeout)
 
 
 def pins_kind(stack, before):
     text = stack.env_path().read_text()
-    new_images = [stack.ctx.lab.controller_ref, stack.ctx.lab.dashboard_ref]
+    new_images = stack.new_image_refs()
     if text == expected_env_after(before["env"], new_images):
         return "new"
     if text == before["env"]:
@@ -2189,37 +2463,19 @@ def back_failure_case(ctx, major, mode):
                     "ALTER DATABASE prefixd SET default_transaction_read_only = on", db="postgres"
                 )
             else:
-                # Hold the real migration lock on an identified session until
-                # the bounded startup wait expires and the controller stops.
-                stack.compose(
-                    "exec",
-                    "-d",
-                    "-e",
-                    "PGAPPNAME=lab-upgrade-lock",
-                    "postgres",
-                    "psql",
-                    "-XqAt",
-                    "-U",
-                    "prefixd",
-                    "-d",
-                    "prefixd",
-                    "-c",
-                    f"SELECT pg_advisory_lock({0x707265666978646D}); SELECT pg_sleep(180)",
-                )
-                wait_for(
-                    "migration lock holder",
-                    lambda: (
-                        stack.sql(
-                            "SELECT count(*) FROM pg_stat_activity a JOIN pg_locks l USING(pid) "
-                            "WHERE a.application_name='lab-upgrade-lock' AND l.granted "
-                            "AND l.locktype='advisory'"
-                        )
-                        == "1"
-                    ),
-                    timeout=10,
+                # Make migration 040 sleep inside the new controller's own
+                # session. It keeps the migration lock after the controller is
+                # stopped, exactly as a long statement of a lost client does.
+                stack.sql(
+                    "CREATE OR REPLACE FUNCTION prefixd_lab_slow_migration() RETURNS trigger "
+                    "LANGUAGE plpgsql AS $$ BEGIN IF NEW.version = 40 THEN "
+                    "PERFORM pg_sleep(180); END IF; RETURN NEW; END $$; "
+                    "CREATE TRIGGER prefixd_lab_slow_migration BEFORE INSERT "
+                    "ON schema_migrations FOR EACH ROW "
+                    "EXECUTE FUNCTION prefixd_lab_slow_migration();"
                 )
             lab.release("pinned")
-            lab.wait_reached("rollback", timeout=100)
+            lab.wait_reached("rollback", timeout=180)
             if mode == "exits":
                 require("exited twice" in run.stdout, f"missing exit evidence: {run.stdout}")
                 stack.sql(
@@ -2227,12 +2483,8 @@ def back_failure_case(ctx, major, mode):
                 )
             else:
                 require("stopped making progress" in run.stdout, f"missing timeout: {run.stdout}")
-                stack.sql(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                    "WHERE application_name='lab-upgrade-lock'"
-                )
             lab.release("rollback")
-            code = run.wait(timeout=180)
+            code = run.wait(timeout=240)
         else:
             raise ValueError(mode)
         stack.monitor.stop()
@@ -3617,7 +3869,7 @@ CASES = {
     "late-apply": lambda ctx, major: late_resume_case(ctx, major, False),
     "late-back": lambda ctx, major: late_resume_case(ctx, major, True),
 }
-for module in (update_apply_cases, update_apply_copy, update_apply_failures):
+for module in (update_apply_cases, update_apply_copy, update_apply_failures, update_apply_next):
     CASES.update(module.register(sys.modules[__name__]))
 OLD_WRITES = ("withdraw", "create", "extend", "ban", "token", "revoke", "password", "pause")
 for _kind in OLD_WRITES:
@@ -3663,6 +3915,21 @@ def main():
     )
     parser.add_argument("--dashboard-image", required=True, help="local branch dashboard image tag")
     parser.add_argument(
+        "--next-pctl",
+        default=os.environ.get("PREFIXD_NEXT_PCTL"),
+        help="0.33.0 debug test-utils prefixdctl for next-* cases",
+    )
+    parser.add_argument(
+        "--next-controller-image",
+        default=os.environ.get("PREFIXD_NEXT_CONTROLLER_IMAGE", "prefixd-apply:lab-033"),
+        help="isolated 0.33.0 controller image tag for next-* cases",
+    )
+    parser.add_argument(
+        "--next-dashboard-image",
+        default=os.environ.get("PREFIXD_NEXT_DASHBOARD_IMAGE", "prefixd-dashboard-apply:lab-033"),
+        help="isolated 0.33.0 dashboard image tag for next-* cases",
+    )
+    parser.add_argument(
         "--commit",
         default=os.environ.get("PREFIXD_BUILD_SHA"),
         help="40-char commit the debug binary was built from",
@@ -3677,6 +3944,21 @@ def main():
     require(pctl.is_file(), f"prefixdctl not found: {pctl}")
     sampler = pctl.parent / "examples" / "update_sampler"
     require(sampler.is_file(), f"build --example update_sampler with test-utils: {sampler}")
+    wanted = parse_cases(args.case)
+    uses_next = any(name.startswith("next-") for name, _ in wanted)
+    next_pctl = sampler_next = None
+    if uses_next:
+        require(
+            args.next_pctl,
+            "next-* cases need --next-pctl from scripts/update_apply_next.py build",
+        )
+        next_pctl = Path(args.next_pctl).resolve()
+        require(next_pctl.is_file(), f"next prefixdctl not found: {next_pctl}")
+        sampler_next = next_pctl.parent / "examples" / "update_sampler"
+        require(
+            sampler_next.is_file(),
+            f"build next --example update_sampler with test-utils: {sampler_next}",
+        )
     commit = args.commit
     if not commit:
         commit = run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], timeout=20).stdout.strip()
@@ -3703,7 +3985,10 @@ def main():
             raise SystemExit(
                 f"fixed container name {name!r} is in use; stop/remove that Compose stack first"
             )
-    for tag in (args.controller_image, args.dashboard_image):
+    image_tags = [args.controller_image, args.dashboard_image]
+    if uses_next:
+        image_tags += [args.next_controller_image, args.next_dashboard_image]
+    for tag in image_tags:
         require(image_id(tag), f"local image tag not found: {tag}")
 
     registry = Registry(uuid.uuid4().hex[:8])
@@ -3715,18 +4000,21 @@ def main():
             commit,
             args.controller_image,
             args.dashboard_image,
+            args.next_controller_image if uses_next else None,
+            args.next_dashboard_image if uses_next else None,
         )
         lab.build()
         ctx = SimpleNamespace(
             pctl=pctl,
             sampler=sampler,
+            next_pctl=next_pctl,
+            next_sampler=sampler_next,
             registry=registry,
             lab=lab,
             work_root=work_root,
             keep=args.keep,
             log=print,
         )
-        wanted = parse_cases(args.case)
         passed, failed = [], []
         for name, requested_majors in wanted:
             if name not in CASES:

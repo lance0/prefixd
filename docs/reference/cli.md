@@ -594,11 +594,14 @@ Run from the [bundled Compose installation](../how-to/upgrading.md#upgrade-the-b
 on the Docker host. `apply` tests a backup, then asks for the exact target
 version before stopping the controller. `--confirm X.Y.Z` replaces typing only
 when there are no active rules and no manual steps before the upgrade.
-The command changes only the two image pins in `.env`. Keep `.prefixd/update.json`
+The command changes only the two image pins in `.env`, preserving the file's
+owner, group and permissions. Keep `.prefixd/update.json`
 for recovery. `back` resumes the recorded attempt, not a downgrade. It restores
 the old version before handoff or continues the new version after readiness.
 Both commands continue a recorded return unless the restored database has
 already migrated again or the new controller became ready.
+In either case they continue forward. A proxy warning after completion means
+you should check nginx and your public `/v1/ready` endpoint, not repeat the upgrade.
 Use text output for `apply` and `back`. Only the preview accepts `-f json`.
 Neither command restores a dump. The controller and dashboard never need the
 Docker socket.

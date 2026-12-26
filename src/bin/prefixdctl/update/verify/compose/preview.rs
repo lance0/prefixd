@@ -270,7 +270,7 @@ fn known_applications(bytes: &[u8], template: &str) -> bool {
             && let Some((repo, _)) = default.as_str().and_then(|s| s.rsplit_once(':'))
             && matches!(
                 image.as_str().and_then(|s| s.strip_prefix(repo)),
-                Some(":0.31.0}" | ":0.31.1}")
+                Some(":0.31.0}" | ":0.31.1}" | ":0.32.0}")
             )
         {
             *image = default.clone();

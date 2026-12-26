@@ -227,6 +227,19 @@ fn apply_sessions(sessions: &[Session], controller_ip: &str, plan: &mut Plan) {
     }
 }
 
+pub(super) async fn current_rules(pg: &str) -> Result<(u64, u64), &'static str> {
+    let mut snapshot = psql(pg).await.ok_or(DB_UNREADABLE)?;
+    let routes: Routes =
+        serde_json::from_value(snapshot["routes"].take()).map_err(|_| ROUTES_UNREADABLE)?;
+    let mut plan = Plan::default();
+    let counts = (routes.leased, routes.unleased);
+    apply_routes(routes, &mut plan);
+    if let Some(reason) = plan.refusals.first().or(plan.unverified.first()) {
+        return Err(reason);
+    }
+    Ok(counts)
+}
+
 fn apply_routes(routes: Routes, plan: &mut Plan) {
     plan.leased = Some(routes.leased);
     plan.unleased = Some(routes.unleased);

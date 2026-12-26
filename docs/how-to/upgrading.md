@@ -20,6 +20,9 @@ downloads the images, tests a private backup under `$HOME/prefixd-backup` and
 times the database copy and migrations. Keep the backup and `.prefixd/update.json`
 private. Read the manual steps before typing the target version. Press Enter to cancel.
 Do not change `.env`, the configuration or the Compose project during the upgrade.
+The command keeps the owner, group and mode of `.env` or refuses before stopping.
+Counts at confirmation reflect the rules after rehearsal. If either class changes
+between none and some, run the check again.
 
 **During the stop nobody can withdraw a rule or protect a new attack.** Allow
 about a minute, up to four minutes for both starts with leased rules. The speaker
@@ -53,8 +56,12 @@ follow the [one-way restore drill](#one-way-restore-drill). Do not run
 is killed while the new controller keeps restarting, nothing enforces the hold
 limit. Resume promptly, even if the lease has already expired.
 If `down` already ran, resume directly. The command restores PostgreSQL,
-the speaker and the previously running nginx proxy. It checks the API
-through that proxy before clearing the upgrade record.
+the speaker and the previously running nginx proxy. A proxy warning after
+completion does not undo the upgrade or return. Check nginx and test
+`/v1/ready` at your public address with normal certificate verification.
+If a plain `up` migrated the database again after the return decision,
+both commands continue forward. Keep any named unused copy until you have
+checked the installation.
 
 A failed comparison leaves both databases in place. Do not replace newer work
 with the copy. Fix the new version and resume forward, or follow the

@@ -3,12 +3,12 @@
 use super::{DB, Result, emit, lease};
 use sqlx::{Connection, PgConnection, postgres::PgConnectOptions};
 use std::time::Duration;
-use tokio::{sync::mpsc, time::timeout};
+use tokio::time::timeout;
 
 const UNKNOWN: &str = "copy outcome unknown; do not start a controller; rerun the upgrade";
 pub(super) const RECOVERING: &str =
     "the database is recovering; do not start a controller; rerun the upgrade";
-const DISK: &str = "disk full; do not start a controller; rerun the upgrade";
+const DISK: &str = "disk full; free space and rerun the upgrade";
 pub(super) const LOST: &str = "database connection lost";
 const MAX_COPY: Duration = Duration::from_secs(600);
 
@@ -178,11 +178,7 @@ impl Attempt {
         }
     }
 
-    pub async fn resolve(
-        &self,
-        reason: &'static str,
-        lines: &mut mpsc::Receiver<String>,
-    ) -> Result<()> {
+    pub async fn resolve(&self, reason: &'static str) -> Result<()> {
         let result = match self.outcome {
             Outcome::Rejected => Ok(false),
             // Neither a name collision nor a recovering server proves absence.
@@ -197,13 +193,7 @@ impl Attempt {
             _ => reason,
         };
         if matches!(reason, DISK | RECOVERING) {
-            match super::space(lines, self.needed, tokio::time::Instant::now()).await {
-                Ok(free) => eprintln!("{}", space_advice(free, self.needed)),
-                Err(_) => eprintln!(
-                    "before copy: {} bytes free, {} bytes needed; check free space before retrying",
-                    self.free, self.needed
-                ),
-            }
+            eprintln!("{}", space_advice(self.free, self.needed));
         }
         match result {
             Ok(true) => {

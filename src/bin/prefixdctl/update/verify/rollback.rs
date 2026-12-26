@@ -11,7 +11,7 @@ use std::{fmt::Write as _, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout},
-    time::timeout,
+    time::{Instant, sleep, timeout},
 };
 
 const ROLE: &str = "prefixd";
@@ -22,6 +22,12 @@ const TRANSACTION_LIMIT: Duration = Duration::from_secs(30);
 // Reading the compared tables is bounded apart from the rename.
 const CHECK_LIMIT: Duration = Duration::from_secs(10);
 const SWAP_LIMIT: Duration = Duration::from_secs(10);
+// A stopped controller's sessions usually end quickly once its container
+// stops. Only after a bounded wait do we end the sessions we recorded before
+// that stop; new sessions that reuse the same address or PID are left alone.
+const DRAIN_WAIT: Duration = Duration::from_secs(5);
+const DRAIN_POLL: Duration = Duration::from_millis(100);
+const DRAIN_LIMIT: Duration = Duration::from_secs(25);
 const ARCHIVED_MARK: &str = "prefixd_upgrade_archive:";
 const FAILED_MARK: &str = "prefixd_upgrade_failed:";
 
@@ -47,6 +53,8 @@ const RECOVERING: &str = "PostgreSQL is recovering or read-only; do not go back 
 const UNSAFE_NAME: &str = "Invalid database or container name for going back";
 const SWAP_FAILED: &str = "The database swap failed or its outcome is unknown; inspect the recorded database OIDs before continuing";
 const ARCHIVE_FAILED: &str = "The copy archive rename failed or its outcome is unknown; inspect the database names before continuing";
+const DRAIN_FAILED: &str =
+    "The stopped controller's database sessions did not end; check PostgreSQL before continuing";
 
 type Result<T, E = &'static str> = std::result::Result<T, E>;
 
@@ -75,6 +83,27 @@ struct ReadyRow {
     owner: String,
     version: String,
     ready_at: String,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+struct ControllerSession {
+    pid: i32,
+    started: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ControllerSessions {
+    pub(super) cluster: String,
+    pub(super) live: u32,
+    address: String,
+    sessions: Vec<ControllerSession>,
+}
+
+#[derive(Deserialize)]
+struct Capture {
+    cluster: Option<String>,
+    live: Option<u32>,
+    sessions: Vec<ControllerSession>,
 }
 
 #[derive(Deserialize)]
@@ -373,7 +402,202 @@ fn ready_proof(live: &State, copy: Option<&State>) -> Result<bool> {
         .filter(|copy| copy.ready_table)
         .map(|copy| copy.ready.as_slice())
         .unwrap_or(&[]);
-    Ok(live.ready.iter().any(|row| !copy_rows.contains(row)))
+    // Only the target release's own ready record proves that the new version
+    // served. An older release (including 0.32.0, which already writes this
+    // table) records its own version: that includes a return that starts it
+    // again and a repeated attempt with the same target. A row already present
+    // in the copy cannot be evidence of the new version either.
+    let target = super::plan::target_version();
+    Ok(live
+        .ready
+        .iter()
+        .any(|row| row.version == target && !copy_rows.contains(row)))
+}
+
+fn session_filter(address: &str) -> String {
+    format!(
+        "usename = {} AND datname = {} \
+         AND datid = (SELECT oid FROM pg_catalog.pg_database WHERE datname = {}) \
+         AND client_addr = {}::inet \
+         AND backend_type = 'client backend' AND pid <> pg_backend_pid()",
+        literal(ROLE),
+        literal(LIVE),
+        literal(LIVE),
+        literal(address)
+    )
+}
+
+fn controller_sessions_sql(address: &str) -> String {
+    format!(
+        "{SESSION_SETUP} SELECT json_build_object(\
+         'cluster', (SELECT system_identifier::text FROM pg_control_system()), \
+         'live', (SELECT oid::bigint FROM pg_database WHERE datname = {}), \
+         'sessions', (SELECT coalesce(json_agg(json_build_object(\
+             'pid', pid, \
+             'started', (extract(epoch FROM backend_start) * 1000000)::bigint)), '[]'::json) \
+           FROM pg_catalog.pg_stat_activity WHERE {}))::text;",
+        literal(LIVE),
+        session_filter(address)
+    )
+}
+
+fn parse_controller_sessions(output: &str) -> Result<ControllerSessions> {
+    let capture: Capture = serde_json::from_str(output.trim()).map_err(|_| SERVER)?;
+    let cluster = capture.cluster.ok_or(SERVER)?;
+    if !valid_cluster(&cluster) {
+        return Err(CLUSTER);
+    }
+    let live = capture.live.filter(|live| *live != 0).ok_or(SERVER)?;
+    if capture
+        .sessions
+        .iter()
+        .any(|session| session.pid <= 0 || session.started <= 0)
+    {
+        return Err(SERVER);
+    }
+    Ok(ControllerSessions {
+        cluster,
+        live,
+        address: String::new(),
+        sessions: capture.sessions,
+    })
+}
+
+/// Record the live controller's PostgreSQL client sessions before it stops.
+/// Only same-role sessions in the live database from the expected container
+/// address match; helper, psql and other database sessions are excluded.
+pub(super) async fn controller_sessions(
+    pg: &str,
+    controller_ip: &str,
+) -> Result<ControllerSessions> {
+    if !valid_container(pg) {
+        return Err(UNSAFE_NAME);
+    }
+    let address = controller_ip
+        .parse::<std::net::IpAddr>()
+        .map_err(|_| UNSAFE_NAME)?
+        .to_string();
+    let output = run_psql(
+        pg,
+        "postgres",
+        &controller_sessions_sql(&address),
+        CHECK_LIMIT,
+    )
+    .await?;
+    let mut sessions = parse_controller_sessions(&output)?;
+    sessions.address = address;
+    Ok(sessions)
+}
+
+fn still_present(
+    current: &[ControllerSession],
+    captured: &[ControllerSession],
+) -> Vec<ControllerSession> {
+    captured
+        .iter()
+        .copied()
+        .filter(|session| current.contains(session))
+        .collect()
+}
+
+fn terminate_sessions_sql(address: &str, live: u32, sessions: &[ControllerSession]) -> String {
+    let identities: Vec<String> = sessions
+        .iter()
+        .map(|session| {
+            format!(
+                "(pid = {} AND (extract(epoch FROM backend_start) * 1000000)::bigint = {})",
+                session.pid, session.started
+            )
+        })
+        .collect();
+    format!(
+        "{SESSION_SETUP} SELECT pg_terminate_backend(pid) \
+         FROM pg_catalog.pg_stat_activity \
+         WHERE {} AND datid = {live}::oid AND ({});",
+        session_filter(address),
+        identities.join(" OR ")
+    )
+}
+
+async fn terminate_sessions(
+    pg: &str,
+    address: &str,
+    live: u32,
+    sessions: &[ControllerSession],
+) -> Result<()> {
+    if sessions.is_empty() {
+        return Ok(());
+    }
+    run_psql(
+        pg,
+        "postgres",
+        &terminate_sessions_sql(address, live, sessions),
+        CHECK_LIMIT,
+    )
+    .await
+    .map(|_| ())
+    .map_err(|_| DRAIN_FAILED)
+}
+
+/// Wait a bounded time for the stopped controller's recorded sessions to end,
+/// then terminate only those exact (pid, backend_start) sessions if they stay.
+/// A session with the same address or a reused PID is not one of them. `None`
+/// means no safe snapshot was available before the stop; nothing is touched.
+pub(super) async fn drain_controller(
+    pg: &str,
+    captured: Option<&ControllerSessions>,
+) -> Result<()> {
+    if !valid_container(pg) {
+        return Err(UNSAFE_NAME);
+    }
+    let Some(captured) = captured else {
+        return Ok(());
+    };
+    if !valid_cluster(&captured.cluster) || captured.live == 0 {
+        return Err(STATE);
+    }
+    let address = captured
+        .address
+        .parse::<std::net::IpAddr>()
+        .map_err(|_| UNSAFE_NAME)?
+        .to_string();
+    if captured.sessions.is_empty() {
+        return Ok(());
+    }
+    timeout(DRAIN_LIMIT, async {
+        let check = |current: ControllerSessions| -> Result<Vec<ControllerSession>> {
+            if current.cluster != captured.cluster || current.live != captured.live {
+                return Err(STATE);
+            }
+            Ok(still_present(&current.sessions, &captured.sessions))
+        };
+        let grace = Instant::now() + DRAIN_WAIT;
+        loop {
+            let current = controller_sessions(pg, &address).await?;
+            let still = check(current)?;
+            if still.is_empty() {
+                return Ok(());
+            }
+            if Instant::now() >= grace {
+                terminate_sessions(pg, &address, captured.live, &still).await?;
+                break;
+            }
+            sleep(DRAIN_POLL).await;
+        }
+        let settle = Instant::now() + DRAIN_WAIT;
+        loop {
+            let current = controller_sessions(pg, &address).await?;
+            if check(current)?.is_empty() {
+                return Ok(());
+            }
+            if Instant::now() >= settle {
+                return Err(DRAIN_FAILED);
+            }
+            sleep(DRAIN_POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| DRAIN_FAILED)?
 }
 
 // Compare only promised state: receipts, rules, acks, operator settings, audit.

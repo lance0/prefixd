@@ -32,6 +32,7 @@ const WRITE_LIMIT: Duration = Duration::from_secs(5);
 const REAP_LIMIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct LeaseSpec {
     pub seconds: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -45,11 +46,19 @@ pub(crate) struct LeaseSpec {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct HelperRequest {
     pub owner: String,
     pub lease: Option<LeaseSpec>,
     pub copy_ms: u64,
     pub migration_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReportRequest {
+    pub owner: String,
+    pub check_intent: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +74,7 @@ pub(crate) struct Prepared {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SpeakerReport {
     pub lease: Option<ObservedLease>,
     pub boot_ms: u64,
@@ -86,6 +96,7 @@ pub(crate) enum HoldEvent {
     Fenced,
     Held,
     Space { required: u64 },
+    CopyReady,
     Copied,
     UnfencedCopy,
     NotCopied,
@@ -249,6 +260,27 @@ impl Drop for Protocol {
     }
 }
 
+fn parse_event(line: &str) -> Result<HoldEvent, &'static str> {
+    match line {
+        "waiting" => Ok(HoldEvent::Waiting),
+        "fenced" => Ok(HoldEvent::Fenced),
+        "held" => Ok(HoldEvent::Held),
+        "copy ready" => Ok(HoldEvent::CopyReady),
+        "copied" => Ok(HoldEvent::Copied),
+        "copied without fence" => Ok(HoldEvent::UnfencedCopy),
+        "not copied" => Ok(HoldEvent::NotCopied),
+        "unknown" => Err("Copy outcome unknown. Do not start a controller; rerun apply."),
+        "released" => Ok(HoldEvent::Released),
+        other => match other.strip_prefix("space ") {
+            Some(bytes) => {
+                let required: u64 = bytes.parse().map_err(|_| PROTOCOL)?;
+                Ok(HoldEvent::Space { required })
+            }
+            None => Err(PROTOCOL),
+        },
+    }
+}
+
 fn parse_generation(line: &str) -> Result<ObservedLease, &'static str> {
     let mut parts = line.split_whitespace();
     if parts.next() != Some("generation") {
@@ -350,27 +382,15 @@ impl Hold {
 
     pub(crate) async fn next(&mut self, limit: Duration) -> Result<HoldEvent, &'static str> {
         let line = self.protocol.line(limit).await?;
-        match line.as_str() {
-            "waiting" => Ok(HoldEvent::Waiting),
-            "fenced" => Ok(HoldEvent::Fenced),
-            "held" => Ok(HoldEvent::Held),
-            "copied" => Ok(HoldEvent::Copied),
-            "copied without fence" => Ok(HoldEvent::UnfencedCopy),
-            "not copied" => Ok(HoldEvent::NotCopied),
-            "unknown" => Err("Copy outcome unknown. Do not start a controller; rerun apply."),
-            "released" => Ok(HoldEvent::Released),
-            other => match other.strip_prefix("space ") {
-                Some(bytes) => {
-                    let required: u64 = bytes.parse().map_err(|_| PROTOCOL)?;
-                    Ok(HoldEvent::Space { required })
-                }
-                None => Err(PROTOCOL),
-            },
-        }
+        parse_event(&line)
     }
 
     pub(crate) async fn space(&mut self, free: u64) -> Result<(), &'static str> {
         self.protocol.write(&format!("space {free}")).await
+    }
+
+    pub(crate) async fn copy(&mut self) -> Result<(), &'static str> {
+        self.protocol.write("copy").await
     }
 
     pub(crate) async fn release(&mut self, limit: Duration) -> Result<(), &'static str> {
@@ -397,10 +417,6 @@ impl Hold {
             }
         }
         self.protocol.stdin.take();
-        self.protocol.exit(limit).await
-    }
-
-    pub(crate) async fn wait_exit(&mut self, limit: Duration) -> Result<(), &'static str> {
         self.protocol.exit(limit).await
     }
 
@@ -441,8 +457,11 @@ pub(crate) async fn report(
     }
     let mut protocol = Protocol::spawn(container, &["report"])?;
     let result = async {
-        let encoded =
-            serde_json::json!({ "owner": owner, "check_intent": check_intent }).to_string();
+        let encoded = serde_json::to_string(&ReportRequest {
+            owner: owner.to_owned(),
+            check_intent,
+        })
+        .map_err(|_| INPUT)?;
         protocol.write(&encoded).await?;
         let line = protocol.line(limit).await?;
         let body = line.strip_prefix("report ").ok_or(PROTOCOL)?;
@@ -478,6 +497,10 @@ pub(crate) async fn cleanup_rehearsal(
     helper::cleanup_rehearsal(postgres, backup_parent).await
 }
 
+pub(crate) fn has_rehearsal(parent: &Path) -> Result<bool, &'static str> {
+    helper::has_rehearsal(parent)
+}
+
 pub(crate) fn backup_parent() -> Result<PathBuf, &'static str> {
     super::database::ensure_backup_parent()
 }
@@ -496,4 +519,43 @@ pub(crate) fn boot_ms() -> Result<u64, &'static str> {
 
 pub(crate) fn copy_name() -> Result<String, &'static str> {
     helper::copy_name()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_events_accept_only_helper_vocabulary() {
+        assert_eq!(parse_event("copy ready"), Ok(HoldEvent::CopyReady));
+        assert_eq!(parse_event("not copied"), Ok(HoldEvent::NotCopied));
+        assert_eq!(
+            parse_event("unknown"),
+            Err("Copy outcome unknown. Do not start a controller; rerun apply.")
+        );
+        assert_eq!(parse_event("copy"), Err(PROTOCOL));
+        assert_eq!(parse_event("space"), Err(PROTOCOL));
+        assert_eq!(parse_event("space -1"), Err(PROTOCOL));
+    }
+
+    #[test]
+    fn report_request_round_trips_and_rejects_unknown_fields() {
+        let request = ReportRequest {
+            owner: "owner".into(),
+            check_intent: true,
+        };
+        let encoded = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ReportRequest>(&encoded)
+                .unwrap()
+                .owner,
+            "owner"
+        );
+        assert!(
+            serde_json::from_str::<ReportRequest>(
+                r#"{"owner":"owner","check_intent":true,"extra":1}"#
+            )
+            .is_err()
+        );
+    }
 }

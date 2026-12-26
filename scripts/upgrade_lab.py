@@ -268,6 +268,8 @@ class Helper:
 
     def accept_copy(self, required):
         self.send(f"space {required}")
+        self.expect("copy ready", exact=True)
+        self.send("copy")
         self.expect("copied", exact=True)
 
     def release(self):

@@ -432,6 +432,8 @@ def run_tests(ctx):
                 helper.send(f"space {required}")
                 require(helper.expect_exit(10) == 1, f"stale guard accepted {change}")
                 require(reason in helper.stderr_text(), helper.stderr_text())
+                require("not copied" in helper.out, helper.out)
+                require("copy ready" not in helper.out, helper.out)
                 require(pg.database_exists(target) == "0", f"copy after {change}")
                 assert_fence_free(pg, owner)
                 ctx.cleanup_test()
@@ -482,6 +484,25 @@ def run_tests(ctx):
             require(helper.expect_exit(10) == 0, helper.stderr_text())
             require(pg.database_exists(target) == "1", "dry-run diversion blocked copy")
 
+        def test_before_create_fault():
+            pg.reset(leased=1)
+            gen = ctx.rust.reset_lease(owner, 60)
+            ctx.write_config(lease_seconds=20)
+            env = ctx.env(pg)
+            env["PREFIXD_UPDATE_COPY_FAULT"] = "before-create"
+            helper = ctx.helper(env)
+            helper.request(owner, 20, gen, latest=boot_ms() + 230_000)
+            helper.fenced()
+            required = helper.expect_space()
+            helper.send(f"space {required}")
+            helper.expect("copy ready", exact=True)
+            helper.send("copy")
+            helper.expect("not copied", exact=True)
+            code = helper.expect_exit(10)
+            require(code == 1, f"before-create exit {code}: {helper.stderr_text()}")
+            require(pg.database_exists(target) == "0", "copy after before-create fault")
+            assert_fence_free(pg, owner)
+
         def test_insufficient_space_and_boundary():
             pg.reset(leased=1)
             gen = ctx.rust.reset_lease(owner, 60)
@@ -515,6 +536,8 @@ def run_tests(ctx):
                 helper, _ = ctx.start(pg, owner, 20, gen, port=port)
                 required = helper.expect_space()
                 helper.send(f"space {required}")
+                helper.expect("copy ready", exact=True)
+                helper.send("copy")
                 require(helper.expect_exit(25) == 1, "lost fence reported success")
                 require(helper.out[-1] == expected, f"{fault}: {helper.out} {helper.stderr_text()}")
                 stderr = helper.stderr_text()
@@ -544,6 +567,8 @@ def run_tests(ctx):
                 # Opening the competing session can grow the catalog. Test
                 # CREATE's busy refusal, not the independent size recheck.
                 helper.send(f"space {required + 1024 * 1024}")
+                helper.expect("copy ready", exact=True)
+                helper.send("copy")
                 code = helper.expect_exit(20)
             finally:
                 session.close()
@@ -626,17 +651,19 @@ def run_tests(ctx):
                 helper, _ = ctx.start(small, owner, 20, gen)
                 helper.fenced()
                 required = helper.expect_space()
-                helper.send(f"space {required + 20 * GIB}")
-                needed = helper.expect_space(25)
-                actual = small.df_free()
-                helper.send(f"space {actual}")
+                sent = required + 20 * GIB
+                helper.send(f"space {sent}")
+                helper.expect("copy ready", exact=True)
+                helper.send("copy")
                 code = helper.expect_exit(25)
                 require(code == 1, f"full-during exit {code}")
                 stderr = helper.stderr_text()
-                require("disk full" in stderr or "the database is recovering" in stderr, stderr)
-                require("not copied" in helper.out or "unknown" in helper.out, helper.out)
-                require(f"{actual} bytes free, {needed} bytes needed" in stderr, stderr)
-                require(f"free at least {needed - actual} more bytes" in stderr, stderr)
+                require("disk full" in stderr, stderr)
+                require("not copied" in helper.out, helper.out)
+                require(
+                    sum(line.startswith("space ") for line in helper.out) == 1,
+                    helper.out,
+                )
                 require("copied" not in helper.out, "copied despite full tmpfs")
                 assert_fence_free(small, owner)
                 require(small.database_exists(target) == "0", "partial copy database remained")
@@ -880,8 +907,7 @@ def run_tests(ctx):
             gen = ctx.rust.reset_lease(owner, 20)
             helper, latest = ctx.start(pg, owner, 20, gen)
             helper.expect("held", exact=True)
-            helper.send(f"space {helper.expect_space()}")
-            helper.expect("copied", exact=True)
+            helper.accept_copy(helper.expect_space())
             ctx.rust.renew(owner, gen, 20)
             wait_for(
                 "repair while the helper owns the fence",
@@ -1220,6 +1246,7 @@ def run_tests(ctx):
             ("hold_silent_speaker", test_silent_speaker),
             ("hold_pending_withdrawal", test_pending_withdrawal),
             ("hold_recheck", test_recheck),
+            ("hold_before_create_fault", test_before_create_fault),
             ("lost_before_create", lambda: test_unclear_copy("before", "not copied")),
             ("lost_after_commit", lambda: test_unclear_copy("after", "copied without fence")),
             ("timeout_after_commit", lambda: test_unclear_copy("timeout", "copied without fence")),

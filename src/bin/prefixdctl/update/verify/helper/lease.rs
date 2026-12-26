@@ -120,22 +120,6 @@ impl Keeper<'_> {
             .ok_or(UNKNOWN)
     }
 
-    pub async fn prepare(&self) -> Result<LeaseObservation> {
-        timeout(Duration::from_secs(self.lease.seconds.into()), async {
-            let mut ticks = interval(SAMPLE);
-            loop {
-                ticks.tick().await;
-                let started = Instant::now();
-                let sample = self.sample().await?;
-                if enough(self.lease.seconds, sample.remaining_ms, started.elapsed()) {
-                    return Ok(sample);
-                }
-            }
-        })
-        .await
-        .map_err(|_| "less than half a lease remains")?
-    }
-
     async fn renew(&self, duration: u32) -> Result<()> {
         match timeout(
             REPAIR,
@@ -290,29 +274,17 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn prepare_waits_for_half_but_never_more_than_one_lease() {
+    async fn discover_waits_for_half_but_never_more_than_one_lease() {
         let start = Instant::now();
         let speaker = Speaker(Mutex::new(start + D::from_secs(7)));
-        let lease = Lease {
-            seconds: 20,
-            incarnation: 1,
-            sequence: 2,
-            boot_id: None,
-            latest_boot_ms: None,
-        };
-        let keeper = Keeper {
-            speaker: &speaker,
-            owner: "pop",
-            lease: &lease,
-        };
-        let (result, ()) = tokio::join!(keeper.prepare(), async {
+        let (result, ()) = tokio::join!(discover(&speaker, "pop", 20), async {
             tokio::time::sleep(D::from_secs(1)).await;
             speaker.renew_lease("pop", GENERATION, 20).await.unwrap();
         });
         result.unwrap();
         assert_eq!(start.elapsed(), SAMPLE);
         let began = Instant::now();
-        keeper.prepare().await.unwrap();
+        discover(&speaker, "pop", 20).await.unwrap();
         assert_eq!(began.elapsed(), D::ZERO);
         *speaker.0.lock().unwrap() = Instant::now() + D::from_secs(7);
         let refresh = async {
@@ -322,7 +294,7 @@ mod tests {
             }
         };
         tokio::select! {
-            result = keeper.prepare() => assert_eq!(result, Err("less than half a lease remains")),
+            result = discover(&speaker, "pop", 20) => assert_eq!(result, Err("less than half a lease remains")),
             _ = refresh => unreachable!(),
         }
         assert_eq!(began.elapsed(), D::from_secs(20));
