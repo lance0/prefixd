@@ -38,7 +38,7 @@ base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-serde-saphyr = { version = "=2.0.0", default-features = false, features = ["serialize", "deserialize"] }
+serde-saphyr = { version = "=3.1.0", default-features = false, features = ["serialize", "deserialize"] }
 
 # Database (compile-time checked queries)
 sqlx = { version = "0.9.1", features = ["runtime-tokio", "postgres", "uuid"] }
