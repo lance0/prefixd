@@ -398,6 +398,12 @@ does not count as covered.
 - Add a [changelog fragment](changelog.d/README.md) for every change operators
   can notice; don't edit `[Unreleased]` in CHANGELOG.md
 
+For each Upgrade notes bullet, run `scripts/release-manifest.py check-policy
+--base origin/main`. Copy the reported note ID into a `points` entry in
+`release/upgrades.json` for each affected path. Give it a `when` (`check`,
+`before` or `after`), one sentence of `text` and a `guide` link, or put the
+ID in `not_shown` with a reason. Editing the bullet can change its ID.
+
 ### Architecture Decision Records
 
 We document significant design decisions in [docs/adr/](docs/adr/). When making a change that affects the system's architecture (new dependency, new pattern, structural change), add an ADR following the existing format. See [ADR README](docs/adr/README.md) for the index and existing format.

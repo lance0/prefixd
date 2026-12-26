@@ -52,6 +52,7 @@ jobs:
           if [ "$docs_only" = true ]; then
             git diff --check "$BASE_SHA...$HEAD_SHA"
             scripts/assemble-changelog.py --check --base HEAD^1
+            scripts/release-manifest.py check-policy --base HEAD^1
           fi
 
   # The three TLA+ models read only formal/. Pull requests run them when

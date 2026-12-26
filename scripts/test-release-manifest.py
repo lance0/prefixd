@@ -206,6 +206,7 @@ class ManifestFixture(unittest.TestCase):
             )
             git("update-ref", f"refs/tags/v{tag}", tree)
         (self.source / "Cargo.toml").write_text('[package]\nversion = "1.2.0"\n')
+        (self.source / "CHANGELOG.md").write_text("## [Unreleased]\n\n## [1.2.0]\n\n## [1.1.0]\n")
 
         guide = self.source / "docs/how-to/upgrading.md"
         guide.parent.mkdir(parents=True)
@@ -288,11 +289,17 @@ class ManifestFixture(unittest.TestCase):
                         {
                             "from": "1.1.0",
                             "guide": "docs/how-to/upgrading.md#v110--120",
+                            "compose": "images_only",
+                            "points": [],
+                            "not_shown": {},
                             "migration": {"kind": "none", "schema_before": 2},
                         },
                         {
                             "from": "1.0.0",
                             "guide": "docs/how-to/upgrading.md#v100--120",
+                            "compose": "files",
+                            "points": [],
+                            "not_shown": {},
                             "migration": {"kind": "one_way", "schema_before": 1},
                         },
                     ]
@@ -744,6 +751,53 @@ class SpeakerPinTests(unittest.TestCase):
 
 
 class CheckPolicyTests(ManifestFixture):
+    def test_upgrade_note_coverage(self):
+        fragments = self.source / "changelog.d"
+        fragments.mkdir()
+        fragment = fragments / "upgrade.md"
+        fragment.write_text("### Upgrade notes\n\n- First change.\n- Second change.\n")
+        self.assert_refused(self.check("1.1.0"), "uncovered upgrade note")
+        policy = self.policy()
+        hops = policy["releases"]["1.2.0"]["upgrades"]
+        first, second, skipped = [
+            hashlib.sha256(f"- {word} change.".encode()).hexdigest()[:16]
+            for word in ("First", "Second", "Skipped")
+        ]
+        for hop in hops:
+            hop["points"] = [
+                {
+                    "note": first,
+                    "when": "before",
+                    "text": "Read the first change.",
+                    "guide": hop["guide"],
+                }
+            ]
+            hop["not_shown"] = {second: "Only affects standalone installs."}
+        result = self.check("1.1.0", policy)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        fragment.unlink()
+        log = self.source / "CHANGELOG.md"
+        log.write_text(
+            "## [Unreleased]\n\n## [1.2.0]\n\n### Upgrade notes\n\n- First\n  change.\n"
+            "- Second change.\n\n## [1.1.0]\n\n### Upgrade notes\n\n- Skipped change.\n"
+        )
+        self.assert_refused(self.qualify(policy), "uncovered upgrade note")
+        hops[1]["not_shown"][skipped] = "   "
+        self.assert_refused(self.qualify(policy), "reason")
+        hops[1]["not_shown"][skipped] = "No change to bundled deployments."
+        result = self.generate(policy=policy)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for hop in json.loads(self.manifest.read_text())["upgrades"]:
+            self.assertEqual(set(hop), {"from", "guide", "migration"})
+        hops[0]["not_shown"][first] = "Duplicate disposition."
+        self.assert_refused(self.qualify(policy), "more than once")
+
+    def test_invalid_plan_policy(self):
+        for key, value in (("compose", "maybe"), ("points", {}), ("not_shown", [])):
+            policy = self.policy()
+            policy["releases"]["1.2.0"]["upgrades"][0][key] = value
+            self.assert_refused(self.qualify(policy), key)
+
     def check(self, version, policy=None):
         (self.source / "Cargo.toml").write_text(f'[package]\nversion = "{version}"\n')
         return self.check_source("check-policy", "--base", "refs/tags/v1.1.0", policy=policy)

@@ -5473,6 +5473,16 @@ prefixdctl migrations
 
 ## Version-Specific Notes
 
+### v0.31.1 → 0.32.0
+
+Follow the [upgrade checklist](#upgrade-checklist) before stopping services.
+Back up schema 39 and upgrade all controllers sharing the database together.
+[Migrations 040 to 045](#separate-detector-incidents-and-migration-041)
+are one-way. For rustbgpd, keep the existing speaker running during the
+controller and dashboard replacement. Schedule the [speaker update](#move-rustbgpd-to-0901)
+separately. For GoBGP, [move the network settings](#gobgp-network-service)
+before replacing the Compose file.
+
 ### v0.31.0 → 0.31.1
 
 This patch replaces the controller, the dashboard, `prefixdctl` and the
