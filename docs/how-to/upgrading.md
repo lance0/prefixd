@@ -5563,7 +5563,7 @@ lease() { printf 'Authorization: Bearer %s\n' "$(<.prefixd/cli.token)" | curl -f
 - **Step 5:** skip the dashboard (already recreated); run only `dc up -d --no-deps --no-build --force-recreate prometheus`.
 - **Step 7:** keep the new Compose file and `gobgp-net` (recommended: no BGP session or rule loss). In the step 7 `docker-compose.restore.yml`, replace `prefixd-rustbgpd` with `prefixd-gobgp`, put `DATABASE_URL` on `prefixd-gobgp`, pin `init` and `prefixd-gobgp` to `ghcr.io/lance0/prefixd:0.31.1`, and keep `dashboard` at `ghcr.io/lance0/prefixd-dashboard:0.31.1`; start `prefixd-gobgp` and `dashboard` with `--no-deps`. To revert the old Compose layout too, see [GoBGP network service](#gobgp-network-service).
 
-1. **Save the old state and run the new checks.** Keep the old controller running. With standbys, finish steps 1 and 2 on every standby host too before step 3, which stops them all. Verify the release and export the new image references to `PREFIXD_IMAGE` and `PREFIXD_DASHBOARD_IMAGE` ([Verify before upgrading](#verify-before-upgrading), [Verify a signed release](#verify-a-signed-release), [Stage the images](#stage-the-images)). Save the configuration:
+1. **Save the old state and run the new checks.** Keep the old controller running. With standbys, finish steps 1 and 2 on every standby host too before step 3, which stops them all. A standby answers `ctl status` (`Status: standby`), `ctl speaker list-routes` and `lease`; run `rules` on the database host. Verify the release and export the new image references to `PREFIXD_IMAGE` and `PREFIXD_DASHBOARD_IMAGE` ([Verify before upgrading](#verify-before-upgrading), [Verify a signed release](#verify-a-signed-release), [Stage the images](#stage-the-images)). Save the configuration:
 
 ```bash
 cp -a configs configs.pre-0.32.0 && cp -p .env .env.pre-0.32.0 &&
@@ -5591,7 +5591,7 @@ printf '\nPREFIXD_IMAGE=%s\nPREFIXD_DASHBOARD_IMAGE=%s\n' "$PREFIXD_IMAGE" "$PRE
 
 For rustbgpd, do not run a plain `docker compose up -d`: it can recreate the speaker (and on older stacks PostgreSQL). The commands below use `--no-deps`.
 
-3. **Rehearse, stop all controllers and back up schema 39.** Repeat the stop on every host that runs a controller for this database, standby included. No controller may run during the migration. Before stopping, while the old controller runs, rehearse the backup and its restore test once with the new Compose files and time it; the 15 s example (stop, backup, test, start) is from a database with 5 events:
+3. **Rehearse, stop all controllers and back up schema 39.** Repeat the stop on every host that runs a controller for this database, standby included. **No old controller may run when the new one starts.** An old standby takes over within seconds; the new controller then migrates the database under it and stays in standby, while the old one renews the lease but can no longer list, expire or withdraw rules. Before stopping, while the old controller runs, rehearse the backup and its restore test once with the new Compose files and time it; the 15 s example (stop, backup, test, start) is from a database with 5 events:
 
 ```bash
 rehearsal=$(mktemp -d "$HOME/prefixd-rehearsal.XXXXXXXX") && echo "$rehearsal" &&
@@ -5633,7 +5633,7 @@ dc exec -T postgres psql -X -U prefixd -d prefixd -At -c 'SELECT max(version) FR
 ctl status && ctl speaker list-routes && rules && lease
 ```
 
-Expect schema **46/46**, the same eligible mitigation IDs, deadlines and speaker routes, and pending withdrawals from the backup finished on the first pass. With rustbgpd, expect a live lease with no overdue renewal; while no router peer is Established, active rules make health `degraded`: expect `flowspec_export_unexported` or `blackhole_export_unexported` and `router_session_down` (and `upstream_blackhole_not_sent` for provider blackholes). Wait for one successful reconciliation pass; expect zero failed passes and zero repairs. In the rustbgpd test, leased FlowSpec routes and an unleased blackhole route stayed on the speaker through the controller stop and start (0 s gap in every answered sample), with the same lease generation. An older binary refuses schema 46 with `database schema is newer than this binary: it records migration 46, this binary knows up to 39`. On each standby host, with its files staged in steps 1 and 2, start the upgraded standby without `--wait` (`dc up -d --no-deps --no-build "prefixd-$profile"`; on GoBGP `dc up -d --no-build`, which creates `gobgp-net`) and check `standby` in `/v1/health/detail`.
+Expect schema **46/46**, the same eligible mitigation IDs, deadlines and speaker routes, and pending withdrawals from the backup finished on the first pass. With rustbgpd, expect a live lease with no overdue renewal; while no router peer is Established, active rules make health `degraded`: expect `flowspec_export_unexported` or `blackhole_export_unexported` and `router_session_down` (and `upstream_blackhole_not_sent` for provider blackholes). Wait for one successful reconciliation pass; expect zero failed passes and zero repairs. In the rustbgpd test, leased FlowSpec routes and an unleased blackhole route stayed on the speaker through the controller stop and start (0 s gap in every answered sample), with the same lease generation. An older binary refuses schema 46 with `database schema is newer than this binary: it records migration 46, this binary knows up to 39`. On each standby host, with its files staged in steps 1 and 2, start the upgraded standby after the active controller is ready, without `--wait` (`dc up -d --no-deps --no-build "prefixd-$profile"`; on GoBGP `dc up -d --no-build`, which creates `gobgp-net`) and check `standby` in `/v1/health/detail` and schema **46/46** in `ctl status`. Compose shows a standby as `unhealthy`, because `/v1/ready` answers `503` there.
 
 5. **Replace the dashboard and Prometheus.** Reload open dashboard tabs afterward. The staged alert rules load when Prometheus is recreated.
 
@@ -5663,7 +5663,7 @@ dc exec -T postgres psql -X -U prefixd -d prefixd -c \
   -c "SELECT id, victim, status FROM scrubber_diversions WHERE status IN ('pending','active','withdrawing') AND created_at > (SELECT applied_at FROM schema_migrations WHERE version = 46);"
 ```
 
-Withdraw each rule the query lists (dashboard, `ctl mitigations withdraw <id> --reason "before restore"`, or API). An Admin must also withdraw each diversion listed, under **Scrubbers** in the dashboard or with an Admin token; wait until each one is `withdrawn`, which can take two minutes. Continue only when both queries return no rows. Stop every controller: `dc stop "prefixd-$profile"`. Restore the dump into a fresh database on the running server and check schema 39:
+Withdraw each rule the query lists (dashboard, `ctl mitigations withdraw <id> --reason "before restore"`, or API). An Admin must also withdraw each diversion listed, under **Scrubbers** in the dashboard or with an Admin token; wait until each one is `withdrawn`, which can take two minutes. Continue only when both queries return no rows. Stop every controller on every host with `dc stop "prefixd-$profile"` and check that none answers `/v1/ready`: one left running would act on the speaker beside the restored one. Restore the dump into a fresh database on the running server and check schema 39:
 
 ```bash
 dc exec -T postgres createdb -U prefixd prefixd_restored &&
@@ -5694,7 +5694,7 @@ services:
     image: ghcr.io/lance0/prefixd-dashboard:0.31.1
 ```
 
-Include any override files before `docker-compose.restore.yml` in `COMPOSE_FILE` (omit `docker-compose.override.yml` when the deployment has none), then start the old controller and dashboard without touching the migrated database or the speaker:
+Include any override files before `docker-compose.restore.yml` in `COMPOSE_FILE` (omit `docker-compose.override.yml` when the deployment has none), then start the old controller and dashboard without touching the migrated database or the speaker. With standbys, restore the configuration and write the same `docker-compose.restore.yml` on every host, start the active controller first, then each standby without `--wait`:
 
 ```bash
 export COMPOSE_FILE=docker-compose.yml:docker-compose.override.yml:docker-compose.restore.yml
