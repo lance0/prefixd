@@ -65,7 +65,7 @@ Do this before you need it, once for each provider and address family.
    ```text
    Providers:      transit-a: sent to edge router. Drop not confirmed.
                    transit-b: not selected. The attack can still fill this link.
-                   This address is offline for its users too. Less traffic in your detector does not prove that the attack has ended.
+                   Where a provider drops this traffic, the address is offline for its users too. Less traffic in your detector does not prove that the attack has ended.
    ```
 
 5. On the edge router, check that the route goes to this provider with the right
