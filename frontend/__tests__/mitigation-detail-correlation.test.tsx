@@ -185,6 +185,19 @@ describe("why a rule was added", () => {
     expect(document.body).not.toHaveTextContent(/For the report|First report|Last report/)
   })
 
+  it("does not give the withdrawal reason as the reason a rule was added", async () => {
+    serve({ ...nonCorrelatedMitigation, vector: "unknown", policy_decision: null, status: "withdrawn", withdrawn_at: "2026-02-18T10:20:00Z", reason: "Attack is over", action_type: "discard", rate_bps: null })
+    await renderPage()
+    expect(why()).toHaveTextContent(/^Why it was addedAdded by hand\.$/)
+  })
+
+  it("does not take a withdrawn detector rule for one a person added", async () => {
+    serve({ ...correlatedMitigation, vector: "unknown", policy_decision: null, status: "withdrawn", withdrawn_at: "2026-02-18T10:20:00Z", reason: "Attack is over" })
+    await renderPage()
+    expect(why()).toHaveTextContent(/^Why it was addedThe decision was not recorded when it was added\./)
+    expect(document.body).not.toHaveTextContent("Added by hand")
+  })
+
   it("keeps today's text for a detector rule without a decision", async () => {
     serve({ ...nonCorrelatedMitigation, vector: "unknown", policy_decision: null, reason: "unknown attack detected by edge-sflow (playbook: unknown_conservative)" })
     await renderPage()

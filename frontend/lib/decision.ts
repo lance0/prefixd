@@ -11,7 +11,7 @@ export function decisionReason(mitigation: Mitigation): string {
   if (decision) return "The stored decision can’t be read."
 
   if (addedByHand(mitigation)) {
-    const reason = mitigation.reason.trim()
+    const reason = mitigation.status === "withdrawn" ? "" : mitigation.reason.trim()
 
     return reason ? `Added by hand. ${reason}` : "Added by hand."
   }
