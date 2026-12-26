@@ -3343,11 +3343,31 @@ rules could lapse while the controller is down.
 
 ## Verify before upgrading
 
-`update verify` first shipped in 0.31.0. Use a trusted host `prefixdctl`
-from `prefixd-linux-*.tar.gz` for your architecture, checked as described in
-[Verify a signed release](#verify-a-signed-release). Current builds use cosign
-3.1.6 on `PATH` or, when absent, its pinned Docker image. A different version
-on `PATH` stops the check. Older builds through 0.31.1 require host cosign.
+### First download of prefixdctl
+
+The first download still trusts this guide and the
+[download script](../../scripts/first-download.sh) it links to. Save that
+script from the same trusted checkout, not from the unverified release.
+On Linux x86_64 or arm64, use a directory only you can write to. Install
+`curl`, `jq`, GNU coreutils and `tar` with gzip. The script uses cosign
+3.1.6 on `PATH` or, if absent, its pinned image through local Docker.
+A different cosign version stops the check.
+
+```sh
+sh /path/to/first-download.sh v0.31.1
+```
+
+Replace `v0.31.1` with the exact target tag. The script checks the release
+signature, workflow, version and architecture-specific archive digest before
+extracting `./prefixdctl`. It never runs the download or replaces an existing
+`prefixdctl`. Use a new directory or move the previous binary aside first.
+
+### Check the upgrade
+
+`update verify` first shipped in 0.31.0. Builds through 0.31.1 require host
+cosign even if the download used Docker. Current builds also support the
+pinned image. For the full release check, see
+[Verify a signed release](#verify-a-signed-release).
 
 From your Compose checkout, run the check before editing `.env`, pulling
 images, staging replacement Compose files or stopping services. For example,

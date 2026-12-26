@@ -501,6 +501,73 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn first_download_uses_the_same_image_and_claims_for_both_triggers() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        // No installed cosign, network, or Docker daemon. Record the actual
+        // arguments and refuse both signatures, even on a host with cosign.
+        for name in ["env", "id", "jq", "mktemp", "rm", "uname", "cp"] {
+            symlink(format!("/usr/bin/{name}"), dir.join(name)).unwrap();
+        }
+        let fixture = root.join("tests/fixtures/update");
+        let manifest = fs::read(fixture.join(MANIFEST)).unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+        let commit = data["release"]["commit"].as_str().unwrap();
+        let tag = data["release"]["tag"].as_str().unwrap();
+        for (name, body) in [
+            (
+                "curl",
+                r#"while [ "$1" != -o ]; do shift; done
+case $2 in *.json) cp "$FIXTURE/${2##*/}" "$2";; *) : > "$2";; esac"#
+                    .to_owned(),
+            ),
+            (
+                "docker",
+                format!(
+                    r#"while [ "$#" -gt 1 ] && [ "$2" != version ] && [ "$2" != verify-blob ]; do shift; done
+printf '%s\n' "$1" >> calls
+if [ "$2" = version ]; then echo '{{"gitVersion":"{VERSION}"}}'; exit 0; fi
+shift 4
+while [ "$#" -gt 1 ]; do printf '%s\n' "$1" >> calls; shift; done
+exit 1"#
+                ),
+            ),
+        ] {
+            let path = dir.join(name);
+            fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let out = std::process::Command::new("/bin/sh")
+            .arg(root.join("scripts/first-download.sh"))
+            .arg(tag)
+            .env_clear()
+            .env("PATH", dir)
+            .env("FIXTURE", fixture)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("not verified: release signature"));
+        assert!(!dir.join("prefixdctl").exists());
+        let mut expected = vec![IMAGE.to_owned()];
+        for (event, reference) in [
+            ("workflow_run", "refs/heads/main"),
+            ("push", &format!("refs/tags/{tag}")),
+        ] {
+            expected.push(IMAGE.to_owned());
+            for (flag, value) in required_claims(event, reference, commit) {
+                expected.extend([flag.to_owned(), value]);
+            }
+        }
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        assert_eq!(calls.lines().collect::<Vec<_>>(), expected);
+    }
+
     #[test]
     fn documented_image_and_version_match_the_verifier() {
         let docs =
