@@ -79,7 +79,7 @@ pub async fn change_upstreams(
                 }
                 error => error,
             })?;
-        let mut response = MitigationResponse::from(&row);
+        let mut response = MitigationResponse::for_operator(&row);
         response.show_upstreams(&row, &state).await;
         // Only publish durable state. Expiry publishes its own event after withdrawal.
         if !matches!(outcome, ChangeOutcome::Unchanged) && turn.ensure().is_ok() {

@@ -13,6 +13,9 @@ prefixd -> speaker -> your edge router -> transit provider
 |--- prefixd can check this ---|-- you must check this --|
 ```
 
+With a VPN default scope, check the router's import policy before confirming.
+This blackhole goes into the global routing table and may not stop traffic in a VRF unless the router imports the route into that VRF.
+
 Only an Admin can create or change such a blackhole, by hand, for at most one hour.
 Detectors never do.
 

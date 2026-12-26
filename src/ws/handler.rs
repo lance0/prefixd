@@ -74,7 +74,11 @@ async fn handle_socket(
     let send_task = async move {
         loop {
             match rx.recv().await {
-                Ok(msg) => {
+                Ok(mut msg) => {
+                    // Shared frames only invalidate the signed-in reader's list.
+                    if let WsMessage::DiversionUpdated { diversion } = &mut msg {
+                        diversion.redact_for_viewer();
+                    }
                     let json = match serde_json::to_string(&msg) {
                         Ok(j) => j,
                         Err(e) => {
