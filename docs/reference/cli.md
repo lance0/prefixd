@@ -1683,7 +1683,9 @@ optional, accepted for older scripts and ignored.
 
 The entry is saved before covered withdrawals run. The request withdraws
 overlapping blackholes and non-host FlowSpec rules, and active scrubber
-diversions for covered addresses drain on the next 5-second scrubber pass. Table
+diversions for covered addresses begin draining on the next 5-second scrubber
+pass and stay `withdrawing` until their
+[absence is confirmed](../how-to/scrubber-diversion.md#read-the-evidence-and-failure-state). Table
 output lists each withdrawn mitigation ID on stdout and notes that covered host
 FlowSpec rules are not withdrawn. If the response carries `withdrawal_error`, the command prints
 the warning on stderr, adds the host FlowSpec note there, and exits 9; stdout

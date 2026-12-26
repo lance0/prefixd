@@ -45,8 +45,9 @@ The quickstart's `cli.token` is an Operator token. Steps marked **Admin** need a
   ```bash
   prefixdctl safelist add 203.0.113.10/32 --reason "hold off while investigating"
   ```
-- Safelisting blocks all new FlowSpec rules, blackholes, provider blackholes and diversions.
-- It withdraws overlapping blackholes and subnet FlowSpec rules at once, and drains overlapping diversions within 5 seconds.
+- Safelisting blocks new FlowSpec rules, blackholes, provider blackholes and diversions for that destination.
+- It does not block a [source-only rule](vpn-flowspec.md) in a VRF. Such a rule matches on where traffic comes from, so it can still drop traffic to a protected address.
+- It withdraws overlapping blackholes and subnet FlowSpec rules at once, and starts to withdraw overlapping diversions within 5 seconds. A diversion is gone only when `prefixdctl diversions list` no longer shows it as `withdrawing`; that takes at least 30 seconds, or 2 minutes after a controller restart.
 - It does not withdraw an existing `/32` or `/128` FlowSpec rule; withdraw that rule too.
 - Remove the entry later with `prefixdctl safelist remove 203.0.113.10/32`.
 
@@ -69,6 +70,8 @@ Role: **Admin**.
 ## 3. Withdraw everything
 
 Pause automation first (step 2) so detectors do not add rules back.
+
+**Several locations:** steps 2 and 3 act on one location (POP) only. Repeat both, and the check at the end, with `PREFIXD_API` or the dashboard of each location.
 
 **FlowSpec, local blackholes and provider blackholes** (**Operator** or **Admin**):
 - Dashboard: open **Rules**, select rows (up to 100 at once), click **Withdraw selected** and confirm.
@@ -95,8 +98,9 @@ prefixdctl diversions list
 **Only the dashboard is down:** steps 1 to 3 still work with `prefixdctl`.
 
 **PostgreSQL is down, prefixd runs:** nothing can be changed; prefixd answers `503`.
-Diversions end within 30 seconds. Leased rules are renewed only up to their TTL.
-Unleased rules stay. If the rules must go now, continue below.
+Diversions end within 30 seconds. prefixd keeps renewing leased rules for
+a limited time, so a rule can stay for minutes after its own end
+([the exact limit](failover-and-backup.md#how-long-can-a-rule-remain)). Unleased rules stay. If the rules must go now, continue below.
 
 **prefixd is down:** first look at what ends by itself.
 
