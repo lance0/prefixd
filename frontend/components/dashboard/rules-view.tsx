@@ -9,13 +9,14 @@ import { DiversionsUnknownNotice, DivertedIndicator } from "@/components/dashboa
 import { ExportButton, Filters, List, Name, SelectFilter, TextFilter, type Column, type Option } from "@/components/dashboard/list"
 import { useNowView } from "@/components/dashboard/now-provider"
 import { PageHeader } from "@/components/dashboard/page-header"
+import { Match } from "@/components/dashboard/provider-status"
 import { RulePanel, useRuleKeys } from "@/components/dashboard/rule-details"
 import { describeMatch } from "@/components/dashboard/flowspec-preview"
 import { Address, RuleAction, RuleEnd, StatusDot, StatusWord } from "@/components/dashboard/rule-parts"
 import { WithdrawProvider } from "@/components/dashboard/withdraw-provider"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
-import { useConfigInventory, useMitigation, usePops } from "@/hooks/use-api"
+import { useConfigInventory, useConfigSettings, useMitigation, usePops } from "@/hooks/use-api"
 import { HOUR, useAttackRates } from "@/hooks/use-attack-rates"
 import { useList, type ListSource } from "@/hooks/use-list"
 import { steadyState } from "@/hooks/use-now"
@@ -23,8 +24,8 @@ import { useNames, useSteady } from "@/hooks/use-overview"
 import { usePermissions } from "@/hooks/use-permissions"
 import { useUrlFilters } from "@/hooks/use-url-filters"
 import { openAddRule } from "@/lib/add-rule"
-import { apiErrorMessage, formatRoutingScope, getAllMitigations, getMitigations, isNotFound, type Mitigation } from "@/lib/api"
-import { matchWords, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
+import { apiErrorMessage, formatRoutingScope, getAllMitigations, getMitigations, isNotFound, readBlackholeSettings, type Mitigation } from "@/lib/api"
+import { ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
 import { forRecord } from "@/lib/rule-state"
 
 const FILTERS = ["q", "status", "customer", "pop"] as const
@@ -97,9 +98,9 @@ const COLUMNS: Column<RuleRow>[] = [
         <DivertedIndicator host={mitigation.victim_ip} scope={mitigation.vpn_scope?.identity ?? null} pop={mitigation.pop} />
       </>
     ),
-    below: (row) => <span className="flex flex-wrap items-center gap-x-2 gap-y-1"><State row={row} /><RuleAction rule={row.mitigation} />{row.state.group === "ended" ? null : <RuleEnd row={row} />}</span>,
+    below: (row) => <span className="flex flex-wrap items-center gap-x-2 gap-y-1"><State row={row} /><RuleAction rule={row.mitigation} />{row.state.group === "ended" ? null : <RuleEnd row={row} />}{row.mitigation.upstreams ? <span className="basis-full text-muted-foreground"><Match row={row} /></span> : null}</span>,
   },
-  { label: "Rule", className: "w-72 @max-4xl:w-40", cell: ({ mitigation }) => <span className="flex items-center gap-2.5 whitespace-nowrap"><RuleAction rule={mitigation} /><span title={describeMatch(mitigation)} className="text-muted-foreground @max-4xl:hidden">{matchWords(mitigation)}</span></span> },
+  { label: "Rule", className: "w-72 @max-4xl:w-40", cell: (row) => <span className="flex items-center gap-2.5 whitespace-nowrap"><RuleAction rule={row.mitigation} /><span title={row.mitigation.upstreams ? undefined : describeMatch(row.mitigation)} className="truncate text-muted-foreground @max-4xl:hidden"><Match row={row} /></span></span> },
   { label: "Attack", className: "w-40 max-w-40 @max-3xl:hidden", cell: ({ mitigation }) => <Name>{vectorName(mitigation.vector)}</Name> },
   { label: "Time left", className: "w-36", cell: (row) => <End row={row} /> },
 ]
@@ -130,6 +131,8 @@ function Rules() {
   const isByEnd = hasTimeLeft && sort === "end"
   const router = useRouter()
   const { canWithdraw, isAdmin, role } = usePermissions()
+  const { data: config } = useConfigSettings()
+  const canBlackhole = isAdmin && readBlackholeSettings(config?.settings)?.enabled !== false
   const { context } = useNowView()
   const names = useNames()
   const { attackOf } = useAttackRates(HOUR)
@@ -171,7 +174,7 @@ function Rules() {
       <PageHeader
         title="Rules"
         note={<>What prefixd limits, drops or marks, the {isByEnd ? "next to end" : "newest"} first. Routers do not report whether they apply a rule.{role === "viewer" ? " Only an operator or admin can add or change rules." : null}</>}
-        actions={<>{canWithdraw ? <AddByHand canBlackhole={isAdmin} /> : null}<ExportButton name="mitigations" headers={CSV} read={async () => (await getAllMitigations(queryOf(values))).map(csvRow)} isEmpty={!list.rows?.length || list.isOld || list.error !== undefined} /></>}
+        actions={<>{canWithdraw ? <AddByHand canBlackhole={canBlackhole} /> : null}<ExportButton name="mitigations" headers={CSV} read={async () => (await getAllMitigations(queryOf(values))).map(csvRow)} isEmpty={!list.rows?.length || list.isOld || list.error !== undefined} /></>}
       />
       <Filters onClear={isFiltered ? clear : null}>
         <TextFilter key={cleared} label="Search rules" placeholder="Address, customer or ID" value={values.q} onChange={(q, isStep) => change({ q }, isStep)} />
