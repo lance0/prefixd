@@ -238,6 +238,8 @@ pub struct LeaseKeeper {
     readd_requested: tokio::sync::Notify,
     /// Wakes renewal at once when the bound is refreshed after a stop.
     renew_requested: tokio::sync::Notify,
+    /// The renewal loop finished an attempt, whatever its result.
+    renewal_tried: tokio::sync::Notify,
     fence: Option<std::sync::Arc<crate::fence::ControllerFence>>,
     /// False in dry-run, which sends no speaker mutation.
     renewing: bool,
@@ -272,6 +274,7 @@ impl LeaseKeeper {
             readd: AtomicBool::new(true),
             readd_requested: tokio::sync::Notify::new(),
             renew_requested: tokio::sync::Notify::new(),
+            renewal_tried: tokio::sync::Notify::new(),
             fence: None,
             renewing: true,
             confirmation_changed: tokio::sync::Notify::new(),
@@ -725,6 +728,13 @@ impl LeaseKeeper {
         }
     }
 
+    /// Wait until the renewal loop has tried once, at most `limit`. A start that
+    /// fails after this has still renewed the lease, and a speaker that does not
+    /// answer cannot hold up the start.
+    pub async fn first_renewal(&self, limit: Duration) {
+        let _ = tokio::time::timeout(limit, self.renewal_tried.notified()).await;
+    }
+
     pub(crate) fn metric_state(&self, epoch: Option<u64>) -> LeaseState {
         let held = self.held.lock().unwrap();
         self.project(&held, epoch.is_some(), Instant::now()).0
@@ -873,6 +883,7 @@ pub async fn run_lease_renewals(
                 _ = keeper.renew_requested.notified() => {}
             }
             keeper.renew_once(leases).await;
+            keeper.renewal_tried.notify_one();
         }
     };
     let probes = async {

@@ -76,6 +76,10 @@ pub struct MockRepository {
     /// Runs before the next live read for an observation.
     #[cfg(test)]
     pub before_observation: Mutex<Option<std::sync::Arc<MockPause>>>,
+    #[cfg(test)]
+    pub before_upstream_change: Mutex<Option<std::sync::Arc<MockPause>>>,
+    #[cfg(test)]
+    pub fail_upstream_commit: std::sync::atomic::AtomicBool,
     /// Every event outcome write fails.
     pub fail_event_outcomes: std::sync::atomic::AtomicBool,
     /// Runs after an unban plan committed and before its acknowledgement.
@@ -921,6 +925,10 @@ impl MockRepository {
             fail_observed_writes: Default::default(),
             #[cfg(test)]
             before_observation: Default::default(),
+            #[cfg(test)]
+            before_upstream_change: Default::default(),
+            #[cfg(test)]
+            fail_upstream_commit: Default::default(),
             #[cfg(test)]
             after_event_insert: Default::default(),
             #[cfg(test)]
@@ -3416,6 +3424,7 @@ impl RepositoryTrait for MockRepository {
     async fn finish_withdrawal(
         &self,
         request: &WithdrawalRequest,
+        unreached: &[crate::domain::UnreachedRouter],
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<Option<Mitigation>> {
         let mut mitigations = self.mitigations.lock().unwrap();
@@ -3447,6 +3456,11 @@ impl RepositoryTrait for MockRepository {
             mitigation.expire();
         } else {
             mitigation.withdraw(Some(pending.reason.clone()));
+        }
+        if let Some(upstreams) = &mut mitigation.upstreams
+            && !unreached.is_empty()
+        {
+            upstreams.withdrawn_not_established = unreached.to_vec();
         }
         audit.push(pending.audit_entry(mitigation));
         pending.completed_at = Some(Timestamp::now());
@@ -3735,6 +3749,79 @@ impl RepositoryTrait for MockRepository {
         #[cfg(test)]
         run_once(&self.after_admission);
         Ok(())
+    }
+
+    async fn change_upstreams(
+        &self,
+        change: &crate::domain::UpstreamChange<'_>,
+        guard: &crate::domain::UnbanCommitGuard<'_>,
+    ) -> Result<Option<Mitigation>> {
+        #[cfg(test)]
+        pause_once(&self.before_upstream_change).await;
+        let bindings = self.speaker_bindings.lock().unwrap();
+        let mut rows = self.mitigations.lock().unwrap();
+        let withdrawals = self.withdrawals.lock().unwrap();
+        let safelist = self.safelist.lock().unwrap();
+        let mut audit = self.audit.lock().unwrap();
+        let expected = change.expected;
+        if bindings.pops.get(&expected.pop).copied() != change.target_id {
+            return Err(crate::domain::binding_mismatch());
+        }
+        let index = rows
+            .iter()
+            .position(|m| m.mitigation_id == expected.mitigation_id)
+            .ok_or_else(crate::domain::upstream_conflict)?;
+        if withdrawals
+            .iter()
+            .any(|w| w.mitigation_id == expected.mitigation_id && w.completed_at.is_none())
+        {
+            return Err(crate::domain::upstream_conflict());
+        }
+        for entry in safelist.iter() {
+            if safelist_overlaps(&entry.prefix, &expected.victim_ip)? {
+                return Err(crate::domain::extension_safelisted(&expected.victim_ip));
+            }
+        }
+        let mut updated = rows[index].clone();
+        if !change.apply(&mut updated, change.clock.now())? {
+            guard.ensure_held()?;
+            return Ok(None);
+        }
+        #[cfg(test)]
+        if self
+            .fail_extension_audit
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(PrefixdError::StorageUnavailable);
+        }
+        let active = if updated.expires_at < expected.expires_at {
+            rows.iter()
+                .filter(|m| m.pop == expected.pop && m.is_active())
+                .map(|m| {
+                    if m.mitigation_id == expected.mitigation_id {
+                        &updated
+                    } else {
+                        m
+                    }
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        guard.enter_commit(active, change.deadline)?;
+        #[cfg(test)]
+        if self
+            .fail_upstream_commit
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(PrefixdError::CreationCommitUnknown(sqlx::Error::Io(
+                std::io::ErrorKind::ConnectionReset.into(),
+            )));
+        }
+        audit.extend(change.audits(&updated));
+        rows[index] = updated.clone();
+        Ok(Some(updated))
     }
 
     async fn extend_flowspec_lifetime(
@@ -4301,6 +4388,28 @@ impl RepositoryTrait for MockRepository {
                 m.is_active()
                     && m.expires_at <= now
                     && pop.is_none_or(|pop| m.pop == pop)
+                    && !withdrawals
+                        .iter()
+                        .any(|r| r.mitigation_id == m.mitigation_id && r.completed_at.is_none())
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn ending_upstream_blackholes(
+        &self,
+        pop: &str,
+        until: jiff::Timestamp,
+    ) -> Result<Vec<Mitigation>> {
+        let mitigations = self.mitigations.lock().unwrap();
+        let withdrawals = self.withdrawals.lock().unwrap();
+        Ok(mitigations
+            .iter()
+            .filter(|m| {
+                m.is_active()
+                    && m.upstreams.is_some()
+                    && m.expires_at <= until
+                    && m.pop == pop
                     && !withdrawals
                         .iter()
                         .any(|r| r.mitigation_id == m.mitigation_id && r.completed_at.is_none())
@@ -5536,7 +5645,7 @@ mod unban_plan_tests {
         );
         // The pending request still completes under its stored version token.
         let completed = repo
-            .finish_withdrawal(&commit.requests[0], None)
+            .finish_withdrawal(&commit.requests[0], &[], None)
             .await
             .unwrap()
             .expect("pending intent must still complete");

@@ -106,6 +106,7 @@
           "not_shown": {
             "address-lookups-and-migration-043": "Migration 043 needs no separate operator action.",
             "gobgp-network-service": "The image-only path excludes GoBGP and directs it to the network service guide.",
+            "ready-record-and-migration-046": "Migration 046 only adds a table; the bundled database accepts the row.",
             "transit-providers-and-migration-045": "Migration 045 changes no rule and runs during the shared database stop."
           }
         }

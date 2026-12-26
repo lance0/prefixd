@@ -765,6 +765,9 @@ pub async fn health_detail(
                 .health_summary(epoch, fresh_sessions, now)
         })
     });
+    let upstream_not_sent = state.fence.with_observation_epoch(|epoch| {
+        (state.export_evidence).upstream_not_sent(epoch, &state.settings.blackhole)
+    });
     let flowspec_exports = state.announcer.flowspec_export_observer().map(|_| {
         state.fence.with_observation_epoch(|epoch| {
             crate::domain::FlowSpecExportSummary::from(
@@ -837,6 +840,12 @@ pub async fn health_detail(
                     message: "An active blackhole is committed to no Established peer; see speaker.blackhole_exports.unexported.".into(),
                 });
             }
+        }
+        if upstream_not_sent {
+            reasons.push(HealthReason {
+                code: "upstream_blackhole_not_sent".into(),
+                message: "A blackhole is not known to be sent to the edge routers of every selected provider; see upstreams in the rule detail.".into(),
+            });
         }
         if let Some(exports) = &flowspec_exports {
             if exports.historical {

@@ -57,9 +57,19 @@ def check_intent(row, prefix, providers):
     assert not frozen.get("large_communities"), frozen
     if providers:
         expected = [{"name": name, "selected": name in providers} for name in BOTH]
-        assert sorted(row["upstreams"], key=lambda p: p["name"]) == expected, row
+        # `state` and `warning` change with every pass; see `state_problems`.
+        shown = [{key: p[key] for key in ("name", "selected")} for p in row["upstreams"]]
+        assert sorted(shown, key=lambda p: p["name"]) == expected, row
     else:
         assert "upstreams" not in row, row
+
+
+def state_problems(row, providers):
+    expected = {
+        name: "sent_to_edge_router" if name in providers else "not_selected" for name in BOTH
+    }
+    shown = {p["name"]: p.get("state") for p in row["upstreams"]}
+    return [] if shown == expected else [f"provider states {shown}, expected {expected}"]
 
 
 def check_refusal(reply, code):
@@ -257,6 +267,13 @@ class PrefixdLab(router.RtbhLab, BlackholeLab):
         for prefix in (router.V4_A, router.V6_A):
             mid = self.create(prefix, (A,))
             self.installed(label, prefix, (A,))
+            if prefix == router.V4_A:
+                # A pass runs every 5 s.
+                self.wait_until(
+                    label + "-display",
+                    lambda mid=mid: state_problems(self.api("GET", f"/v1/mitigations/{mid}"), (A,)),
+                    seconds=15,
+                )
             self.end(mid)
             self.gone(label + "-withdrawn", prefix)
 

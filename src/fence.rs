@@ -33,6 +33,9 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// The holder checks its fence session this often, each check bounded by the same time.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
+/// The whole ready record, with a COMMIT that waits for a slow disk.
+const READY_RECORD_LIMIT: Duration = Duration::from_secs(15);
+
 /// Server-side keepalives bound how long PostgreSQL keeps a crashed host's
 /// session, and so its lock: about 10 s idle plus three 5 s probes.
 const FENCE_SESSION_SETUP: &str = "SELECT set_config('tcp_keepalives_idle', '10', false), \
@@ -302,9 +305,10 @@ pub async fn acquire_for_maintenance(
 }
 
 // Driver text can include connection details or the offending row.
-fn safelist_error(error: sqlx::Error) -> PrefixdError {
+fn session_error(error: sqlx::Error, failed: &'static str) -> PrefixdError {
     let code = error.as_database_error().and_then(|db| db.code());
     let cause = match code.as_deref() {
+        Some("25006") => "database is read-only",
         Some("42501") => "permission denied",
         Some("57014") => "statement canceled or timed out",
         Some("55P03") => "lock unavailable",
@@ -314,12 +318,12 @@ fn safelist_error(error: sqlx::Error) -> PrefixdError {
         Some(_) => "database rejected statement",
         None => "fence connection or protocol error",
     };
-    tracing::warn!(
-        cause,
-        sqlstate = code.as_deref(),
-        "configured safelist import failed"
-    );
-    PrefixdError::Config("configured safelist import failed".into())
+    tracing::warn!(cause, sqlstate = code.as_deref(), "{failed}");
+    PrefixdError::Config(format!("{failed}: {cause}"))
+}
+
+fn safelist_error(error: sqlx::Error) -> PrefixdError {
+    session_error(error, "configured safelist import failed")
 }
 
 struct PendingSafelist {
@@ -376,17 +380,76 @@ async fn import_safelist(
         .map_err(safelist_error)
 }
 
+/// Record that this controller became ready, on the advisory-lock session for
+/// the same reason as [`import_safelist`]. The row proves that a version got as
+/// far as serving, so nothing may act as the active controller before it.
+///
+/// The statement has its own, shorter limit, so a locked table fails before
+/// COMMIT is sent. If a COMMIT outlasts even the whole limit, the row can exist
+/// although this fails: that claims too much rather than too little.
+async fn record_ready(connection: &mut PgConnection, owner: &str) -> Result<()> {
+    let record = async {
+        let mut tx = connection.begin().await?;
+        sqlx::query("SET LOCAL statement_timeout = '4s'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO controller_ready (owner, version, ready_at) VALUES ($1, $2, now())
+             ON CONFLICT (owner) DO UPDATE SET version = EXCLUDED.version,
+                 ready_at = EXCLUDED.ready_at",
+        )
+        .bind(owner)
+        .bind(env!("CARGO_PKG_VERSION"))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await
+    };
+    tokio::time::timeout(READY_RECORD_LIMIT, record)
+        .await
+        .map_err(|_| PrefixdError::Config("controller ready record failed: timed out".into()))?
+        .map_err(|error| session_error(error, "controller ready record failed"))
+}
+
+/// A controller whose start is not finished. It keeps the fence session it got,
+/// but does not poll for one it did not get: a standby can take over only once
+/// it can answer.
+#[must_use = "the fence is neither watched nor polled for until `ready`"]
+pub struct StartingController {
+    fence: Arc<ControllerFence>,
+    options: PgConnectOptions,
+    owner: String,
+    held: Option<PgConnection>,
+    pending: Option<PendingSafelist>,
+    poll: Duration,
+    check: Duration,
+}
+
+impl StartingController {
+    /// Call with the port open and the certificate loaded, before any request is
+    /// answered and any task starts that writes to the database or changes
+    /// routes. Lease renewal may already run: it does neither. The holder of the
+    /// fence records that it is ready; a failure ends the start. A standby goes
+    /// on without a record and writes it at its takeover. Returns the task that
+    /// keeps or takes the fence.
+    pub async fn ready(mut self) -> Result<tokio::task::JoinHandle<()>> {
+        if let Some(connection) = self.held.as_mut() {
+            record_ready(connection, &self.owner).await?;
+        }
+        Ok(tokio::spawn(maintain(self)))
+    }
+}
+
 /// Publish the first active tenure only after the configured exemptions
 /// commit. Only a standby needs to retain a copy for its first promotion.
 pub async fn start_controller(
     options: PgConnectOptions,
-    key: i64,
+    owner: &str,
     prefixes: &[String],
     repo: Arc<dyn RepositoryTrait>,
     inventory: Arc<Inventory>,
     poll: Duration,
     check: Duration,
-) -> Result<(Arc<ControllerFence>, tokio::task::JoinHandle<()>)> {
+) -> Result<(Arc<ControllerFence>, StartingController)> {
     for prefix in prefixes {
         crate::config::parse_safelist_prefix(prefix)
             .map_err(|error| PrefixdError::Config(format!("configured safelist: {error}")))?;
@@ -403,7 +466,7 @@ pub async fn start_controller(
              FROM unnest($2::text[]) WITH ORDINALITY AS configured(prefix, n)
              ORDER BY n) END FROM attempt",
     )
-    .bind(key)
+    .bind(fence_lock_key(owner))
     .bind(prefixes)
     .fetch_one(&mut connection);
     let (acquired, removals) = tokio::time::timeout(POLL_INTERVAL, attempt)
@@ -432,29 +495,31 @@ pub async fn start_controller(
         startup,
     });
     let fence = Arc::new(ControllerFence::new(held.is_some()));
-    let task = tokio::spawn(maintain(
-        fence.clone(),
+    let starting = StartingController {
+        fence: fence.clone(),
         options,
-        key,
+        owner: owner.to_owned(),
         held,
         pending,
         poll,
         check,
-    ));
-    Ok((fence, task))
+    };
+    Ok((fence, starting))
 }
 
 // Process exit closes the session and releases the lock, so a graceful
 // drain stays fenced. An RPC already in flight runs to its own deadline.
-async fn maintain(
-    fence: Arc<ControllerFence>,
-    options: PgConnectOptions,
-    key: i64,
-    mut held: Option<PgConnection>,
-    mut pending: Option<PendingSafelist>,
-    poll: Duration,
-    check: Duration,
-) {
+async fn maintain(starting: StartingController) {
+    let StartingController {
+        fence,
+        options,
+        owner,
+        mut held,
+        mut pending,
+        poll,
+        check,
+    } = starting;
+    let key = fence_lock_key(&owner);
     loop {
         fence.set(held.is_some());
         match held.as_mut() {
@@ -490,6 +555,10 @@ async fn maintain(
                                 Duration::from_millis(750),
                             )
                             .await;
+                        }
+                        if let Err(error) = record_ready(&mut connection, &owner).await {
+                            tracing::warn!(%error, "remaining in standby without a ready record");
+                            continue;
                         }
                         Some(connection)
                     }
