@@ -5542,6 +5542,7 @@ prefixdctl migrations
 - [Attacks sent by customers and migration 042](#attacks-sent-by-customers-and-migration-042): replace copied cleanup SQL (sent attacks kept 90 days) and review `event.outgoing_only` filters and custom vacuum settings.
 - [Separate detector incidents and migration 041](#separate-detector-incidents-and-migration-041): update health and webhook clients, and match both incident log messages.
 - [Transit providers and migration 045](#transit-providers-and-migration-045): only with provider blackholes, add `blackhole.upstreams` and check it.
+- [FastNetMon SYN and ACK floods in the notify script](#fastnetmon-syn-and-ack-floods-in-the-notify-script): only with `prefixd-fastnetmon.sh`, replace installed copies after the upgrade and check the `ack_flood` playbook.
 - [Move rustbgpd to 0.90.2](#move-rustbgpd-to-0902): read before the separate speaker update.
 
 Run the commands below in the deployment directory with Bash. `new` is the new release checkout; set `api` to your trusted local origin if not using `http://localhost`. Continue only after each command succeeds.

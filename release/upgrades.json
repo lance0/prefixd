@@ -101,6 +101,11 @@
               "when": "after",
               "text": "Move rustbgpd to 0.90.2 when a BGP session restart is safe.",
               "guide": "docs/how-to/upgrading.md#move-rustbgpd-to-0902"
+            },
+            {
+              "when": "after",
+              "text": "Replace installed copies of prefixd-fastnetmon.sh and check the ack_flood playbook.",
+              "guide": "docs/how-to/upgrading.md#fastnetmon-syn-and-ack-floods-in-the-notify-script"
             }
           ],
           "not_shown": {
