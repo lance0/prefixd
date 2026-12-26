@@ -530,7 +530,7 @@ each selected provider on a live enforced row:
 | --- | --- |
 | `sent to edge router. Drop not confirmed.` | Pass read this version of the row (`updated_at`) before it read local routes, exports and sessions; local route equals frozen route; every router listed for it Established and committed |
 | `waiting for session` | Local route known, no unknown/uncommitted router, at least one router listed for it not Established |
-| `unknown` | Anything else: no later pass, local route absent/different, failed/partial/unobserved read, Established router withholds/pends, config provider missing/marker differs |
+| `unknown` | Anything else: no later pass, local route absent/different, failed/partial/unobserved read, Established router withholds/pends, link-local router address on more than one peer, config provider missing/marker differs |
 
 Unknown beats down beats sent. A row that no pass has read is `unknown` with the text that it
 is not checked yet and when the next check starts; each other cause has its own text. A
@@ -543,7 +543,8 @@ If a listed router was not Established at withdrawal or expiry, store and show p
 the router.` The sessions are read after the delete and before the end is saved, once per
 request or pass and for at most 3 seconds; an interactive request gets what its delete left of
 the 3 seconds. A failed read is not repeated for that batch and never stops a withdrawal. If the
-read failed, the provider left the configuration or an enforced rule ended in dry-run mode,
+read failed, more than one peer has the router's link-local address and one is up, the provider
+left the configuration or an enforced rule ended in dry-run mode,
 `router` is absent and the text is `The rule ended. prefixd could not check the edge routers for
 {provider}. Check the router.` In dry-run mode nothing is withdrawn at the speaker or read.
 

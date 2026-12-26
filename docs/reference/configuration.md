@@ -1630,7 +1630,7 @@ blackhole:
 | `name` | The provider's name in requests and answers | Empty, longer than 64 bytes, with surrounding spaces or control characters, or used twice |
 | `marker` | Internal large community (`global:local1:local2`) that the edge router matches to pass the route to this provider | Used twice, or also in `large_communities` |
 | `prefixes` | Networks for which the provider agreed to accept blackholes | An empty list, a network twice, one with host bits set (`203.0.113.7/24`) or an IPv4-mapped one |
-| `edge_routers` | Speaker peers that carry the route to this provider, not the provider's own addresses | An empty list, an address twice or an IPv4-mapped one |
+| `edge_routers` | Speaker peers that carry the route to this provider, not the provider's own addresses. If the speaker has the same link-local address as a peer on more than one interface, the state of this provider is always `unknown` | An empty list, an address twice or an IPv4-mapped one |
 | `tested_ipv4`, `tested_ipv6` | Date of the last practice test for each family. Leave it out if there was none | Not a date. Write `YYYY-MM-DD` |
 
 A nonempty list also needs `enabled: true`, `leased: true` and a speaker with the

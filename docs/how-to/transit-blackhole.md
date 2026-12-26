@@ -195,6 +195,7 @@ lower value of both sides counts. The same is true for a withdrawal: see
 | The speaker had a different route | Find out what else writes routes to this speaker |
 | Edge router … is connected, but the speaker did not send it the route | See the `Export:` lines of `prefixdctl mitigations get` for the reason, often the export policy or a missing address family |
 | Edge router … is not a peer of the speaker | Correct `edge_routers` in `blackhole.upstreams` |
+| The speaker has more than one peer with the address … | Check the edge router by hand. Give its session to the speaker an address that no other peer has |
 | Provider … is no longer in the configuration, or its marker changed | Check the edge router by hand. Put the provider back, or withdraw the rule |
 
 Two more texts can follow the line of a selected provider: the address is no longer in
