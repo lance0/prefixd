@@ -1075,7 +1075,7 @@ whole rule.
 # Single mitigation; blackholes and FlowSpec rules alike, by ID
 prefixdctl mitigations withdraw <id> --reason "false positive"
 
-# Multiple mitigations over the bulk route (split into chunks of 100)
+# Several mitigations; results print after every 20
 prefixdctl mitigations withdraw <id1> <id2> --reason "false positive wave"
 
 # Every active mitigation: lists targets, asks for confirmation (--yes without a terminal)
@@ -1091,10 +1091,23 @@ The CLI refuses a blank reason before sending the request. The authenticated
 API identity supplies the actor. `--operator` is optional, accepted for older
 scripts and ignored; the CLI does not send it.
 
-A single ID calls `POST /v1/mitigations/{id}/withdraw` and keeps the existing
-single-rule output and exit codes: exit 0 on `200`, exit 1 on `202` pending or
-`503` unknown, exit 3 on transport failure, exit 4 on `401`/`403`, exit 5 on
-`404`, and exit 6 on `400`/`422`.
+For a single ID, the command exits 0 only when the controller answers `200`, meaning deletion
+completion was committed. A `202` means the withdrawal was saved but completion
+is unconfirmed: the command prints to stderr that it is pending, names the
+`operation_id` and says that prefixd retries until completion, then exits 1. With
+`-f json`, a validated `200` or `202` answer is printed as JSON on stdout,
+including `operation_id` for a `202`, and the exit code stays the same; the
+table form prints `Withdrawn mitigation <id>` on stdout or the pending notice on
+stderr. Failures keep their diagnostic on stderr and print nothing on stdout. A
+`503` with `withdrawal: "unknown"` exits 1 with text saying the outcome is
+unknown; check the mitigation and audit before retrying. Other errors follow
+the [Exit Codes](#exit-codes) mapping for their response status (for example
+`400` and `422` use 6, `401` and `403` use 4, and `404` uses 5). Only a
+`not_saved` answer with a compatible refusal code says this attempt saved
+nothing and sent no delete. A missing or contradictory code leaves the outcome
+unknown. A transport failure or unreadable required body stays exit 3. See the
+[withdrawal API](api.md#withdraw-mitigation) for the four outcomes and the
+original immutable actor and reason.
 
 Two or more IDs, or `--all-active`, call `POST /v1/mitigations/withdraw` in
 chunks of at most 20 IDs. Duplicate IDs (including case variants) are sent
