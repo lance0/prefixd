@@ -1,4 +1,6 @@
 mod lifetime;
+mod upstreams;
+pub use upstreams::{__path_change_upstreams, ChangeUpstreamsRequest, change_upstreams};
 mod withdrawal;
 use withdrawal::withdraw_one;
 pub(super) use withdrawal::withdrawal_errors;
@@ -5588,11 +5590,16 @@ async fn create_blackhole(
         Ok(ip) => ip,
         Err(error) => return AppError(error).into_response(),
     };
-    let invalid = if req.confirm_victim_ip.as_deref() != Some(req.victim_ip.as_str()) {
-        Some("confirm_victim_ip must exactly equal victim_ip")
-    } else if req.reason.trim().is_empty() {
-        Some("a blackhole requires a reason")
-    } else if !matches!(req.protocol.as_deref(), None | Some("" | "any"))
+    if req.confirm_victim_ip.as_deref() != Some(req.victim_ip.as_str()) {
+        return AppError(PrefixdError::InvalidRequest(
+            "confirm_victim_ip must exactly equal victim_ip".into(),
+        ))
+        .into_response();
+    }
+    if let Err(error) = upstreams::require_reason(&req.reason) {
+        return AppError(error).into_response();
+    }
+    if !matches!(req.protocol.as_deref(), None | Some("" | "any"))
         || !req.dst_ports.is_empty()
         || req.src_prefix.is_some()
         || !req.src_ports.is_empty()
@@ -5603,21 +5610,27 @@ async fn create_blackhole(
         || req.dscp.is_some()
         || req.expires_at_cap.is_some()
     {
-        Some(
-            "a blackhole takes no protocol, dst_ports, src_prefix, src_ports, fragment, packet_length, tcp_flags, rate_bps, dscp or expires_at_cap",
-        )
-    } else {
-        None
-    };
-    if let Some(message) = invalid {
-        return AppError(PrefixdError::InvalidRequest(message.into())).into_response();
+        return AppError(PrefixdError::InvalidRequest(
+            "a blackhole takes no protocol, dst_ports, src_prefix, src_ports, fragment, packet_length, tcp_flags, rate_bps, dscp or expires_at_cap".into(),
+        )).into_response();
     }
-    if let Err(error) = validate_string_len(&req.reason, "reason", MAX_STRING_LEN)
-        .and_then(|()| validate_string_len(&operator_id, "operator_id", MAX_USERNAME_LEN))
-    {
+    if let Err(error) = upstreams::validate_lengths(&operator_id, &req.reason) {
         return AppError(error).into_response();
     }
-    let upstreams = match select_upstreams(&state.settings.blackhole, &req, victim_ip) {
+    if let Some(field) = req.unknown.keys().next() {
+        let field = field.chars().take(64).collect::<String>();
+        return AppError(PrefixdError::InvalidRequest(format!(
+            "a blackhole takes no field {field:?}"
+        )))
+        .into_response();
+    }
+    let upstreams = match crate::guardrails::select_upstreams(
+        &state.settings.blackhole,
+        &req.upstreams,
+        req.confirm_untested_providers,
+        victim_ip,
+        None,
+    ) {
         Ok(upstreams) => upstreams,
         Err(error) => return AppError(error).into_response(),
     };
@@ -5697,46 +5710,6 @@ async fn create_blackhole(
         StatusCode::CREATED
     };
     (status, Json(response)).into_response()
-}
-
-/// The configured providers a manual blackhole names, or a 400. The caller has
-/// checked the role.
-fn select_upstreams<'a>(
-    config: &'a crate::config::BlackholeConfig,
-    req: &CreateMitigationRequest,
-    victim: IpAddr,
-) -> crate::error::Result<Vec<&'a crate::config::UpstreamConfig>> {
-    let invalid = |message: String| Err(PrefixdError::InvalidRequest(message));
-    // Client text: a bounded, escaped part of it.
-    let quoted = |name: &str| format!("{:?}", name.chars().take(64).collect::<String>());
-    if let Some(field) = req.unknown.keys().next() {
-        return invalid(format!("a blackhole takes no field {}", quoted(field)));
-    }
-    let mut selected = Vec::new();
-    for name in &req.upstreams {
-        let Some(upstream) = config.upstreams.iter().find(|known| known.name == *name) else {
-            return invalid(format!("upstreams: unknown provider {}", quoted(name)));
-        };
-        if selected
-            .iter()
-            .any(|known: &&crate::config::UpstreamConfig| known.name == *name)
-        {
-            return invalid(format!("upstreams: provider {} twice", quoted(name)));
-        }
-        selected.push(upstream);
-    }
-    let mut untested: Vec<_> = selected
-        .iter()
-        .filter(|upstream| !upstream.is_tested(victim))
-        .map(|upstream| upstream.name.clone())
-        .collect();
-    untested.sort_unstable();
-    let mut confirmed = req.confirm_untested_providers.clone();
-    confirmed.sort_unstable();
-    if confirmed != untested {
-        return Err(PrefixdError::UntestedProviders(untested));
-    }
-    Ok(selected)
 }
 
 /// `prefixd_guardrail_rejections_total` reason for a refused blackhole.
@@ -7006,6 +6979,24 @@ mod tests {
             let before = audit_len(&repo).await;
             let victim = "203.0.113.10";
             let bearer = ("authorization", authorization.as_str());
+            let mut invalid = create(victim, Some(victim));
+            invalid["reason"] = json!(" \t");
+            invalid["protocol"] = json!("udp");
+            let (status, answer) = send(
+                &app,
+                "/v1/mitigations",
+                Some(("cookie", admin.as_str())),
+                invalid,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(
+                answer["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("a blackhole requires a reason"),
+                "{answer}"
+            );
             for (auth, body, expected) in [
                 (bearer, create(victim, Some(victim)), StatusCode::FORBIDDEN),
                 (
@@ -7099,7 +7090,20 @@ mod tests {
                       edge_routers: [198.51.100.9], tested_ipv4: 2026-12-01}]",
                 )
                 .unwrap();
+                Arc::get_mut(&mut state).unwrap().settings.blackhole.leased = true;
+                let state = state
+                    .with_lease(Arc::new(crate::domain::LeaseKeeper::new("test".into(), 60)))
+                    .unwrap();
                 let app = crate::api::create_test_router(state);
+                let change = |answer: &Value| {
+                    let id = answer["mitigation_id"].as_str().unwrap();
+                    (
+                        format!("/v1/mitigations/{id}/upstreams"),
+                        json!({
+                            "upstreams": [], "ttl_seconds": 900, "expected_updated_at": answer["updated_at"], "reason": "still needed"
+                        }),
+                    )
+                };
                 let request = |victim: &str| {
                     let mut body = create(victim, Some(victim));
                     body["upstreams"] = json!(["transit-a"]);
@@ -7109,6 +7113,9 @@ mod tests {
                 if mode != AuthMode::Credentials {
                     let (status, answer) = send(&app, path, None, request("203.0.113.10")).await;
                     assert_eq!(status, StatusCode::CREATED, "{mode:?}: {answer}");
+                    let (path, body) = change(&answer);
+                    let (status, answer) = send(&app, &path, None, body).await;
+                    assert_eq!(status, StatusCode::OK, "{mode:?}: {answer}");
                     continue;
                 }
                 let bearer = |name: &str, scope, source| {
@@ -7150,6 +7157,20 @@ mod tests {
                     let auth = Some((creator.0, creator.1.as_str()));
                     let (status, answer) = send(&app, path, auth, request(victim)).await;
                     assert_eq!(status, StatusCode::CREATED, "{answer}");
+                    let (change_path, change_body) = change(&answer);
+                    for denied in [&ender, &ingest] {
+                        let auth = Some((denied.0, denied.1.as_str()));
+                        assert_eq!(
+                            send(&app, &change_path, auth, change_body.clone()).await.0,
+                            StatusCode::FORBIDDEN
+                        );
+                    }
+                    assert_eq!(
+                        send(&app, &change_path, None, change_body.clone()).await.0,
+                        StatusCode::UNAUTHORIZED
+                    );
+                    let (status, changed) = send(&app, &change_path, auth, change_body).await;
+                    assert_eq!(status, StatusCode::OK, "{changed}");
                     let id = answer["mitigation_id"].as_str().unwrap();
                     let path = format!("{path}/{id}/withdraw");
                     let body = json!({"reason": "over"});

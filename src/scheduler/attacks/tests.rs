@@ -26,6 +26,8 @@ mod ending_life;
 mod ending_races;
 mod match_guards;
 mod parallel_plans;
+mod provider_change;
+mod provider_repair;
 mod provider_status;
 mod providers;
 use ending::*;

@@ -3,8 +3,8 @@
 ## Status
 
 Accepted 2026-10-24, with the decisions recorded below. Proposed
-2026-10-20. Of the 2026-12-25 amendment, everything except changing a live blackhole and
-the dashboard form is implemented. Extends [ADR 027](027-blackhole-mitigations.md).
+2026-10-20. Of the 2026-12-25 amendment, everything except the dashboard form
+is implemented. Extends [ADR 027](027-blackhole-mitigations.md).
 The existing unleased local blackhole opt-in remains as documented there.
 This design requires owner-scoped leased injection for every enforced
 upstream blackhole, including manual actions, before it can ship.
@@ -334,7 +334,7 @@ router, so the attack stops before it fills the link. prefixd makes one route wi
 internal large-community marker per provider; the edge router drops traffic locally and
 passes it only to marked providers. An upstream route lasts at most one hour and is offline
 for everyone through those providers. prefixd sees only that it reached the edge router.
-The API can create one and shows its path to the edge router; it cannot change one yet.
+The API can create one, add providers or set a later end, and shows its path to the edge router.
 
 For example, `203.0.113.20` for Transit A and B is one route to `198.51.100.9` with both markers.
 
