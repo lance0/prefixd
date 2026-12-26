@@ -37,6 +37,7 @@ jobs:
       - name: Classify pull request and check documentation patch
         id: scope
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -52,6 +53,7 @@ jobs:
           if [ "$docs_only" = true ]; then
             git diff --check "$BASE_SHA...$HEAD_SHA"
             scripts/assemble-changelog.py --check --base HEAD^1
+            scripts/release-manifest.py check-policy --base HEAD^1
           fi
 
   # The three TLA+ models read only formal/. Pull requests run them when
@@ -110,6 +112,8 @@ jobs:
         if: needs.scope.result != 'success'
         run: exit 1
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the next-version check reads the release tags
 
       - name: Install just
         uses: extractions/setup-just@v4
