@@ -11,7 +11,7 @@ The speaker's session state did not tell the operator when the route was gone.
 In both runs rustbgpd first reported `Idle` at about 30 s. By then the route
 was gone with GR off and still present with GR on.
 
-A repeat with rustbgpd 0.90.2 and the controller from `0966b481`, GR on, passed
+A repeat with rustbgpd 0.90.2 and the controller from `317ff48b`, GR on, passed
 12 of 12 steps at 2026-12-26T02:39:18Z. The times below are from the 0.90.1 runs.
 
 ## Setup
