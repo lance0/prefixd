@@ -183,7 +183,7 @@ fn trusted_root(home: &Path) -> PathBuf {
     home.join(".sigstore/root/tuf-repo-cdn.sigstore.dev/targets/trusted_root.json")
 }
 
-fn private_dir() -> Result<tempfile::TempDir, Failure> {
+pub(super) fn private_dir() -> Result<tempfile::TempDir, Failure> {
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {

@@ -7,6 +7,64 @@ const MANIFEST: &str = "prefixd-release-manifest.json";
 const BUNDLE: &str = "prefixd-release-manifest.sigstore.json";
 const SECRET: &str = "secret-that-must-never-appear";
 
+#[test]
+fn applying_is_inert_and_preview_reports_unavailable_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    for (target, preview, code) in [("0.32.0", false, 7), (SECRET, true, 1), ("0.32.0", true, 7)] {
+        for options in [
+            vec![],
+            vec!["-v"],
+            vec!["-f", "json"],
+            vec!["-v", "-f", "json"],
+        ] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_prefixdctl"));
+            cmd.current_dir(dir.path())
+                .env("PATH", dir.path())
+                .env_remove("PREFIXD_SESSION_COOKIE")
+                .env_remove("PREFIXD_TOKEN_FILE")
+                .env("PREFIXD_TOKEN", SECRET)
+                .env(
+                    "DATABASE_URL",
+                    format!("postgres://user:{SECRET}@localhost/db"),
+                )
+                .args(["--api", "http://127.0.0.1:0", "update", "apply", target])
+                .args(&options);
+            if preview {
+                cmd.arg("--plan");
+            } else {
+                cmd.env("PREFIXD_TOKEN_FILE", dir.path().join(SECRET));
+            }
+            let out = cmd.output().unwrap();
+            assert_eq!(out.status.code(), Some(code));
+            for bytes in [&out.stdout, &out.stderr] {
+                assert!(!String::from_utf8_lossy(bytes).contains(SECRET));
+            }
+            if options.contains(&"json") {
+                let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+                if !preview {
+                    assert!(
+                        report["refusals"][0]
+                            .as_str()
+                            .unwrap()
+                            .contains("not available")
+                    );
+                } else if target != SECRET {
+                    assert!(
+                        report["unverified"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|r| r.as_str().unwrap().contains("cosign"))
+                    );
+                } else {
+                    assert_eq!(report["status"], "error");
+                }
+            }
+        }
+    }
+    assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+}
+
 fn verify(from: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_prefixdctl"));
     cmd.env_remove("PREFIXD_TOKEN_FILE")
@@ -137,6 +195,36 @@ esac
         }
         assert!(!err.contains(SECRET) && !report.to_string().contains(SECRET));
         report
+    }
+
+    #[test]
+    fn preview_uses_only_the_pinned_verifier_when_cosign_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        fake(dir.path(), "docker", "v3.1.6", "exit 1");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_prefixdctl"));
+        cmd.current_dir(dir.path())
+            .env_remove("PREFIXD_TOKEN_FILE")
+            .env_remove("PREFIXD_SESSION_COOKIE")
+            .env("PREFIXD_TOKEN", SECRET)
+            .env("DATABASE_URL", SECRET)
+            .args([
+                "--api",
+                "http://127.0.0.1:0",
+                "update",
+                "apply",
+                "0.32.0",
+                "--plan",
+            ]);
+        let report = run(&mut cmd, dir.path(), 7, IMAGE);
+        assert!(
+            report["unverified"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason.as_str().unwrap().contains("trusted root"))
+        );
+        let log = fs::read_to_string(dir.path().join("docker.log")).unwrap();
+        assert_online_verifier(&log);
     }
 
     #[test]
@@ -293,15 +381,27 @@ esac
         let r = run(&mut verify("0.29.1"), dir.path(), 8, IMAGE);
         assert!(r["reason"].as_str().unwrap().contains("trusted root"));
         let log = fs::read_to_string(dir.path().join("docker.log")).unwrap();
-        let lines: Vec<_> = log.lines().collect();
+        assert_online_verifier(&log);
+    }
+
+    fn assert_online_verifier(log: &str) {
+        let lines: Vec<_> = log
+            .lines()
+            .filter(|line| !line.starts_with("--context default info "))
+            .collect();
         let [inspect, pull, version, init] = lines.as_slice() else {
             panic!("{log}")
         };
         assert!(inspect.starts_with("image inspect "));
         assert_eq!(*pull, format!("pull {IMAGE}"));
-        assert!(version.contains("--pull=never") && version.contains("--network none"));
-        assert!(init.contains("--pull=never"));
-        assert!(init.ends_with(" initialize") && !init.contains("--network none"));
+        for call in [version, init] {
+            assert!(call.starts_with("run --rm ") && call.contains("--pull=never"));
+        }
+        assert!(
+            version.ends_with(&format!("{IMAGE} version --json"))
+                && version.contains("--network none")
+        );
+        assert!(init.ends_with(&format!("{IMAGE} initialize")) && !init.contains("--network none"));
         assert!(init.contains("--mount") && !init.contains(",readonly"));
     }
 

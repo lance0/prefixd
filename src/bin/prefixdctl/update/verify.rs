@@ -12,10 +12,16 @@ use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
 #[path = "verify/compose.rs"]
 mod compose;
+#[path = "verify/configuration.rs"]
+mod configuration;
+#[path = "verify/database.rs"]
+mod database;
 #[path = "verify/host.rs"]
 mod host;
 #[path = "verify/images.rs"]
 mod images;
+#[path = "verify/plan.rs"]
+pub(crate) mod plan;
 #[path = "verify/policy.rs"]
 mod policy;
 #[path = "verify/signature.rs"]

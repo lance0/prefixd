@@ -1275,6 +1275,16 @@ pub const REMOVED_KEYS: &[(&str, &str)] = &[
 pub const TOKENS_RELEASE: &str = "0.28.0";
 
 impl Settings {
+    /// The lease shared by blackholes and FlowSpec, if either uses it.
+    pub fn injection_lease_seconds(&self) -> Option<u32> {
+        let leased_flowspec = self
+            .bgp
+            .rustbgpd
+            .as_ref()
+            .is_some_and(|bgp| bgp.leased_flowspec);
+        ((self.blackhole.enabled && self.blackhole.leased) || leased_flowspec)
+            .then_some(self.blackhole.lease_seconds)
+    }
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
         Ok(Self::load_with_unknown_keys(path)?.0)
     }

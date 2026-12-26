@@ -26,6 +26,7 @@ RUN cargo build --locked --release --bins && rm -rf src
 COPY src ./src
 COPY migrations ./migrations
 COPY release ./release
+COPY docker-compose*.yml ./
 
 # Stamp only the application layer. Git metadata is not in this build context.
 ARG PREFIXD_BUILD_REF

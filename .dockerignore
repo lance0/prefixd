@@ -5,7 +5,6 @@ data/
 *.md
 !README.md
 Dockerfile
-docker-compose*.yml
 .env*
 *.log
 .prefixd/
