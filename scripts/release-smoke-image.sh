@@ -2,7 +2,8 @@
 # Start one release image and check it reports the expected identity.
 #
 # Usage: scripts/release-smoke-image.sh prefixd|prefixd-dashboard IMAGE VERSION [REVISION]
-#   prefixd            labels, `prefixd --version`, `prefixdctl --version`, runs as 999
+#   prefixd            labels, `prefixd --version`, `prefixdctl --version`, runs as 999,
+#                      can run the router reader as 998
 #   prefixd-dashboard  labels, then the server answers GET /login within 60 seconds
 # The daemon needs PostgreSQL and a speaker to start; the speaker suites in
 # ci.yml cover that path, so this checks the shipped binaries only.
@@ -33,6 +34,10 @@ prefixd)
     reported="$(docker run --rm --entrypoint prefixdctl "$image" --version)"
     [ "$reported" = "prefixdctl $version" ] || fail "$image reports '$reported', expected 'prefixdctl $version'"
     [ "$(docker run --rm --entrypoint id "$image" -u)" = 999 ] || fail "$image does not run as uid 999"
+    # docker-compose.router-check.yml runs the reader as this user, with ssh.
+    docker run --rm --user 998:999 --entrypoint sh "$image" -ec \
+        '[ "$(id -un):$(id -gn)" = prefixd-router:prefixd ]; ssh -V; prefixd-router-check --help >/dev/null' ||
+        fail "$image cannot run the router reader"
     ;;
 prefixd-dashboard)
     cid="$(docker run -d -p 127.0.0.1::3000 "$image")"
