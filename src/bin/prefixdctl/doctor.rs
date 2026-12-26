@@ -1,5 +1,6 @@
 use super::{
-    CliError, Client, ExitCategory, HttpFailure, OutputFormat, format_http_error, human_text,
+    CliError, Client, ExitCategory, HttpFailure, OutputFormat, ROUTER_GUIDE, format_http_error,
+    human_text,
 };
 use prefixd::doctor::{
     DoctorCheck, DoctorReport,
@@ -7,9 +8,6 @@ use prefixd::doctor::{
     FAMILIES,
 };
 use std::time::Duration;
-
-const ROUTER_GUIDE: &str =
-    "https://github.com/lance0/prefixd/blob/main/docs/how-to/deployment.md#router-configuration";
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct ExpectedPeer {
@@ -414,7 +412,7 @@ mod tests {
         assert!(text.contains("fail roster count=0 empty"), "{text}");
         assert!(
             text.contains(
-                "No router is configured: the speaker has no BGP neighbor. Add one to the speaker configuration; see https://github.com/lance0/prefixd/blob/main/docs/how-to/deployment.md#router-configuration"
+                "No router is configured: the speaker has no BGP neighbor. Add one to the speaker configuration; see https://github.com/lance0/prefixd/blob/main/docs/tutorials/quickstart.md#peer-with-a-router"
             ),
             "{text}"
         );

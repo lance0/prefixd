@@ -84,7 +84,7 @@ describe.each(["overview", "live"] as const)("the setup card on the %s", (view) 
 
     expect(within(card).getByText("Connect a router")).toBeInTheDocument()
     expect(within(card).getByText("No router is set up yet, so no rule leaves the speaker.")).toBeInTheDocument()
-    expect(within(card).getByRole("link", { name: /Router configuration/ })).toHaveAttribute("href", "https://github.com/lance0/prefixd/blob/main/docs/how-to/deployment.md#router-configuration")
+    expect(within(card).getByRole("link", { name: /Peer with a router/ })).toHaveAttribute("href", "https://github.com/lance0/prefixd/blob/main/docs/tutorials/quickstart.md#peer-with-a-router")
     expect(within(card).getAllByRole("listitem")).toHaveLength(2)
   })
 
@@ -104,7 +104,7 @@ describe.each(["overview", "live"] as const)("the setup card on the %s", (view) 
     const row = within(card).getByText("Routers").parentElement!
 
     expect(row).toHaveTextContent("No router set up")
-    expect(within(row).getByRole("link", { name: /Router configuration/ })).toHaveAttribute("href", "https://github.com/lance0/prefixd/blob/main/docs/how-to/deployment.md#router-configuration")
+    expect(within(row).getByRole("link", { name: /Peer with a router/ })).toHaveAttribute("href", "https://github.com/lance0/prefixd/blob/main/docs/tutorials/quickstart.md#peer-with-a-router")
     expect(row.querySelector('[data-tone="muted"]')).not.toBeNull()
     expect(row.querySelector('[data-tone="bad"]')).toBeNull()
   })

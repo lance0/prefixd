@@ -101,7 +101,7 @@ async fn doctor_empty_roster_fails_and_points_to_router_guide() {
         "{text}"
     );
     assert!(
-        text.contains("docs/how-to/deployment.md#router-configuration"),
+        text.contains("docs/tutorials/quickstart.md#peer-with-a-router"),
         "{text}"
     );
     let json = run(report("fail", rows), &["-f", "json", "doctor"], 10).await;

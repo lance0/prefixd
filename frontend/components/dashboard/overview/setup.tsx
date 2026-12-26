@@ -61,7 +61,7 @@ export function setupLines(health: HealthResponse, totalCustomers: number): Line
   }
 
   if (noRouterSetUp(health)) {
-    lines.push({ title: "Connect a router", detail: "No router is set up yet, so no rule leaves the speaker.", href: ROUTER_GUIDE, link: "Router configuration" })
+    lines.push({ title: "Connect a router", detail: "No router is set up yet, so no rule leaves the speaker.", href: ROUTER_GUIDE, link: "Peer with a router" })
   }
 
   if (totalCustomers === 0) {

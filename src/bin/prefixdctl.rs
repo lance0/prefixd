@@ -2389,7 +2389,7 @@ const SETTINGS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// Most per-item detail lines `status` prints under one heading.
 const STATUS_DETAIL_LINES: usize = 32;
 const ROUTER_GUIDE: &str =
-    "https://github.com/lance0/prefixd/blob/main/docs/how-to/deployment.md#router-configuration";
+    "https://github.com/lance0/prefixd/blob/main/docs/tutorials/quickstart.md#peer-with-a-router";
 
 /// Human lines for degraded health reasons, including the bounded export reason
 /// from the existing speaker summary when an unexported condition is reported.

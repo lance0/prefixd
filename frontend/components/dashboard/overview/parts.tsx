@@ -22,7 +22,7 @@ import { cn } from "@/lib/utils"
 /** Whether there is a time to draw, and a rate in it. */
 export const canDraw = ({ span, attacks }: AttackRatesView) => span[0] < span[1] && attacks.some(({ peak }) => peak !== null)
 
-export const ROUTER_GUIDE = "https://github.com/lance0/prefixd/blob/main/docs/how-to/deployment.md#router-configuration"
+export const ROUTER_GUIDE = "https://github.com/lance0/prefixd/blob/main/docs/tutorials/quickstart.md#peer-with-a-router"
 
 /** The speaker answered and reported no BGP peers. */
 export const noRouterSetUp = (health: HealthResponse | undefined) =>
@@ -173,7 +173,7 @@ export function readiness(health: HealthResponse): Check[] {
     { label: "Mode", value: mode === "enforced" ? "Enforced" : mode === "dry-run" ? "Dry run" : "Unknown", tone: mode === "enforced" ? "ok" : "warn" },
     { label: "Speaker", value: isConnected ? "Connected" : gobgp.status === "unsupported" ? "Not known" : "Not connected", tone: isConnected ? "ok" : gobgp.status === "unsupported" ? "muted" : "bad" },
     ...(routers === "none"
-      ? [{ label: "Routers", value: "No router set up", tone: "muted" as const, href: ROUTER_GUIDE, link: "Router configuration" }]
+      ? [{ label: "Routers", value: "No router set up", tone: "muted" as const, href: ROUTER_GUIDE, link: "Peer with a router" }]
       : routers
         ? [{ label: "Routers", value: `${routers.up} of ${routers.watched} connected`, tone: routers.up >= routers.watched ? "ok" as const : "bad" as const }]
         : []),

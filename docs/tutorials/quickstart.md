@@ -481,6 +481,11 @@ list.
 
 ### Peer with a router
 
+Uncomment the example `[[neighbors]]` block in `configs/rustbgpd.toml`, or in
+`configs/gobgp.conf` for GoBGP, and put in your router's address and AS. On the
+router, limit what it accepts from prefixd first: see
+[router configuration](../how-to/deployment.md#router-configuration).
+
 How the speaker container reaches the network depends on where the router is:
 
 | Router | Use |
