@@ -1437,7 +1437,7 @@ Adapters not listed fall back to `default_weight`.
 
 ```yaml
 shutdown:
-  # Seconds to wait after signalling reconciliation to stop
+  # Seconds to wait after signaling reconciliation to stop
   drain_timeout_seconds: 30
 ```
 
@@ -3213,16 +3213,16 @@ check the image against the deployment's config volume. The parentheses keep
 
 ```bash
 (
-  export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.31.1
+  export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.32.0
   docker compose --profile rustbgpd run --rm --no-deps prefixd-rustbgpd --check
 )
 ```
 
 The check changes nothing. To upgrade, continue with the steps for your target
-release in the [upgrade guide](../how-to/upgrading.md#v0310--0311).
+release in the [upgrade guide](../how-to/upgrading.md#v0311--0320).
 Do not start the new image early. Startup applies database migrations. From
-0.31.0 to 0.31.1 there are none. From 0.30.0, stop every controller that shares
-the database and take a final backup first: migrations 029 to 039 are one-way.
+0.31.1, stop every controller that shares the database and take a final backup
+first: migrations 040 to 046 are one-way.
 
 For a configuration change on the **running release only**, keep
 `PREFIXD_IMAGE` set to that release. Use the same Compose files and image

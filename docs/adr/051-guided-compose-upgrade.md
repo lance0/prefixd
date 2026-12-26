@@ -1,6 +1,6 @@
 # ADR 051: Upgrade a Compose install with one command
 
-**Accepted, 2026-12-25. Not implemented.**
+**Accepted, 2026-12-25. Only the preview (`--plan`) is implemented.**
 
 ## Context
 
