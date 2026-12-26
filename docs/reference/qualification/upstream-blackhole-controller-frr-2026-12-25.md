@@ -12,7 +12,9 @@ In both runs rustbgpd first reported `Idle` at about 30 s. By then the route
 was gone with GR off and still present with GR on.
 
 A repeat with rustbgpd 0.90.2 and the controller from `317ff48b`, GR on, passed
-12 of 12 steps at 2026-12-26T02:39:18Z. The times below are from the 0.90.1 runs.
+12 of 12 steps at 2026-12-26T02:39:18Z. A repeat with rustbgpd 0.90.3 and the
+controller image from `72390cee`, GR on, passed all 17 steps of the driver at
+`0887f156` at 2026-12-26T13:46:02Z. The times below are from the 0.90.1 runs.
 
 ## Setup
 
