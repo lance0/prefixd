@@ -2,8 +2,8 @@
 
 - **[Address lookups and migration
   043](../docs/how-to/upgrading.md#address-lookups-and-migration-043).** Migration
-  043 runs in the same one-way upgrade as migrations 040 to 045, which
-  moves the database to schema 45. It locks no table and keeps the existing indexes.
+  043 runs in the same one-way upgrade as migrations 040 to 046, which
+  moves the database to schema 46. It locks no table and keeps the existing indexes.
 - **[PostgreSQL 16 is now required to
   start](../docs/how-to/upgrading.md#postgresql-16-minimum).** On an older server
   prefixd stops with an error before it changes the database. Move the database to

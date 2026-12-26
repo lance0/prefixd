@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use anyhow::Context;
 use clap::Parser;
 
 use prefixd::AppState;
@@ -187,12 +188,11 @@ async fn main() -> anyhow::Result<()> {
     }
     // Fence before any speaker connection: without the lock, run in standby (ADR 042).
     let owner = binding.owner();
-    let fence_key = fence::fence_lock_key(&owner);
     let startup_config_sources = config.take_startup_sources();
     let inventory = Arc::new(config.inventory);
-    let (controller_fence, fence_task) = fence::start_controller(
+    let (controller_fence, starting) = fence::start_controller(
         fence_options,
-        fence_key,
+        &owner,
         &config.settings.safelist.prefixes,
         repo.clone(),
         inventory.clone(),
@@ -282,6 +282,9 @@ async fn main() -> anyhow::Result<()> {
         &owner,
     )
     .await?;
+    // Renewal starts before the port opens and the ready record: it writes
+    // nothing to the database, and it keeps leased rules alive through starts
+    // that fail later, for example on a busy port.
     let lease_task = lease.as_ref().and_then(|keeper| {
         prefixd::domain::start_lease_renewals_from_rows(
             keeper.clone(),
@@ -330,6 +333,24 @@ async fn main() -> anyhow::Result<()> {
 
     // Recover durable diversion obligations before accepting manual mutations.
     prefixd::scrubber::ScrubberController::check_startup(&state).await?;
+
+    // Every check has passed. Open the port, load the certificate and record
+    // that this controller is ready, in this order: a start that could never
+    // answer leaves no record. Everything that writes to the database or changes
+    // routes starts after it. Connections wait in the listener's queue until the
+    // server accepts them.
+    let listen = cli
+        .listen
+        .unwrap_or_else(|| config.settings.http.listen.clone());
+    let (listener, acceptor) = open_listener(
+        &listen,
+        config.settings.http.tls.as_ref(),
+        config.settings.http.auth.mode == AuthMode::Mtls,
+    )
+    .await
+    .with_context(|| format!("cannot open the HTTP listener on {listen}"))?;
+    let fence_task = starting.ready().await?;
+
     let scrubber = state
         .settings
         .scrubber
@@ -379,27 +400,8 @@ async fn main() -> anyhow::Result<()> {
         scrubber,
     );
 
-    // Start HTTP server
-    let listen = cli
-        .listen
-        .unwrap_or_else(|| config.settings.http.listen.clone());
-
     let router = create_router(state.clone(), auth_layer);
-
-    let server = async {
-        if let Some(tls_config) = &config.settings.http.tls {
-            start_tls_server(
-                &listen,
-                router,
-                tls_config,
-                config.settings.http.auth.mode == AuthMode::Mtls,
-                state.clone(),
-            )
-            .await
-        } else {
-            start_plain_server(&listen, router, state.clone()).await
-        }
-    };
+    let server = serve(listener, acceptor, router, state.clone());
     serve_with_supervision(server, tasks, || state.is_shutting_down()).await?;
     tracing::info!("graceful shutdown complete");
 
@@ -475,49 +477,42 @@ async fn serve_with_supervision(
     Ok(())
 }
 
-async fn start_plain_server(
+/// Loads the certificate and binds the port without accepting a connection.
+async fn open_listener(
     listen: &str,
-    router: axum::Router,
-    state: Arc<AppState>,
-) -> anyhow::Result<()> {
+    tls: Option<&prefixd::config::TlsConfig>,
+    require_client_cert: bool,
+) -> anyhow::Result<(tokio::net::TcpListener, Option<prefixd::api::HttpsAcceptor>)> {
     use tokio::net::TcpListener;
 
-    let listener = TcpListener::bind(listen).await?;
-    tracing::info!(listen = %listen, tls = false, "HTTP server starting");
-
-    prefixd::api::bounded_server(listener)
-        .handle(shutdown_handle(state))
-        .serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>())
-        .await?;
-
-    Ok(())
-}
-
-async fn start_tls_server(
-    listen: &str,
-    router: axum::Router,
-    tls_config: &prefixd::config::TlsConfig,
-    require_client_cert: bool,
-    state: Arc<AppState>,
-) -> anyhow::Result<()> {
-    let acceptor = prefixd::api::HttpsAcceptor::new(tls_config, require_client_cert)?;
-
+    let Some(tls) = tls else {
+        let listener = TcpListener::bind(listen).await?;
+        tracing::info!(listen = %listen, tls = false, "HTTP server starting");
+        return Ok((listener, None));
+    };
+    let acceptor = prefixd::api::HttpsAcceptor::new(tls, require_client_cert)?;
     tracing::info!(
         listen = %listen,
         tls = true,
         mtls = require_client_cert,
         "HTTPS server starting"
     );
-
     let addr: std::net::SocketAddr = listen.parse()?;
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    Ok((TcpListener::bind(addr).await?, Some(acceptor)))
+}
 
-    prefixd::api::bounded_server(listener)
-        .acceptor(acceptor)
-        .handle(shutdown_handle(state))
-        .serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>())
-        .await?;
-
+async fn serve(
+    listener: tokio::net::TcpListener,
+    acceptor: Option<prefixd::api::HttpsAcceptor>,
+    router: axum::Router,
+    state: Arc<AppState>,
+) -> anyhow::Result<()> {
+    let server = prefixd::api::bounded_server(listener).handle(shutdown_handle(state));
+    let service = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    match acceptor {
+        Some(acceptor) => server.acceptor(acceptor).serve(service).await?,
+        None => server.serve(service).await?,
+    }
     Ok(())
 }
 

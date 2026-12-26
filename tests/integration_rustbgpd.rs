@@ -3551,3 +3551,137 @@ async fn live_rustbgpd_blackhole_read_opts_in_to_release_pages_and_fails_an_abor
     complete(reader.list_blackholes().await.unwrap(), &routes);
     fixture.container.rm().await.unwrap();
 }
+
+/// A controller whose port is taken fails, starts again and fails again. Each
+/// start still renews the lease, so the rule stays past the lease's own length
+/// and keeps its generation, and no start records that it is ready.
+#[tokio::test]
+#[ignore = "requires Docker on Linux; run scripts/test-rustbgpd.sh"]
+async fn live_rustbgpd_repeated_failed_starts_keep_the_leased_rules() {
+    use prefixd::bgp::InjectionLeases;
+    use std::time::Duration;
+
+    let fixture = fixture::Speaker::start().await;
+    let speaker = fixture.connect().await;
+    let ctx = common::TestContext::new().await;
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut settings = fixture_settings(&fixture, "ready-live");
+    settings.http.listen = format!("127.0.0.1:{port}");
+    settings.bgp.rustbgpd.as_mut().unwrap().leased_flowspec = true;
+    settings.blackhole.lease_seconds = 8;
+    let directory = tempfile::tempdir().unwrap();
+    for (name, yaml) in [
+        ("prefixd.yaml", serde_saphyr::to_string(&settings).unwrap()),
+        (
+            "inventory.yaml",
+            serde_saphyr::to_string(&common::test_inventory()).unwrap(),
+        ),
+        (
+            "playbooks.yaml",
+            serde_saphyr::to_string(&common::test_playbooks()).unwrap(),
+        ),
+    ] {
+        common::write_yaml(directory.path(), name, &yaml);
+    }
+    let start = || {
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixd"))
+            .arg("--config")
+            .arg(directory.path())
+            .env(
+                "DATABASE_URL",
+                &ctx.state.settings.storage.connection_string,
+            )
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let base = format!("http://127.0.0.1:{port}/v1");
+    let ready = || async {
+        let answered = async {
+            while !reqwest::get(format!("{base}/ready"))
+                .await
+                .is_ok_and(|answer| answer.status().is_success())
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), answered)
+            .await
+            .expect("the controller became ready");
+    };
+
+    let mut first = start();
+    ready().await;
+    let answer = reqwest::Client::new()
+        .post(format!("{base}/events"))
+        .json(&serde_json::json!({
+            "timestamp": jiff::Timestamp::now().to_string(), "source": "ready-live",
+            "victim_ip": "203.0.113.10", "vector": "syn_flood", "top_dst_ports": [443],
+            "bps": 100_000_000, "pps": 50_000, "confidence": 0.9
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status().as_u16(), 202);
+    let (owner, version): (String, String) =
+        sqlx::query_as("SELECT owner, version FROM controller_ready")
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(version, env!("CARGO_PKG_VERSION"));
+    let lease = || async {
+        let lease = speaker.observe_lease(&owner).await.unwrap().unwrap();
+        (lease.generation, lease.remaining_ms)
+    };
+    let (generation, _) = lease().await;
+    let rules = speaker.list_active().await.unwrap();
+    assert_eq!(rules.len(), 1);
+    first.kill().await.unwrap();
+
+    sqlx::query("DELETE FROM controller_ready")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+
+    let taken = std::net::TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
+    let stopped = tokio::time::Instant::now();
+    let mut starts = 0;
+    while stopped.elapsed() < Duration::from_secs(20) {
+        // The pause of `Restart=on-failure` and of Compose, shortened.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let before = lease().await.1;
+        let started = tokio::time::Instant::now();
+        let status = tokio::time::timeout(Duration::from_secs(6), start().wait())
+            .await
+            .expect("a taken port ends the start")
+            .unwrap();
+        assert!(!status.success());
+        starts += 1;
+        let (held, remaining) = lease().await;
+        assert_eq!(held, generation, "start {starts}");
+        // Without a renewal it only falls by the time that passed.
+        let passed = u32::try_from(started.elapsed().as_millis()).unwrap();
+        assert!(
+            remaining > before.saturating_sub(passed) + 100,
+            "start {starts} did not renew: {before} ms, {passed} ms later {remaining} ms"
+        );
+    }
+    let after = speaker.list_active().await.unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].nlri_hash(), rules[0].nlri_hash());
+    let records: i64 = sqlx::query_scalar("SELECT count(*) FROM controller_ready")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(records, 0);
+
+    drop(taken);
+    let mut last = start();
+    ready().await;
+    assert_eq!(lease().await.0, generation);
+    last.kill().await.unwrap();
+}

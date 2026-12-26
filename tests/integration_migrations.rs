@@ -2485,3 +2485,41 @@ async fn migration_045_leaves_live_and_pending_rules_local() {
         Some("observed_rules_effect_check")
     );
 }
+
+/// Migration 046 only adds an empty table: it waits for no lock of a busy
+/// database, and a second run keeps the record.
+#[tokio::test]
+async fn migration_046_adds_the_ready_record_and_locks_no_table() {
+    let fixture = start_postgres().await;
+    let pool = connect(&fixture).await;
+    initialize_at(&pool, 45).await;
+    let mut busy = pool.begin().await.unwrap();
+    sqlx::raw_sql(
+        "DO $$ DECLARE t regclass; BEGIN
+             FOR t IN SELECT format('%I.%I', schemaname, tablename)::regclass FROM pg_tables
+                      WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+                        AND tablename <> 'schema_migrations'
+             LOOP EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', t); END LOOP;
+         END $$",
+    )
+    .execute(&mut *busy)
+    .await
+    .expect("lock every table");
+    prefixd::db::init_postgres_pool(&fixture.url)
+        .await
+        .expect("migrate a busy database at 045");
+    busy.rollback().await.unwrap();
+
+    let (_, name, sql) = MIGRATIONS[45];
+    assert_eq!(recorded(&pool).await[45].1, name);
+    sqlx::query("INSERT INTO controller_ready VALUES ('owner', '0.0.0', now())")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(sql).execute(&pool).await.expect("replay 046");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM controller_ready")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+}
