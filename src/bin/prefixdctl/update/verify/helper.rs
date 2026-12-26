@@ -1,6 +1,8 @@
 //! Internal ADR 051 operations. The host owns Docker and the persisted deadline.
 //! `prepare` and `hold` read one Request line; only the host can measure free
 //! space in the PostgreSQL container. No Docker socket in the controller image.
+#[path = "helper/copy.rs"]
+mod copy;
 #[path = "helper/lease.rs"]
 mod lease;
 #[path = "helper/rehearse.rs"]
@@ -28,7 +30,6 @@ type Result<T, E = &'static str> = std::result::Result<T, E>;
 const INPUT: &str = "invalid upgrade helper input";
 const DB: &str = "database not eligible for upgrade";
 const CONFIG: &str = "upgrade configuration mismatch";
-const RECOVERING: &str = "the database is recovering; do not start a controller";
 const SPEAKER: &str = "lease unavailable: speaker did not answer or is unsupported";
 
 #[derive(clap::Subcommand)]
@@ -43,6 +44,7 @@ pub(crate) enum Command {
     },
     Prepare,
     Hold,
+    CopyName,
 }
 
 impl Command {
@@ -54,8 +56,9 @@ impl Command {
                 controller,
             } => rehearse::run(&postgres, &parent, &controller)
                 .await
-                .and_then(|t| emit(format_args!("rehearsed {} {}", t.copy_ms, t.migrate_ms))),
+                .map(|_| ()),
             Self::Migrate { database } => rehearse::migrate(&database).await,
+            Self::CopyName => copy::name(env!("CARGO_PKG_VERSION")).and_then(emit),
             Self::Prepare | Self::Hold => run(matches!(self, Self::Prepare)).await,
         };
         match result {
@@ -159,11 +162,26 @@ async fn run(prepare: bool) -> Result<()> {
         .map(|k| k.lease.limit(epoch_ms, now).map(|limit| (k, limit)))
         .transpose()?;
     let stop = stopped.clone();
-    tokio::select! {
+    let mut plan = CopyPlan {
+        owner: &request.owner,
+        pop: &settings.pop,
+        leased: hold.is_some(),
+        copy_time,
+        pending: None,
+    };
+    let result = tokio::select! {
         biased;
         _ = stopped.changed() => Ok(()),
-        result = hold_and_copy(&request.owner, &settings.pop, leases, hold, copy_time, &mut lines, &stop) => result,
+        result = hold_and_copy(&mut plan, leases, hold, &mut lines, &stop) => result,
+    };
+    // Dropping the copy future on EOF or a failed lease watch closes the
+    // socket too. Resolve a dispatched statement even on those paths.
+    if let Some(attempt) = plan.pending {
+        return attempt
+            .resolve(result.err().unwrap_or("copy interrupted"), &mut lines)
+            .await;
     }
+    result
 }
 
 async fn check_unleased(leases: &dyn prefixd::bgp::InjectionLeases, owner: &str) -> Result<()> {
@@ -178,12 +196,18 @@ async fn check_unleased(leases: &dyn prefixd::bgp::InjectionLeases, owner: &str)
     Ok(())
 }
 
+struct CopyPlan<'a> {
+    owner: &'a str,
+    pop: &'a str,
+    leased: bool,
+    copy_time: Duration,
+    pending: Option<copy::Attempt>,
+}
+
 async fn hold_and_copy(
-    owner: &str,
-    pop: &str,
+    plan: &mut CopyPlan<'_>,
     leases: &dyn prefixd::bgp::InjectionLeases,
     hold: Option<(&Keeper<'_>, Instant)>,
-    copy_time: Duration,
     lines: &mut mpsc::Receiver<String>,
     stop: &watch::Receiver<bool>,
 ) -> Result<()> {
@@ -196,9 +220,9 @@ async fn hold_and_copy(
     }
     let mut session = PgConnection::connect_with(&options)
         .await
-        .map_err(|_| RECOVERING)?;
+        .map_err(copy::connection_error)?;
     emit("waiting")?;
-    let key = prefixd::fence::fence_lock_key(owner);
+    let key = prefixd::fence::fence_lock_key(plan.owner);
     timeout(
         Duration::from_secs(65),
         sqlx::query("SELECT pg_advisory_lock($1)")
@@ -207,27 +231,24 @@ async fn hold_and_copy(
     )
     .await
     .map_err(|_| "controller fence still held")?
-    .map_err(|_| RECOVERING)?;
+    .map_err(copy::connection_error)?;
     emit("fenced")?;
     // The initial read, any renewal and the database guard share the handover budget.
     let required = timeout(lease::READ, async {
-        let bytes = inspect(&mut session, owner, pop, hold.is_some()).await?;
+        let bytes = inspect(&mut session, plan).await?;
         if let Some((keeper, limit)) = hold {
             keeper.first(limit, stop).await?;
         } else {
-            check_unleased(leases, owner).await?;
+            check_unleased(leases, plan.owner).await?;
         }
-        bytes
-            .checked_mul(2)
-            .and_then(|n| n.checked_add(2 * 1024 * 1024 * 1024))
-            .ok_or(DB)
+        copy::needed(bytes)
     })
     .await
     .map_err(|_| "lease unavailable: handover timed out")??;
     if hold.is_some() {
         emit("held")?;
     }
-    let copy = copy_and_release(session, required, copy_time, lines);
+    let copy = copy_and_release(session, options, plan, required, lines);
     let watch = async {
         if let Some((keeper, limit)) = hold {
             keeper.watch(limit, stop).await?;
@@ -255,7 +276,8 @@ struct Routes {
     last_owner: Option<String>,
 }
 
-async fn inspect(session: &mut PgConnection, owner: &str, pop: &str, leased: bool) -> Result<u64> {
+async fn inspect(session: &mut PgConnection, plan: &CopyPlan<'_>) -> Result<u64> {
+    let (owner, pop, leased) = (plan.owner, plan.pop, plan.leased);
     sqlx::raw_sql("SET search_path = pg_catalog; SET lock_timeout = '2s'")
         .execute(&mut *session)
         .await
@@ -299,62 +321,54 @@ fn copy_sql(target: &str, source: &str) -> String {
     )
 }
 
-async fn copy_and_release(
-    mut session: PgConnection,
-    required: u64,
-    copy_time: Duration,
-    lines: &mut mpsc::Receiver<String>,
-) -> Result<()> {
+async fn space(lines: &mut mpsc::Receiver<String>, required: u64) -> Result<u64> {
     emit(format_args!("space {required}"))?;
     let line = timeout(lease::READ, lines.recv())
         .await
         .map_err(|_| INPUT)?
         .ok_or(INPUT)?;
-    let free: u64 = line
-        .strip_prefix("space ")
+    line.strip_prefix("space ")
         .ok_or(INPUT)?
         .parse()
-        .map_err(|_| INPUT)?;
-    if free < required {
-        return Err("insufficient space for the database copy");
-    }
-    let name = format!(
-        "prefixd_before_{}",
-        env!("CARGO_PKG_VERSION").replace('.', "_")
-    );
-    sqlx::query("SELECT set_config('statement_timeout', $1, false)")
-        .bind(format!("{}ms", copy_time.as_millis()))
-        .execute(&mut session)
-        .await
-        .map_err(|_| RECOVERING)?;
-    let sql = copy_sql(&name, "prefixd");
-    match timeout(
-        copy_time,
-        sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&mut session),
-    )
+        .map_err(|_| INPUT)
+}
+
+async fn copy_and_release(
+    mut session: PgConnection,
+    options: PgConnectOptions,
+    plan: &mut CopyPlan<'_>,
+    required: u64,
+    lines: &mut mpsc::Receiver<String>,
+) -> Result<()> {
+    let free = space(lines, required).await?;
+    let attempt = timeout(lease::READ, async {
+        let mut attempt =
+            copy::Attempt::prepare(&mut session, options, plan.copy_time, free, required).await?;
+        // A writer outside the controller fence could have disconnected
+        // while the host was checking the volume.
+        attempt.needed = copy::needed(inspect(&mut session, plan).await?)?;
+        if free < attempt.needed {
+            eprintln!("{free} bytes free, {} bytes needed", attempt.needed);
+            return Err("insufficient space for the database copy");
+        }
+        Ok(attempt)
+    })
     .await
-    {
-        Ok(Ok(_)) => emit("copied")?,
-        Ok(Err(sqlx::Error::Database(error)))
-            if error
-                .code()
-                .is_some_and(|code| matches!(&*code, "55006" | "42P04")) =>
-        {
-            return Err("database busy or copy already exists");
-        }
-        _ => {
-            eprintln!("free at least {required} bytes before retrying with update back");
-            return Err(RECOVERING);
-        }
-    }
+    .map_err(|_| "database recheck timed out")??;
+    plan.pending
+        .insert(attempt)
+        .execute(&mut session, plan.copy_time)
+        .await?;
+    plan.pending = None;
+    emit("copied")?;
     loop {
         tokio::select! {
             line = lines.recv() => {
                 if line.as_deref() != Some("release") { return Err(INPUT); }
-                session.close().await.map_err(|_| RECOVERING)?;
+                session.close().await.map_err(copy::connection_error)?;
                 return emit("released");
             }
-            _ = tokio::time::sleep(lease::SAMPLE) => timeout(lease::READ, session.ping()).await.map_err(|_| RECOVERING)?.map_err(|_| RECOVERING)?,
+            _ = tokio::time::sleep(lease::SAMPLE) => timeout(lease::READ, session.ping()).await.map_err(|_| copy::LOST)?.map_err(copy::connection_error)?,
         }
     }
 }

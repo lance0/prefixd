@@ -91,6 +91,11 @@ new file and a rename. Everything else must fit the new images as it is:
 command copies that database the way it will later copy the real one, and the new version
 migrates it. This tests the backup and the rights, and measures copy and migration. Both
 scratch databases are removed before the stop.
+Each scratch database gets the run ID as a database comment immediately after creation.
+Cleanup checks the derived name, live role and comment. A collision, or a kill between
+creation and marking, leaves an unproven database. Stop and name it for manual inspection;
+never drop it on the strength of a journal alone. Discard unfinished dumps on failure or
+on the next run. Report the path of every retained backup.
 
 **Manual points.** Each source version in `release/upgrades.json` has points with one
 sentence and a guide link: `check` (the command tests it), `before` (shown before the
@@ -175,10 +180,17 @@ state before the migration. PostgreSQL makes it completely or not at all, and re
 another session is connected; later connections wait. `FILE_COPY` writes almost no WAL; the
 default writes the whole database again and stopped PostgreSQL in every full-disk test.
 
-The free space is read again after the stop. If the disk fills up anyway, PostgreSQL can
-stop and restart until there is space. The command calls this state **"the database is
-recovering"**: it waits within the limit, then says how much space to free and that
-`update back` continues. It never starts a controller against it.
+The copy name uses the target version with each punctuation character replaced by `_`.
+After the host measures free space, the fenced session repeats the database checks and
+size calculation immediately before creation. Only insufficient space, a full disk or
+PostgreSQL recovery warrants space advice. Report free and required bytes separately.
+
+Bound the statement on the server. On timeout or a lost reply, close the session. A new
+read-only session on the same cluster must see the creating backend gone before a fresh
+catalog read can say `copied` or `not copied`. Otherwise the outcome is `unknown`.
+Never start a controller on `unknown` or during recovery. Rerun to resolve the state.
+Even `copied` after losing the fence records a fact, not permission to start: the host
+must see a normal handoff or rerun.
 
 ### 5. Going back
 

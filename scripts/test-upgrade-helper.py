@@ -13,7 +13,9 @@ import json
 import os
 import queue
 import re
+import select
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -42,14 +44,14 @@ def require(condition, message):
         raise AssertionError(message)
 
 
-def parse_version():
-    match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', (ROOT / "Cargo.toml").read_text())
-    require(match, "Cargo.toml has no package version")
-    return match.group(1)
-
-
-CTX_VERSION = parse_version()
-TARGET_NAME = "prefixd_before_" + re.sub(r"\W", "_", CTX_VERSION)
+def copy_name(binary):
+    name = subprocess.check_output(
+        [binary, "upgrade-helper", "copy-name"], text=True, timeout=10
+    ).strip()
+    require(
+        re.fullmatch(r"prefixd_before_[a-zA-Z0-9_]+", name) and len(name) <= 63, "invalid copy name"
+    )
+    return name
 
 
 def migration_rows():
@@ -512,7 +514,7 @@ class Postgres:
         endpoint = endpoint or self.endpoint
         owner = controller_owner(pop, target_id)
         self.psql(
-            f'DROP DATABASE IF EXISTS "{TARGET_NAME}" WITH (FORCE);',
+            f'DROP DATABASE IF EXISTS "{self.ctx.target_name}" WITH (FORCE);',
             db="postgres",
         )
         self.psql(
@@ -619,6 +621,74 @@ class FenceHolder:
         self.release()
 
 
+class CopyFault:
+    """Drop one reply on the disposable PostgreSQL loopback connection.
+
+    The second connection is the helper's independent read-back. Keep the
+    original backend open in the unknown case, even though the client saw EOF.
+    """
+
+    def __init__(self, pg, fault):
+        self.port = pg.port
+        self.fault = fault
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.listener.settimeout(25)
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self.listener.getsockname()[1]
+
+    def __exit__(self, *_):
+        self.done.set()
+        self.listener.close()
+        self.thread.join(5)
+
+    def relay(self, client, server, fault=None):
+        tail = b""
+        while not self.done.is_set():
+            for stream in select.select([client, server], [], [], 1)[0]:
+                data = stream.recv(65536)
+                if not data:
+                    return
+                if stream is client:
+                    if fault == "before" and b"CREATE DATABASE " in tail + data:
+                        return
+                    if fault == "before":
+                        tail = data[-16:]
+                    server.sendall(data)
+                else:
+                    if (
+                        fault in ("after", "unknown", "timeout")
+                        and b"CREATE DATABASE\x00" in tail + data
+                    ):
+                        if fault == "timeout":
+                            # Wait for the client deadline rather than answering.
+                            client.settimeout(20)
+                            client.recv(1)
+                        return
+                    if fault != "before":
+                        tail = data[-16:]
+                    client.sendall(data)
+
+    def run(self):
+        try:
+            with socket.create_connection(("127.0.0.1", self.port), timeout=20) as first:
+                with self.listener.accept()[0] as client:
+                    self.relay(client, first, self.fault)
+                if self.fault != "unknown":
+                    first.close()
+                with (
+                    self.listener.accept()[0] as client,
+                    socket.create_connection(("127.0.0.1", self.port), timeout=15) as second,
+                ):
+                    self.relay(client, second)
+        except OSError:
+            if not self.done.is_set():
+                raise
+
+
 class ExtraSession:
     def __init__(self, ctx, pg, database="prefixd"):
         self.ctx = ctx
@@ -681,6 +751,7 @@ class ExtraSession:
 class Context:
     def __init__(self, pctl, root):
         self.pctl = pctl
+        self.target_name = copy_name(pctl)
         self.root = root
         self.containers = []
         self.active = []
@@ -766,9 +837,15 @@ observability:
         generation_for_request=None,
         latest_ms=None,
         pop=POP,
+        port=None,
     ):
         self.write_config(lease_seconds=lease_seconds, pop=pop)
-        helper = self.helper(self.env(pg))
+        env = self.env(pg)
+        if port is not None:
+            env["DATABASE_URL"] = (
+                f"postgres://prefixd:{pg.password}@127.0.0.1:{port}/prefixd?sslmode=disable"
+            )
+        helper = self.helper(env)
         if latest_ms is None:
             offset = (
                 latest_offset_ms
@@ -823,20 +900,22 @@ def assert_no_secret(helper, pg):
 
 
 def assert_copy_complete(pg):
-    require(pg.database_exists(TARGET_NAME) == "1", "backup database missing")
+    target = pg.ctx.target_name
+    require(pg.database_exists(target) == "1", "backup database missing")
     source = pg.psql("SELECT count(*) FROM mitigations;")
-    copied = pg.psql("SELECT count(*) FROM mitigations;", db=TARGET_NAME)
+    copied = pg.psql("SELECT count(*) FROM mitigations;", db=target)
     require(source == copied, f"mitigation rows differ: {source} vs {copied}")
     expected = ",".join(f"{version}:{name}" for version, name in MIGRATION_ROWS)
     actual = pg.psql(
         "SELECT string_agg(version::text || ':' || name, ',' ORDER BY version) "
         "FROM schema_migrations;",
-        db=TARGET_NAME,
+        db=target,
     )
     require(actual == expected, "backup schema_migrations differs from migrations")
 
 
 def run_tests(ctx):
+    target = ctx.target_name
     failures = []
     passed = []
 
@@ -955,7 +1034,7 @@ def run_tests(ctx):
             helper.expect("fenced", exact=True)
             required = helper.expect_space()
             require(required >= 2 * GIB, f"required space too small: {required}")
-            require(pg.database_exists(TARGET_NAME) == "0", "copy exists before copied")
+            require(pg.database_exists(target) == "0", "copy exists before copied")
             require(
                 pg.psql(f"SELECT pg_try_advisory_lock({fence_key(owner)});") == "f",
                 "helper does not hold fence at space prompt",
@@ -1013,7 +1092,7 @@ def run_tests(ctx):
             code = helper.expect_exit(10)
             require(code == 0, f"EOF exit {code}: {helper.stderr_text()}")
             assert_fence_free(pg, owner)
-            require(pg.database_exists(TARGET_NAME) == "1", "copy missing after EOF")
+            require(pg.database_exists(target) == "1", "copy missing after EOF")
 
         def test_running_controller_waits_then_takeover():
             pg.reset(leased=1)
@@ -1024,7 +1103,7 @@ def run_tests(ctx):
             helper.expect("waiting", exact=True)
             # While the controller fence is held nothing may change.
             require(helper.out == ["waiting"], f"helper advanced while fenced: {helper.out}")
-            require(pg.database_exists(TARGET_NAME) == "0", "copy while controller runs")
+            require(pg.database_exists(target) == "0", "copy while controller runs")
             after_end, _ = ctx.rust.deadline_ms(owner)
             require(
                 abs(after_end - before_end) < 2000,
@@ -1048,7 +1127,7 @@ def run_tests(ctx):
             helper.expect_space()
             helper.kill()
             assert_fence_free(pg, owner)
-            require(pg.database_exists(TARGET_NAME) == "0", "killed helper left a copy")
+            require(pg.database_exists(target) == "0", "killed helper left a copy")
 
         def test_latest_bound():
             pg.reset(leased=1)
@@ -1146,7 +1225,7 @@ def run_tests(ctx):
                 f"missing owner refusal: {helper.stderr_text()}",
             )
             require("space" not in helper.stdout_text(), "space printed after owner mismatch")
-            require(pg.database_exists(TARGET_NAME) == "0", "copy exists after owner mismatch")
+            require(pg.database_exists(target) == "0", "copy exists after owner mismatch")
             assert_fence_free(pg, owner)
             after_end, _ = ctx.rust.deadline_ms(owner)
             require(abs(after_end - before_end) < 2000, "owner mismatch renewed lease")
@@ -1174,7 +1253,7 @@ def run_tests(ctx):
                     "owner mismatch or changed leased intent" in helper.stderr_text(),
                     f"{label}: wrong stderr {helper.stderr_text()}",
                 )
-                require(pg.database_exists(TARGET_NAME) == "0", f"{label}: copy exists")
+                require(pg.database_exists(target) == "0", f"{label}: copy exists")
                 assert_fence_free(pg, owner)
                 ctx.cleanup_test()
 
@@ -1193,7 +1272,7 @@ def run_tests(ctx):
                 f"missing lease refusal: {helper.stderr_text()}",
             )
             require("space" not in helper.stdout_text(), "space printed for wrong generation")
-            require(pg.database_exists(TARGET_NAME) == "0", "copy exists after wrong generation")
+            require(pg.database_exists(target) == "0", "copy exists after wrong generation")
             assert_fence_free(pg, owner)
             after_end, after = ctx.rust.deadline_ms(owner)
             require(abs(after_end - before_end) < 2000, "wrong generation changed lease")
@@ -1217,12 +1296,10 @@ def run_tests(ctx):
                 "lease unavailable" in helper.stderr_text(),
                 f"missing silent-speaker refusal: {helper.stderr_text()}",
             )
-            require(pg.database_exists(TARGET_NAME) == "0", "copy exists with silent speaker")
+            require(pg.database_exists(target) == "0", "copy exists with silent speaker")
             assert_fence_free(pg, owner)
 
-        def test_pending_withdrawal():
-            pg.reset(leased=1)
-            gen = ctx.rust.reset_lease(owner, 60)
+        def insert_withdrawal():
             pg.psql(
                 "INSERT INTO withdrawal_requests(operation_id,mitigation_id,pop,nlri_hash,"
                 "rule_json,mitigation_updated_at,terminal_status,actor_type,actor,reason,"
@@ -1230,6 +1307,30 @@ def run_tests(ctx):
                 "'drill','','{}',updated_at,'withdrawn','operator','test','pending',now(),true "
                 "FROM mitigations WHERE scope_hash='leased-0';"
             )
+
+        def test_recheck():
+            for change in ("withdrawal", "growth"):
+                pg.reset(leased=1)
+                gen = ctx.rust.reset_lease(owner, 60)
+                helper, _ = ctx.start(pg, owner, 20, gen)
+                required = helper.expect_space()
+                if change == "withdrawal":
+                    insert_withdrawal()
+                    reason = "pending withdrawal"
+                else:
+                    pg.psql("CREATE TABLE new_rows AS SELECT generate_series(1, 100000) AS i;")
+                    reason = "insufficient space"
+                helper.send(f"space {required}")
+                require(helper.expect_exit(10) == 1, f"stale guard accepted {change}")
+                require(reason in helper.stderr_text(), helper.stderr_text())
+                require(pg.database_exists(target) == "0", f"copy after {change}")
+                assert_fence_free(pg, owner)
+                ctx.cleanup_test()
+
+        def test_pending_withdrawal():
+            pg.reset(leased=1)
+            gen = ctx.rust.reset_lease(owner, 60)
+            insert_withdrawal()
             helper, _ = ctx.start(pg, owner, 20, gen)
             helper.expect("waiting", exact=True)
             helper.expect("fenced", exact=True)
@@ -1240,7 +1341,7 @@ def run_tests(ctx):
                 f"missing withdrawal refusal: {helper.stderr_text()}",
             )
             require("space" not in helper.stdout_text(), "space after pending withdrawal")
-            require(pg.database_exists(TARGET_NAME) == "0", "copy after pending withdrawal")
+            require(pg.database_exists(target) == "0", "copy after pending withdrawal")
             assert_fence_free(pg, owner)
 
         def test_enforced_diversion_and_dry_run_control():
@@ -1261,7 +1362,7 @@ def run_tests(ctx):
                 "enforced diversion" in helper.stderr_text(),
                 f"missing diversion refusal: {helper.stderr_text()}",
             )
-            require(pg.database_exists(TARGET_NAME) == "0", "copy after diversion")
+            require(pg.database_exists(target) == "0", "copy after diversion")
             assert_fence_free(pg, owner)
             ctx.cleanup_test()
             pg.psql("UPDATE scrubber_diversions SET snapshot_json='{\"dry_run\":true}';")
@@ -1274,7 +1375,7 @@ def run_tests(ctx):
             helper.expect("copied", exact=True)
             helper.send("ready")
             require(helper.expect_exit(10) == 0, helper.stderr_text())
-            require(pg.database_exists(TARGET_NAME) == "1", "dry-run diversion blocked copy")
+            require(pg.database_exists(target) == "1", "dry-run diversion blocked copy")
 
         def test_insufficient_space_and_boundary():
             pg.reset(leased=1)
@@ -1291,7 +1392,7 @@ def run_tests(ctx):
                 f"missing insufficient-space error: {helper.stderr_text()}",
             )
             require("copied" not in helper.out, "copied printed without space")
-            require(pg.database_exists(TARGET_NAME) == "0", "copy made without space")
+            require(pg.database_exists(target) == "0", "copy made without space")
             assert_fence_free(pg, owner)
             ctx.cleanup_test()
             gen = ctx.rust.reset_lease(owner, 60)
@@ -1304,6 +1405,31 @@ def run_tests(ctx):
             helper.send("ready")
             require(helper.expect_exit(10) == 0, helper.stderr_text())
             assert_copy_complete(pg)
+
+        def test_unclear_copy(fault, expected):
+            pg.reset(leased=1)
+            gen = ctx.rust.reset_lease(owner, 60)
+            with CopyFault(pg, fault) as port:
+                helper, _ = ctx.start(pg, owner, 20, gen, port=port)
+                required = helper.expect_space()
+                helper.send(f"space {required}")
+                require(helper.expect_exit(25) == 1, "lost fence reported success")
+                require(helper.out[-1] == expected, f"{fault}: {helper.out} {helper.stderr_text()}")
+                stderr = helper.stderr_text()
+                require("recovering" not in stderr and "bytes free" not in stderr, stderr)
+                require("released" not in helper.out, "lost session handed off")
+                if fault == "unknown":
+                    require("do not start" in stderr and "rerun" in stderr, stderr)
+                elif fault == "timeout":
+                    require("timed out" in stderr, stderr)
+                else:
+                    require("connection lost" in stderr, stderr)
+                assert_no_secret(helper, pg)
+            assert_fence_free(pg, owner)
+            if fault == "before":
+                require(pg.database_exists(target) == "0", "late copy after not copied")
+            else:
+                assert_copy_complete(pg)
 
         def test_extra_session_during_copy_and_control():
             pg.reset(leased=1)
@@ -1320,11 +1446,14 @@ def run_tests(ctx):
                 session.close()
             require(code == 1, f"extra session exit {code}")
             require(
-                "database busy or copy already exists" in helper.stderr_text(),
+                "database busy" in helper.stderr_text()
+                and "not copied" in helper.out
+                and "recovering" not in helper.stderr_text()
+                and "bytes free" not in helper.stderr_text(),
                 f"missing busy refusal: {helper.stderr_text()}",
             )
             require("copied" not in helper.out, "copied with another session")
-            require(pg.database_exists(TARGET_NAME) == "0", "copy with another session")
+            require(pg.database_exists(target) == "0", "copy with another session")
             assert_fence_free(pg, owner)
             ctx.cleanup_test()
             gen = ctx.rust.reset_lease(owner, 60)
@@ -1359,7 +1488,7 @@ def run_tests(ctx):
                     "insufficient space" in helper.stderr_text(),
                     f"missing pre-copy refusal: {helper.stderr_text()}",
                 )
-                require(small.database_exists(TARGET_NAME) == "0", "copy made on full tmpfs")
+                require(small.database_exists(target) == "0", "copy made on full tmpfs")
                 assert_fence_free(small, owner)
                 ctx.cleanup_test()
                 gen = ctx.rust.reset_lease(owner, 60)
@@ -1375,7 +1504,7 @@ def run_tests(ctx):
             finally:
                 small.cleanup()
 
-        def test_full_tmpfs_during_copy_is_recovering():
+        def test_full_tmpfs_during_copy():
             small = Postgres(ctx, pg.major, pick_image(PG_IMAGES[pg.major]), 128)
             try:
                 small.reset(leased=1)
@@ -1401,16 +1530,19 @@ def run_tests(ctx):
                 helper.expect("fenced", exact=True)
                 required = helper.expect_space()
                 helper.send(f"space {required + 20 * GIB}")
+                needed = helper.expect_space(25)
+                actual = small.df_free()
+                helper.send(f"space {actual}")
                 code = helper.expect_exit(25)
                 require(code == 1, f"full-during exit {code}")
                 stderr = helper.stderr_text()
-                require(
-                    "the database is recovering" in stderr, f"missing recovering text: {stderr}"
-                )
-                require("free at least" in stderr, f"missing free-space advice: {stderr}")
+                require("disk full" in stderr or "the database is recovering" in stderr, stderr)
+                require("not copied" in helper.out or "unknown" in helper.out, helper.out)
+                require(f"{actual} bytes free, {needed} bytes needed" in stderr, stderr)
+                require(f"free at least {needed - actual} more bytes" in stderr, stderr)
                 require("copied" not in helper.out, "copied despite full tmpfs")
                 assert_fence_free(small, owner)
-                require(small.database_exists(TARGET_NAME) == "0", "partial copy database remained")
+                require(small.database_exists(target) == "0", "partial copy database remained")
             finally:
                 small.cleanup()
 
@@ -1445,7 +1577,7 @@ def run_tests(ctx):
                 "database not eligible for upgrade" in helper.stderr_text(),
                 f"missing right refusal: {helper.stderr_text()}",
             )
-            require(pg.database_exists(TARGET_NAME) == "0", "copy with extra rights")
+            require(pg.database_exists(target) == "0", "copy with extra rights")
             assert_fence_free(pg, owner)
 
         return [
@@ -1462,6 +1594,11 @@ def run_tests(ctx):
             ("hold_another_generation", test_another_generation),
             ("hold_silent_speaker", test_silent_speaker),
             ("hold_pending_withdrawal", test_pending_withdrawal),
+            ("hold_recheck", test_recheck),
+            ("lost_before_create", lambda: test_unclear_copy("before", "not copied")),
+            ("lost_after_commit", lambda: test_unclear_copy("after", "copied")),
+            ("timeout_after_commit", lambda: test_unclear_copy("timeout", "copied")),
+            ("backend_still_present", lambda: test_unclear_copy("unknown", "unknown")),
             (
                 "hold_enforced_diversion_and_dry_run_control",
                 test_enforced_diversion_and_dry_run_control,
@@ -1472,7 +1609,7 @@ def run_tests(ctx):
                 test_extra_session_during_copy_and_control,
             ),
             ("full_tmpfs_before_and_negative_control", test_full_tmpfs_before_and_negative_control),
-            ("full_tmpfs_during_copy_is_recovering", test_full_tmpfs_during_copy_is_recovering),
+            ("full_tmpfs_during_copy", test_full_tmpfs_during_copy),
             ("database_extra_rights_and_owner_refused", test_extra_rights_and_owner_refused_last),
         ]
 

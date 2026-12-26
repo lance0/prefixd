@@ -35,6 +35,8 @@ const TEST_PARENT_ENV: &str = "PREFIXD_REHEARSAL_TEST_PARENT";
 const TEST_URL_ENV: &str = "PREFIXD_REHEARSAL_TEST_URL";
 #[cfg(test)]
 const TEST_PAUSE_ENV: &str = "PREFIXD_REHEARSAL_TEST_PAUSE";
+#[cfg(test)]
+const TEST_RELEASE_ENV: &str = "PREFIXD_REHEARSAL_TEST_RELEASE";
 
 const REHEARSAL_FOLDER: &str = "The backup folder for the rehearsal is unavailable; check that it exists and is writable, then retry.";
 const REHEARSAL_BUSY: &str =
@@ -46,9 +48,10 @@ const REHEARSAL_SERVER: &str =
 const REHEARSAL_OTHER_SERVER: &str = "A previous rehearsal belongs to another database server; keep its backup folder with the matching deployment before upgrading.";
 const REHEARSAL_SOURCE: &str = "The prefixd database ownership could not be confirmed; restore it to the shipped owner before upgrading.";
 const REHEARSAL_DATABASE: &str = "The prefixd database has settings, rights or another owner beyond the shipped setup; run update verify and restore the shipped database state before upgrading.";
-const REHEARSAL_COLLISION: &str =
-    "A database with the rehearsal name already exists; remove the conflicting database and retry.";
+const REHEARSAL_COLLISION: &str = "A database with the rehearsal name already exists; leave it in place and inspect the database server.";
 const REHEARSAL_FOREIGN_DB: &str = "A rehearsal scratch database has another owner; leave it and check the database server before upgrading.";
+const REHEARSAL_UNMARKED: &str = "A rehearsal scratch database has no rehearsal mark; check its name above and remove it by hand before upgrading.";
+const REHEARSAL_JOURNAL: &str = "The rehearsal journal does not match this database server or role; leave it and check the backup folder before upgrading.";
 const REHEARSAL_DUMP: &str =
     "The database dump failed; check PostgreSQL and free space in the backup folder, then retry.";
 const REHEARSAL_RESTORE: &str = "The dump could not be restored into the scratch database; check PostgreSQL and free space, then retry.";
@@ -80,6 +83,14 @@ struct Journal {
     restore: String,
     copy: String,
     folder: String,
+    #[serde(default = "default_true")]
+    restore_attempted: bool,
+    #[serde(default = "default_true")]
+    copy_attempted: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn valid_run(run: &str) -> bool {
@@ -131,6 +142,19 @@ fn copy_name(run: &str) -> String {
     format!("{SCRATCH_PREFIX}{run}_copy")
 }
 
+fn scratch_mark(run: &str) -> String {
+    format!("prefixd_rehearsal:{run}")
+}
+
+fn valid_journal_shape(journal: &Journal) -> bool {
+    valid_run(&journal.run)
+        && valid_cluster(&journal.cluster)
+        && valid_owner(&journal.owner)
+        && journal.restore == restore_name(&journal.run)
+        && journal.copy == copy_name(&journal.run)
+        && journal.folder == folder_name(&journal.run)
+}
+
 fn journal_run(file_name: &str) -> Option<&str> {
     let run = file_name
         .strip_prefix(JOURNAL_PREFIX)?
@@ -162,13 +186,40 @@ fn parse_journal(path: &Path) -> Option<Journal> {
         return None;
     }
     let journal: Journal = serde_json::from_slice(&bytes).ok()?;
-    let valid = journal.run == run
-        && valid_cluster(&journal.cluster)
-        && valid_owner(&journal.owner)
-        && journal.restore == restore_name(run)
-        && journal.copy == copy_name(run)
-        && journal.folder == folder_name(run);
+    let valid = journal.run == run && valid_journal_shape(&journal);
     valid.then_some(journal)
+}
+
+fn write_journal(parent: &Path, journal: &Journal) -> Result<(), &'static str> {
+    if !valid_journal_shape(journal) {
+        return Err(REHEARSAL_STATE);
+    }
+    let path = parent.join(journal_name(&journal.run));
+    let metadata = fs::symlink_metadata(&path).map_err(|_| REHEARSAL_STATE)?;
+    if !metadata.file_type().is_file() {
+        return Err(REHEARSAL_STATE);
+    }
+    let bytes = serde_json::to_vec(journal).map_err(|_| REHEARSAL_STATE)?;
+    let temp = parent.join(format!(
+        "{JOURNAL_PREFIX}{}{JOURNAL_SUFFIX}.tmp-{}",
+        journal.run,
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut file = create_private_file(&temp)?;
+    if file.write_all(&bytes).is_err() || file.sync_all().is_err() {
+        drop(file);
+        let _ = fs::remove_file(&temp);
+        return Err(REHEARSAL_STATE);
+    }
+    drop(file);
+    if fs::rename(&temp, &path).is_err() {
+        let _ = fs::remove_file(&temp);
+        return Err(REHEARSAL_STATE);
+    }
+    if fsync_dir(parent).is_err() {
+        return Err(REHEARSAL_STATE);
+    }
+    Ok(())
 }
 
 fn create_journal(parent: &Path, journal: &Journal) -> Result<PathBuf, &'static str> {
@@ -251,20 +302,35 @@ fn remove_journal_file(path: &Path) -> Result<(), &'static str> {
     }
 }
 
-// Only remove the exact partial dump file and an empty directory; unexpected
-// files are left where they are and stop the directory removal.
-fn remove_own_folder(folder: &Path, keep_dump: bool) {
-    let Ok(metadata) = fs::symlink_metadata(folder) else {
-        return;
-    };
-    if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
-        return;
+// Only remove regular files this tool creates and an empty real directory.
+// Symlinks and unexpected entries are left untouched and stop directory removal.
+fn remove_regular_file(path: &Path) -> Result<(), &'static str> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(REHEARSAL_CLEANUP),
+        Ok(metadata) if metadata.file_type().is_file() => {
+            fs::remove_file(path).map_err(|_| REHEARSAL_CLEANUP)
+        }
+        Ok(_) => Ok(()),
     }
-    let _ = fs::remove_file(folder.join(DUMP_PARTIAL));
+}
+
+fn remove_own_folder(folder: &Path, keep_dump: bool) -> Result<(), &'static str> {
+    match fs::symlink_metadata(folder) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(REHEARSAL_CLEANUP),
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() => {
+            return Err(REHEARSAL_CLEANUP);
+        }
+        Ok(_) => {}
+    }
+    remove_regular_file(&folder.join(DUMP_PARTIAL))?;
     if keep_dump {
-        return;
+        return Ok(());
     }
+    remove_regular_file(&folder.join(DUMP_FILE))?;
     let _ = fs::remove_dir(folder);
+    Ok(())
 }
 
 async fn psql(postgres: &str, database: &str, script: &str) -> std::result::Result<String, ()> {
@@ -306,16 +372,64 @@ async fn psql(postgres: &str, database: &str, script: &str) -> std::result::Resu
     }
 }
 
-async fn create_database(
+// Persist intent before dispatch. A definite CREATE rejection gives us no
+// claim on that name, even if a conflicting database has a matching comment.
+async fn create_marked_database(
     postgres: &str,
-    run: &str,
-    statement: &str,
-) -> std::result::Result<(), ()> {
-    let key = journal_key(run);
+    parent: &Path,
+    journal: &mut Journal,
+    copy: bool,
+) -> Result<(), &'static str> {
+    let (name, statement, reason) = if copy {
+        journal.copy_attempted = true;
+        (
+            &journal.copy,
+            super::copy_sql(&journal.copy, &journal.restore),
+            REHEARSAL_COPY,
+        )
+    } else {
+        journal.restore_attempted = true;
+        (
+            &journal.restore,
+            format!("CREATE DATABASE \"{}\"", journal.restore),
+            REHEARSAL_RESTORE,
+        )
+    };
+    write_journal(parent, journal)?;
+    let key = journal_key(&journal.run);
+    let mark = scratch_mark(&journal.run);
     let script = format!(
-        "SELECT pg_advisory_lock({key});\n{statement};\nSELECT pg_advisory_unlock({key});\n"
+        "SELECT pg_advisory_lock({key});\n\
+         \\set ON_ERROR_STOP off\n\
+         {statement};\n\
+         \\if :ERROR\n\
+         \\echo REJECTED :SQLSTATE\n\
+         \\else\n\
+         \\set ON_ERROR_STOP on\n\
+         COMMENT ON DATABASE \"{name}\" IS '{mark}';\n\
+         \\echo MARKED\n\
+         \\endif\n"
     );
-    psql(postgres, "postgres", &script).await.map(|_| ())
+    let out = psql(postgres, "postgres", &script)
+        .await
+        .map_err(|_| reason)?;
+    if let Some(code) = out.lines().find_map(|line| line.strip_prefix("REJECTED ")) {
+        if copy {
+            journal.copy_attempted = false;
+        } else {
+            journal.restore_attempted = false;
+        }
+        write_journal(parent, journal)?;
+        return Err(if code == "42P04" {
+            REHEARSAL_COLLISION
+        } else {
+            reason
+        });
+    }
+    if !out.lines().any(|line| line == "MARKED") {
+        return Err(reason);
+    }
+    Ok(())
 }
 
 async fn check_preview_state(postgres: &str) -> Result<(), &'static str> {
@@ -407,54 +521,103 @@ async fn cleanup_stale(postgres: &str, parent: &Path, cluster: &str) -> Result<(
     Ok(())
 }
 
-async fn cleanup_journal(
-    postgres: &str,
-    parent: &Path,
-    journal: &Journal,
-) -> Result<(), &'static str> {
-    let (cluster, _) = server_identity(postgres)
+fn report_foreign_database(name: &str, current_user: &str) {
+    eprintln!(
+        "The rehearsal scratch database \"{name}\" is owned by another role, not {current_user}; leave it and check the database server before upgrading."
+    );
+}
+
+fn report_unmarked_database(name: &str, current_user: &str) {
+    eprintln!(
+        "The rehearsal scratch database \"{name}\" has no rehearsal mark. It may be empty or a copy left by an interrupted rehearsal; leave it unless no other deployment uses it, then remove it by hand as {current_user} with: DROP DATABASE \"{name}\";"
+    );
+}
+
+async fn drop_scratch_databases(postgres: &str, journal: &Journal) -> Result<(), &'static str> {
+    if !valid_journal_shape(journal) {
+        return Err(REHEARSAL_JOURNAL);
+    }
+    let (cluster, current_user) = server_identity(postgres)
         .await
         .map_err(|_| REHEARSAL_CLEANUP)?;
     if cluster != journal.cluster {
         return Err(REHEARSAL_OTHER_SERVER);
     }
+    if journal.owner != current_user {
+        return Err(REHEARSAL_JOURNAL);
+    }
+    if !journal.restore_attempted && !journal.copy_attempted {
+        return Ok(());
+    }
+    let mark = scratch_mark(&journal.run);
     let key = journal_key(&journal.run);
-    // The same per-run lock serializes both CREATE DATABASE calls from this run
-    // and cleanup, so a CREATE whose Docker client was killed finishes before
-    // cleanup inspects the catalogs, and cleanup holds the lock through drops.
+    // Check both objects under the creator's lock. Never issue a DROP for
+    // a missing database: another session could create that name later.
+    let candidates = format!(
+        "FROM pg_database WHERE (datname = '{}' AND {}) OR (datname = '{}' AND {})",
+        journal.copy, journal.copy_attempted, journal.restore, journal.restore_attempted
+    );
     let script = format!(
         "SELECT pg_advisory_lock({key});\n\
-         SELECT (count(*) > 0)::int AS foreign_db FROM pg_database\n\
-           WHERE datname IN ('{restore}', '{copy}') AND pg_get_userbyid(datdba) <> '{owner}' \\gset\n\
-         \\if :foreign_db\n\
-         \\echo REHEARSAL_FOREIGN\n\
-         \\else\n\
-         DROP DATABASE IF EXISTS \"{copy}\" WITH (FORCE);\n\
-         DROP DATABASE IF EXISTS \"{restore}\" WITH (FORCE);\n\
-         \\echo REHEARSAL_OWNED\n\
+         SELECT count(*) = 0 AS safe FROM (\n\
+           SELECT datname, pg_get_userbyid(datdba) = current_user AS owned,\n\
+                  shobj_description(oid, 'pg_database') AS mark {candidates}\n\
+         ) db WHERE NOT owned OR mark IS DISTINCT FROM '{mark}' \\gset\n\
+         \\if :safe\n\
+         SELECT format('DROP DATABASE %I WITH (FORCE)', datname) FROM (\n\
+           SELECT datname, datdba, oid {candidates}\n\
+         ) db WHERE pg_get_userbyid(datdba) = current_user\n\
+           AND shobj_description(oid, 'pg_database') = '{mark}' ORDER BY datname \\gexec\n\
+         SELECT NOT EXISTS (SELECT 1 {candidates}) AS gone \\gset\n\
+         \\if :gone\n\
+         \\echo CLEAN\n\
          \\endif\n\
-         SELECT pg_advisory_unlock({key});\n",
-        restore = journal.restore,
-        copy = journal.copy,
-        owner = journal.owner,
+         \\else\n\
+         SELECT datname, pg_get_userbyid(datdba) = current_user, coalesce(shobj_description(oid, 'pg_database') = '{mark}', false) {candidates};\n\
+         \\endif\n"
     );
     let output = psql(postgres, "postgres", &script)
         .await
         .map_err(|_| REHEARSAL_CLEANUP)?;
-    if output
-        .lines()
-        .any(|line| line.trim() == "REHEARSAL_FOREIGN")
-    {
-        return Err(REHEARSAL_FOREIGN_DB);
+    if output.lines().any(|line| line == "CLEAN") {
+        return Ok(());
     }
-    if !output.lines().any(|line| line.trim() == "REHEARSAL_OWNED") {
-        return Err(REHEARSAL_CLEANUP);
+    for line in output.lines() {
+        let Some((name, flags)) = line.split_once('\t') else {
+            continue;
+        };
+        if name != journal.restore && name != journal.copy {
+            continue;
+        }
+        match flags {
+            "f\tt" | "f\tf" => {
+                report_foreign_database(name, &current_user);
+                return Err(REHEARSAL_FOREIGN_DB);
+            }
+            "t\tf" => {
+                report_unmarked_database(name, &current_user);
+                return Err(REHEARSAL_UNMARKED);
+            }
+            _ => {}
+        }
     }
-    let folder = parent.join(&journal.folder);
-    let keep_dump = fs::symlink_metadata(folder.join(DUMP_FILE))
-        .ok()
-        .is_some_and(|metadata| metadata.file_type().is_file());
-    remove_own_folder(&folder, keep_dump);
+    Err(REHEARSAL_CLEANUP)
+}
+
+async fn cleanup_journal(
+    postgres: &str,
+    parent: &Path,
+    journal: &Journal,
+) -> Result<(), &'static str> {
+    if !valid_journal_shape(journal) {
+        return Err(REHEARSAL_JOURNAL);
+    }
+    let folder = parent.join(folder_name(&journal.run));
+    if let Err(error) = drop_scratch_databases(postgres, journal).await {
+        let _ = remove_own_folder(&folder, false);
+        return Err(error);
+    }
+    remove_own_folder(&folder, false)?;
     remove_journal_file(&parent.join(journal_name(&journal.run)))?;
     fsync_dir(parent)?;
     Ok(())
@@ -464,6 +627,17 @@ async fn cleanup_journal(
 async fn pause(phase: &str) {
     if std::env::var(TEST_PAUSE_ENV).ok().as_deref() == Some(phase) {
         super::emit(format_args!("phase {phase}")).unwrap();
+        if let Ok(release) = std::env::var(TEST_RELEASE_ENV) {
+            let release = PathBuf::from(release);
+            timeout(Duration::from_secs(120), async {
+                while !release.exists() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            return;
+        }
         timeout(Duration::from_secs(120), std::future::pending::<()>())
             .await
             .unwrap();
@@ -596,8 +770,9 @@ async fn invoke_migration(
 async fn rehearsal_inner(
     postgres: &str,
     controller: &str,
-    journal: &Journal,
+    journal: &mut Journal,
     folder: &Path,
+    parent: &Path,
 ) -> Result<Timings, &'static str> {
     let dump = folder.join(DUMP_FILE);
     let partial = folder.join(DUMP_PARTIAL);
@@ -606,26 +781,14 @@ async fn rehearsal_inner(
     pause("dump").await;
     dump_database(postgres, file, &partial, &dump, folder).await?;
     check_source(postgres, &journal.owner, &journal.restore, &journal.copy).await?;
-    create_database(
-        postgres,
-        &journal.run,
-        &format!("CREATE DATABASE \"{}\"", journal.restore),
-    )
-    .await
-    .map_err(|_| REHEARSAL_RESTORE)?;
+    create_marked_database(postgres, parent, journal, false).await?;
     #[cfg(test)]
     pause("restore").await;
     restore_database(postgres, &dump, &journal.restore).await?;
     #[cfg(test)]
     pause("copy").await;
     let started = Instant::now();
-    create_database(
-        postgres,
-        &journal.run,
-        &super::copy_sql(&journal.copy, &journal.restore),
-    )
-    .await
-    .map_err(|_| REHEARSAL_COPY)?;
+    create_marked_database(postgres, parent, journal, true).await?;
     let copy_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     #[cfg(test)]
     pause("migrate").await;
@@ -659,13 +822,15 @@ pub(super) async fn run(
     let restore = restore_name(&run_id);
     let copy = copy_name(&run_id);
     check_source(postgres, &current_user, &restore, &copy).await?;
-    let journal = Journal {
+    let mut journal = Journal {
         run: run_id.clone(),
         cluster,
         owner: current_user,
         restore,
         copy,
         folder: folder_name(&run_id),
+        restore_attempted: false,
+        copy_attempted: false,
     };
     let journal_path = create_journal(parent, &journal)?;
     let folder = parent.join(&journal.folder);
@@ -674,17 +839,39 @@ pub(super) async fn run(
         let _ = fsync_dir(parent);
         return Err(REHEARSAL_FOLDER);
     }
-    let result = rehearsal_inner(postgres, controller, &journal, &folder).await;
-    let cleaned = cleanup_journal(postgres, parent, &journal).await;
-    match (result, cleaned) {
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
-        (Ok(timings), Ok(())) => {
-            drop(parent_lock);
-            super::emit(format_args!("backup {}/{}", journal.folder, DUMP_FILE))?;
-            Ok(timings)
+    let timings = match rehearsal_inner(postgres, controller, &mut journal, &folder, parent).await {
+        Ok(timings) => timings,
+        Err(error) => {
+            let _ = cleanup_journal(postgres, parent, &journal).await;
+            return Err(error);
         }
+    };
+    if let Err(error) = drop_scratch_databases(postgres, &journal).await {
+        let _ = remove_own_folder(&folder, false);
+        return Err(error);
     }
+    if let Err(error) = remove_own_folder(&folder, true) {
+        let _ = remove_own_folder(&folder, false);
+        return Err(error);
+    }
+    let reported =
+        super::emit(format_args!("backup {}/{}", journal.folder, DUMP_FILE)).and_then(|()| {
+            super::emit(format_args!(
+                "rehearsed {} {}",
+                timings.copy_ms, timings.migrate_ms
+            ))
+        });
+    if let Err(error) = reported {
+        let _ = remove_own_folder(&folder, false);
+        let _ = remove_journal_file(&journal_path).and_then(|()| fsync_dir(parent));
+        return Err(error);
+    }
+    if let Err(error) = remove_journal_file(&journal_path).and_then(|()| fsync_dir(parent)) {
+        remove_own_folder(&folder, false)?;
+        return Err(error);
+    }
+    drop(parent_lock);
+    Ok(timings)
 }
 
 async fn migrate_with(
@@ -787,6 +974,8 @@ mod tests {
             restore: restore_name(run),
             copy: copy_name(run),
             folder: folder_name(run),
+            restore_attempted: false,
+            copy_attempted: false,
         };
         let directory =
             std::env::temp_dir().join(format!("prefixd-journal-{}", uuid::Uuid::new_v4()));
@@ -807,6 +996,93 @@ mod tests {
         assert!(parse_journal(&path).is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_dir(&directory);
+    }
+
+    #[test]
+    fn journal_update_records_attempts_and_refuses_symlinks() {
+        let run = "0123456789abcdef0123456789abcdef";
+        let parent = tempfile::tempdir().unwrap();
+        let mut journal = Journal {
+            run: run.into(),
+            cluster: "123456789".into(),
+            owner: "prefixd".into(),
+            restore: restore_name(run),
+            copy: copy_name(run),
+            folder: folder_name(run),
+            restore_attempted: false,
+            copy_attempted: false,
+        };
+        create_journal(parent.path(), &journal).unwrap();
+        journal.restore_attempted = true;
+        write_journal(parent.path(), &journal).unwrap();
+        let parsed = parse_journal(&parent.path().join(journal_name(run))).unwrap();
+        assert!(parsed.restore_attempted);
+        assert!(!parsed.copy_attempted);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let target = parent.path().join("target");
+            fs::write(&target, b"keep").unwrap();
+            let linked_parent = tempfile::tempdir().unwrap();
+            let journal_path = linked_parent.path().join(journal_name(run));
+            symlink(&target, &journal_path).unwrap();
+            assert_eq!(
+                write_journal(linked_parent.path(), &journal),
+                Err(REHEARSAL_STATE)
+            );
+            assert_eq!(fs::read(&target).unwrap(), b"keep");
+            assert!(
+                fs::symlink_metadata(&journal_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn own_folder_cleanup_does_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+        let run = "0123456789abcdef0123456789abcdef";
+        let parent = tempfile::tempdir().unwrap();
+        let outside = parent.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let marker = outside.join(DUMP_FILE);
+        fs::write(&marker, b"keep").unwrap();
+
+        let linked = parent.path().join(folder_name(run));
+        symlink(&outside, &linked).unwrap();
+        assert_eq!(remove_own_folder(&linked, false), Err(REHEARSAL_CLEANUP));
+        assert_eq!(fs::read(&marker).unwrap(), b"keep");
+        assert!(
+            fs::symlink_metadata(&linked)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        let folder = parent
+            .path()
+            .join(folder_name("11111111111111111111111111111111"));
+        fs::create_dir(&folder).unwrap();
+        symlink(&marker, folder.join(DUMP_FILE)).unwrap();
+        fs::write(folder.join(DUMP_PARTIAL), b"part").unwrap();
+        assert_eq!(remove_own_folder(&folder, false), Ok(()));
+        assert_eq!(fs::read(&marker).unwrap(), b"keep");
+        assert!(!folder.join(DUMP_PARTIAL).exists());
+        assert!(folder.exists(), "unexpected symlink stops folder removal");
+
+        let kept = parent
+            .path()
+            .join(folder_name("22222222222222222222222222222222"));
+        fs::create_dir(&kept).unwrap();
+        fs::write(kept.join(DUMP_FILE), b"dump").unwrap();
+        fs::write(kept.join(DUMP_PARTIAL), b"part").unwrap();
+        assert_eq!(remove_own_folder(&kept, true), Ok(()));
+        assert_eq!(fs::read(kept.join(DUMP_FILE)).unwrap(), b"dump");
+        assert!(!kept.join(DUMP_PARTIAL).exists());
     }
 
     #[tokio::test]
@@ -909,6 +1185,7 @@ mod tests {
         .env(TEST_PARENT_ENV, parent)
         .env(TEST_URL_ENV, &fixture.url)
         .env_remove("DATABASE_URL")
+        .env_remove(TEST_RELEASE_ENV)
         .stdin(Stdio::null());
         if let Some(phase) = pause {
             cmd.env(TEST_PAUSE_ENV, phase);
@@ -1038,9 +1315,9 @@ mod tests {
                 );
             }
             assert_eq!(left.len(), expected_scratch, "phase {phase}: {left:?}");
-            let dumps_before = dump_folders(parent.path()).len();
+            let stale_dumps = dump_folders(parent.path());
             assert_eq!(
-                dumps_before,
+                stale_dumps.len(),
                 usize::from(phase != "dump"),
                 "phase {phase} dump state"
             );
@@ -1060,6 +1337,17 @@ mod tests {
                 "phase {phase} did not report backup path: {output}"
             );
             assert!(
+                output.contains("rehearsed "),
+                "phase {phase} did not report timings: {output}"
+            );
+            let backup_at = output.find("backup prefixd-rehearsal-").unwrap();
+            let rehearsed_at = output.find("rehearsed ").unwrap();
+            let ok_at = output.find("REHEARSAL_OK").unwrap();
+            assert!(
+                backup_at < rehearsed_at && rehearsed_at < ok_at,
+                "phase {phase}: output order: {output}"
+            );
+            assert!(
                 scratch_databases(&fixture).await.is_empty(),
                 "phase {phase}: scratch database left behind"
             );
@@ -1068,7 +1356,11 @@ mod tests {
                 "phase {phase}: journal left behind"
             );
             let dumps_after = dump_folders(parent.path());
-            assert_eq!(dumps_after.len(), dumps_before + 1, "phase {phase}");
+            assert_eq!(dumps_after.len(), 1, "phase {phase}: stale dump kept");
+            assert!(
+                stale_dumps.iter().all(|folder| !folder.exists()),
+                "phase {phase}: stale dump was not removed"
+            );
             for folder in dumps_after {
                 let dump = folder.join(DUMP_FILE);
                 let metadata = fs::metadata(&dump).expect("kept dump");
@@ -1131,7 +1423,11 @@ mod tests {
                 journals(parent.path()).is_empty(),
                 "stale journal left after refusal"
             );
-            assert_eq!(dump_folders(parent.path()).len(), 1);
+            assert_eq!(
+                dump_folders(parent.path()).len(),
+                0,
+                "unfinished stale dump must be removed"
+            );
             assert_eq!(
                 psql(&fixture.id, "prefixd_keep", "SELECT value FROM keep_marker")
                     .await
@@ -1158,6 +1454,8 @@ mod tests {
             restore: restore_name(&run_id),
             copy: copy_name(&run_id),
             folder: folder_name(&run_id),
+            restore_attempted: true,
+            copy_attempted: true,
         };
         let parent = tempfile::tempdir().unwrap();
         create_journal(parent.path(), &journal).unwrap();
@@ -1189,6 +1487,265 @@ mod tests {
         .unwrap();
         let _ = fs::remove_file(parent.path().join(journal_name(&run_id)));
         let _ = fs::remove_dir(parent.path().join(&journal.folder));
+
+        // A successful rehearsal keeps its dump; a second run leaves that dump
+        // alone and keeps only its own fresh dump.
+        {
+            let parent = tempfile::tempdir().unwrap();
+            let first = run_child(&fixture, parent.path()).await;
+            assert!(first.contains("REHEARSAL_OK"), "{first}");
+            assert!(first.contains("rehearsed "), "{first}");
+            let first_dumps = dump_folders(parent.path());
+            assert_eq!(first_dumps.len(), 1);
+            assert!(journals(parent.path()).is_empty());
+            let second = run_child(&fixture, parent.path()).await;
+            assert!(second.contains("REHEARSAL_OK"), "{second}");
+            let second_dumps = dump_folders(parent.path());
+            assert_eq!(second_dumps.len(), 2);
+            assert!(first_dumps.iter().all(|folder| folder.exists()));
+            assert!(journals(parent.path()).is_empty());
+            assert!(scratch_databases(&fixture).await.is_empty());
+        }
+
+        // An unmarked scratch database stops cleanup with its name and safe
+        // manual guidance; the failed dump is removed and the journal stays
+        // until the database is removed by hand.
+        {
+            let parent = tempfile::tempdir().unwrap();
+            let cluster = server_identity(&fixture.id).await.unwrap().0;
+            let run_id = uuid::Uuid::new_v4().simple().to_string();
+            let journal = Journal {
+                run: run_id.clone(),
+                cluster,
+                owner: "prefixd".into(),
+                restore: restore_name(&run_id),
+                copy: copy_name(&run_id),
+                folder: folder_name(&run_id),
+                restore_attempted: true,
+                copy_attempted: false,
+            };
+            create_journal(parent.path(), &journal).unwrap();
+            let folder = parent.path().join(&journal.folder);
+            create_folder(&folder).unwrap();
+            fs::write(folder.join(DUMP_FILE), b"dump").unwrap();
+            psql(
+                &fixture.id,
+                "postgres",
+                &format!("CREATE DATABASE \"{}\"", journal.restore),
+            )
+            .await
+            .unwrap();
+            let output = run_child(&fixture, parent.path()).await;
+            assert!(output.contains("REHEARSAL_ERR"), "{output}");
+            assert!(
+                output.contains(&journal.restore),
+                "unmarked database name missing: {output}"
+            );
+            assert!(
+                output.contains("DROP DATABASE"),
+                "safe manual guidance missing: {output}"
+            );
+            assert!(scratch_databases(&fixture).await.contains(&journal.restore));
+            assert!(parent.path().join(journal_name(&run_id)).is_file());
+            assert!(dump_folders(parent.path()).is_empty());
+            psql(
+                &fixture.id,
+                "postgres",
+                &format!("DROP DATABASE \"{}\" WITH (FORCE)", journal.restore),
+            )
+            .await
+            .unwrap();
+            let recovered = run_child(&fixture, parent.path()).await;
+            assert!(recovered.contains("REHEARSAL_OK"), "{recovered}");
+            assert!(journals(parent.path()).is_empty());
+            assert!(dump_folders(parent.path()).len() == 1);
+            assert!(scratch_databases(&fixture).await.is_empty());
+        }
+
+        // A wrong mark, a foreign owner, and a tampered journal owner are all
+        // refused without dropping the database.
+        {
+            let cluster = server_identity(&fixture.id).await.unwrap().0;
+            let run_id = uuid::Uuid::new_v4().simple().to_string();
+            let mut journal = Journal {
+                run: run_id.clone(),
+                cluster: cluster.clone(),
+                owner: "prefixd".into(),
+                restore: restore_name(&run_id),
+                copy: copy_name(&run_id),
+                folder: folder_name(&run_id),
+                restore_attempted: true,
+                copy_attempted: false,
+            };
+            psql(
+                &fixture.id,
+                "postgres",
+                &format!("CREATE DATABASE \"{}\"", journal.restore),
+            )
+            .await
+            .unwrap();
+            psql(
+                &fixture.id,
+                "postgres",
+                &format!("COMMENT ON DATABASE \"{}\" IS 'tampered'", journal.restore),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                drop_scratch_databases(&fixture.id, &journal).await,
+                Err(REHEARSAL_UNMARKED)
+            );
+            assert!(scratch_databases(&fixture).await.contains(&journal.restore));
+            psql(
+                &fixture.id,
+                "postgres",
+                &format!("DROP DATABASE \"{}\" WITH (FORCE)", journal.restore),
+            )
+            .await
+            .unwrap();
+
+            psql(
+                &fixture.id,
+                "postgres",
+                "CREATE ROLE rehearsal_foreign LOGIN",
+            )
+            .await
+            .unwrap();
+            psql(
+                &fixture.id,
+                "postgres",
+                &format!(
+                    "CREATE DATABASE \"{}\" OWNER rehearsal_foreign",
+                    journal.restore
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                drop_scratch_databases(&fixture.id, &journal).await,
+                Err(REHEARSAL_FOREIGN_DB)
+            );
+            assert!(scratch_databases(&fixture).await.contains(&journal.restore));
+            psql(
+                &fixture.id,
+                "postgres",
+                &format!("DROP DATABASE \"{}\" WITH (FORCE)", journal.restore),
+            )
+            .await
+            .unwrap();
+            psql(&fixture.id, "postgres", "DROP ROLE rehearsal_foreign")
+                .await
+                .unwrap();
+
+            psql(
+                &fixture.id,
+                "postgres",
+                &format!("CREATE DATABASE \"{}\"", journal.restore),
+            )
+            .await
+            .unwrap();
+            psql(
+                &fixture.id,
+                "postgres",
+                &format!(
+                    "COMMENT ON DATABASE \"{}\" IS '{}'",
+                    journal.restore,
+                    scratch_mark(&journal.run)
+                ),
+            )
+            .await
+            .unwrap();
+            journal.owner = "someone_else".into();
+            assert_eq!(
+                drop_scratch_databases(&fixture.id, &journal).await,
+                Err(REHEARSAL_JOURNAL)
+            );
+            assert!(scratch_databases(&fixture).await.contains(&journal.restore));
+            psql(
+                &fixture.id,
+                "postgres",
+                &format!("DROP DATABASE \"{}\" WITH (FORCE)", journal.restore),
+            )
+            .await
+            .unwrap();
+        }
+
+        // A collision found after the journal exists is never dropped, even
+        // when it carries the same run mark; only this run's folder and
+        // journal are removed.
+        {
+            use tokio::io::AsyncBufReadExt;
+            let parent = tempfile::tempdir().unwrap();
+            let release = parent.path().join("release");
+            let mut child = child_command(&fixture, parent.path(), Some("dump"))
+                .env(TEST_RELEASE_ENV, &release)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn collision child");
+            let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+            timeout(Duration::from_secs(120), async {
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.ends_with("phase dump") {
+                        return;
+                    }
+                }
+                panic!("rehearsal exited before dump pause");
+            })
+            .await
+            .expect("dump pause deadline");
+            child.stdout = Some(lines.into_inner().into_inner());
+            let journal_path = journals(parent.path())
+                .into_iter()
+                .next()
+                .expect("journal before dump");
+            let journal = parse_journal(&journal_path).unwrap();
+            assert!(!journal.restore_attempted && !journal.copy_attempted);
+            psql(
+                &fixture.id,
+                "postgres",
+                &format!("CREATE DATABASE \"{}\"", journal.restore),
+            )
+            .await
+            .unwrap();
+            psql(
+                &fixture.id,
+                "postgres",
+                &format!(
+                    "COMMENT ON DATABASE \"{}\" IS '{}'",
+                    journal.restore,
+                    scratch_mark(&journal.run)
+                ),
+            )
+            .await
+            .unwrap();
+            fs::write(&release, b"go").unwrap();
+            let output = timeout(Duration::from_secs(120), child.wait_with_output())
+                .await
+                .expect("collision child timed out")
+                .expect("collision child output");
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(text.contains("REHEARSAL_ERR"), "{text}");
+            assert!(text.contains(REHEARSAL_COLLISION), "{text}");
+            assert!(
+                scratch_databases(&fixture).await.contains(&journal.restore),
+                "colliding marked database was dropped"
+            );
+            assert!(journals(parent.path()).is_empty());
+            assert!(dump_folders(parent.path()).is_empty());
+            psql(
+                &fixture.id,
+                "postgres",
+                &format!("DROP DATABASE \"{}\" WITH (FORCE)", journal.restore),
+            )
+            .await
+            .unwrap();
+        }
 
         // Extra owner and extra rights are refused before any dump or journal.
         psql(&fixture.id, "postgres", "CREATE ROLE rehearsal_owner LOGIN")
