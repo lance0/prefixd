@@ -189,6 +189,15 @@ describe("what it shows", () => {
     expect(controller.requests.filter(({ method }) => method !== "GET")).toEqual([])
   })
 
+  it("shows a waiting attack at the location without a rule, also when another location has one", async () => {
+    live = [rule("203.0.113.1"), rule("203.0.113.2"), rule("198.51.100.40")]
+    groups = [{ ...group("198.51.100.40"), primary_dimensions: { pops: ["ams1", "iad1"] } }]
+    events = [report("203.0.113.1"), report("203.0.113.2"), report("198.51.100.40", "awaiting_corroboration")]
+    open(WALL.href)
+    await settled()
+    await waitFor(() => expect(screen.getByRole("region", { name: "Attacks" })).toHaveTextContent("Waiting for another detector at ams1"))
+  })
+
   it("shows the attacks without a rule first when there are too many, and counts the others", async () => {
     live = Array.from({ length: 30 }, (_, index) => rule(`203.0.113.${index + 1}`))
     events = [...live.map(({ victim_ip }) => report(victim_ip)), report("198.51.100.40", "awaiting_corroboration")]

@@ -100,6 +100,17 @@ describe.each(views)("the %s", (view) => {
     expect(document.querySelector("[data-item]")).toBe(within(needs).getAllByRole("button")[0])
   })
 
+  it("shows the location that still has no rule for a waiting attack", async () => {
+    live = [rule("one", "203.0.113.1"), rule("two", "203.0.113.2"), rule("at-iad", "198.51.100.40", { pop: "iad1" })]
+    held = [...held, "198.51.100.40"]
+    groups = [{ ...group("198.51.100.40"), primary_dimensions: { pops: ["ams1", "iad1"] } }]
+    events.push(report("198.51.100.40", { outcome: "awaiting_corroboration" }))
+    await open(view)
+
+    const needs = await screen.findByRole("region", { name: "Needs you" })
+    await waitFor(() => expect(needs).toHaveTextContent(/198\.51\.100\.40.*No rule yet\. Waiting for a second detector at ams1\./))
+  })
+
   it("waits for the speaker before it draws a rule, but not for long", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
 

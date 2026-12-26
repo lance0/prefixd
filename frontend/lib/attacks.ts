@@ -43,6 +43,8 @@ export interface WaitingAttack {
   /** What is missing. */
   problem: string
   detail: string
+  /** The locations of the group that still have no rule. */
+  places: Place[]
 }
 
 /** One attack is one kind of attack on, or from, one address at one location. A rule of another location does nothing here. */
@@ -57,11 +59,21 @@ export function isOfGroup({ victim_ip, vector, primary_dimensions }: SignalGroup
   return victim_ip === place.victim_ip && vector === place.vector && (place.pop !== null && primary_dimensions?.pops?.includes(place.pop) === true)
 }
 
-/** Where the attack of a group counts: the first of its locations that still reports it, and without one its first. */
-export function placeOf({ victim_ip, vector, primary_dimensions }: SignalGroup, reported: { has(key: string): boolean }): Place {
-  const places = (primary_dimensions?.pops ?? []).map((pop): Place => ({ victim_ip, vector, pop }))
+/** Every location that the group names, once. */
+function placesOf({ victim_ip, vector, primary_dimensions }: SignalGroup): Place[] {
+  return [...new Set(primary_dimensions?.pops ?? [])].map((pop): Place => ({ victim_ip, vector, pop }))
+}
 
-  return places.find((place) => reported.has(attackKey(place))) ?? places[0] ?? { victim_ip, vector, pop: null }
+/** Where the attack of a group counts: the first of its locations that still reports it, and without one its first. */
+export function placeOf(group: SignalGroup, reported: { has(key: string): boolean }): Place {
+  const places = placesOf(group)
+
+  return places.find((place) => reported.has(attackKey(place))) ?? places[0] ?? { victim_ip: group.victim_ip, vector: group.vector, pop: null }
+}
+
+/** Where a group that waits counts: the first location without a rule that still reports it, else its first, else as `placeOf`. */
+export function waitingPlaceOf(group: SignalGroup, { places }: WaitingAttack, reported: { has(key: string): boolean }): Place {
+  return places.find((place) => reported.has(attackKey(place))) ?? places[0] ?? placeOf(group, reported)
 }
 
 const NUMBER_WORDS = ["No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten"]
@@ -70,15 +82,19 @@ function countWords(count: number): string {
   return NUMBER_WORDS[count] ?? String(count)
 }
 
-function waitingWords(group: SignalGroup, requirement: CorroborationRequirement, latest: Event | undefined): WaitingAttack {
+const listWords = (items: string[]) => (items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`)
+
+function waitingWords(group: SignalGroup, requirement: CorroborationRequirement, latest: Event | undefined, places: Place[], hasSeveralPlaces: boolean): WaitingAttack {
+  const pops = places.flatMap(({ pop }) => (pop === null ? [] : [pop]))
+  const where = hasSeveralPlaces && pops.length > 0 ? ` at ${listWords(pops)}` : ""
   const reported = group.source_count === 1 && latest
     ? `Only ${latest.source} has reported it.`
     : `${countWords(group.source_count)} detector${group.source_count === 1 ? " has" : "s have"} reported it.`
 
-  if (latest?.outcome !== "awaiting_corroboration") return { problem: "Not known what this attack waits for.", detail: reported }
+  if (latest?.outcome !== "awaiting_corroboration") return { problem: `Not known what this attack waits for${where}.`, detail: reported, places }
 
   if (requirement.kind !== "known") {
-    return { problem: "Waiting for another detector.", detail: `The number needed is not known here. ${reported}` }
+    return { problem: `Waiting for another detector${where}.`, detail: `The number needed is not known here. ${reported}`, places }
   }
 
   const { minSources, confidenceThreshold } = requirement
@@ -91,15 +107,15 @@ function waitingWords(group: SignalGroup, requirement: CorroborationRequirement,
 
   if (missing > 0) {
     const problem = missing > 1
-      ? `Waiting for ${missing} more detectors.`
-      : minSources === 2 ? "Waiting for a second detector." : "Waiting for one more detector."
+      ? `Waiting for ${missing} more detectors${where}.`
+      : minSources === 2 ? `Waiting for a second detector${where}.` : `Waiting for one more detector${where}.`
 
-    return { problem, detail: [`This playbook needs ${minSources}.`, reported, confidence].filter(Boolean).join(" ") }
+    return { problem, detail: [`This playbook needs ${minSources}.`, reported, confidence].filter(Boolean).join(" "), places }
   }
 
-  if (confidence) return { problem: "Waiting for more confidence.", detail: `${confidence} ${reported}` }
+  if (confidence) return { problem: `Waiting for more confidence${where}.`, detail: `${confidence} ${reported}`, places }
 
-  return { problem: "Waiting for the next report.", detail: `This attack meets what the playbook needs now. ${reported}` }
+  return { problem: `Waiting for the next report${where}.`, detail: `This attack meets what the playbook needs now. ${reported}`, places }
 }
 
 /**
@@ -109,8 +125,10 @@ function waitingWords(group: SignalGroup, requirement: CorroborationRequirement,
  * outcome is held up by that, not by a missing detector. Without a loaded report
  * of this group, or with one that has no outcome, the reason is not known.
  *
- * `events` are the loaded reports, `liveRules` the active ones: a new group can
- * open for an attack that still has its earlier rule, so that is not "no rule yet".
+ * Each location of the group is decided on its own: it waits while any of them
+ * has no rule, and its `places` names those that still need one. `events` are
+ * the loaded reports, `liveRules` the active ones: a new group can open for an
+ * attack that still has its earlier rule, so that is not "no rule yet".
  */
 export function waitingAttack(
   group: SignalGroup,
@@ -123,7 +141,12 @@ export function waitingAttack(
 ): WaitingAttack | null {
   if (group.status !== "open" || group.corroboration_met || !(Date.parse(group.window_expires_at) > now)) return null
 
-  if (requirement.kind === "correlation_off" || liveRules.some((rule) => isOfGroup(group, rule))) return null
+  if (requirement.kind === "correlation_off") return null
+
+  const places = placesOf(group)
+  const withoutRule = places.filter((place) => !liveRules.some((rule) => sameAttack(rule, place)))
+
+  if (places.length > 0 && withoutRule.length === 0) return null
   // The report that opens a group is stored just before the group.
   const since = Date.parse(group.created_at) - ONE_REQUEST_MS
 
@@ -133,7 +156,7 @@ export function waitingAttack(
 
   if (latest?.outcome && latest.outcome !== "awaiting_corroboration" && latest.outcome !== "not_recorded") return null
 
-  return waitingWords(group, requirement, latest)
+  return waitingWords(group, requirement, latest, withoutRule, places.length > 1)
 }
 
 /** As long as a rule usually lasts after its last report. */

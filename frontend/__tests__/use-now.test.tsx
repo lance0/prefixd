@@ -71,6 +71,15 @@ describe("what is going on now", () => {
     expect(result.current.waiting.map(({ attack }) => attack.problem)).toEqual(["Waiting for a second detector."])
   })
 
+  it("keeps waiting a group with a rule at only one of its locations", async () => {
+    groups = [group("198.51.100.40", { primary_dimensions: { pops: ["ams1", "iad1"] } })]
+    mitigations = [...mitigations, rule("at-iad", "198.51.100.40", { pop: "iad1" })]
+    events = [report("198.51.100.40", "awaiting_corroboration")]
+    const { result } = show()
+    await waitFor(() => expect(result.current.waiting.map(({ attack }) => attack.problem)).toEqual(["Waiting for a second detector at ams1."]))
+    expect(addressesInNeed(result.current)).toEqual({ addresses: ["198.51.100.40", "203.0.113.2"], isComplete: true })
+  })
+
   it("reads the latest reports only when an attack may have no rule", async () => {
     const { result } = show()
     await waitFor(() => expect(addressesInNeed(result.current)).toEqual({ addresses: ["203.0.113.2"], isComplete: true }))
