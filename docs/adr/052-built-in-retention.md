@@ -1,137 +1,147 @@
-# ADR 052: Built-in retention for events, audit rows and ended rules
+# ADR 052: Built-in retention for events and audit rows
 
-**Proposed, 2026-12-26. Design only.** The documented SQL procedure remains the
-manual option until this is built.
+**Proposed, 2026-12-26. Design only.** The manual SQL remains the manual option until built.
 
 ## Context
 
-`events`, `audit_log` and terminal `mitigations` grow without bound. The [Database Growth](../how-to/troubleshooting.md#database-growth) section gives one SQL transaction and
-`VACUUM ANALYZE`, run by hand. It scans and deletes all old history in one long transaction: locks and
-WAL scale with the backlog, an interrupted run keeps nothing, and no setting, worker or
-metric shows whether it ran. It must keep working rules, pending withdrawals, referenced
-events and pause review rows.
+`events` and `audit_log` grow without bound. The [Database Growth](../how-to/troubleshooting.md#database-growth) section gives one SQL transaction and `VACUUM ANALYZE`, run by hand:
+locks and WAL scale with the backlog, an interrupted run keeps nothing, and no setting, worker or
+metric shows whether it ran. `operations_incidents` and `observed_rules` already have bounded cleanup (30 days, 100 and 1,000 rows
+per pass); this does not replace them.
 
-The manual guide deletes old completed `withdrawal_requests` rows. Built-in cleanup is
-deliberately stricter: it never deletes **any** ledger row, pending or completed, so a
-database cleaned only by built-in cleanup keeps more history than one cleaned by the manual
-SQL; the guide is unchanged. `operations_incidents` and `observed_rules` already have
-bounded cleanup (30 days, 100 and 1,000 rows per pass); this ADR does not replace them.
+Events and audit rows belong to the whole database, but the fence belongs to one POP and speaker
+(`controller_owner` in `src/domain/speaker_target.rs`); one database can serve several POPs. Cleaning from every active controller, or with
+each controller's own days, would delete rows too early or race. Ended rules are not in v1: every
+current `expired`/`withdrawn` mitigation is written by `finish_withdrawal`, which requires a `withdrawal_requests` row (`src/db/repository.rs`), and `flowspec_announcements` has no
+current writer; ledger age needs its own design.
 
 ## Decision
 
-### Settings and defaults
+### Scope, settings and one cleaner per database
 
-Add a hot-reloadable `retention` block. Each class accepts positive days or `keep` (never delete that
-class). The top-level switch defaults to off.
+Retention is a database-wide policy built from each location's settings. Each active controller
+refreshes its `retention_policies` row keyed by POP on activation, reload and heartbeat; only POPs
+present in `speaker_pop_bindings` count. The cleaner takes the **longest** time for each class
+across every location: the maximum day count; `keep`, a missing, expired, stale or unreadable
+policy row, or `enabled: false` at any location means **keep that class for the whole database**
+(all classes for disabled). A row is never deleted earlier than any location asks; unknown policy
+keeps it.
 
 ```yaml
 retention:
-  enabled: false          # off by default
-  events_days: 7          # other events
-  outgoing_events_days: 90  # sent_pps IS NOT NULL ([ADR 050](050-outgoing-attacks.md))
-  ended_rules_days: 7     # expired/withdrawn rules with no ledger link
-  audit_days: keep        # audit evidence; keep unless configured
+  enabled: false            # off by default
+  events_days: 7            # other events; positive days or keep
+  outgoing_events_days: 90  # sent_pps IS NOT NULL; positive days or keep
+  audit_days: keep          # audit evidence; keep unless configured
   batch_size: 1000
   interval_seconds: 60
 ```
 
-**Off by default.** An upgrade must not irreversibly delete history an existing
-deployment chose not to prune. When enabled, defaults match the documented ages and ADR 050.
-`audit_days: keep` is default because audit rows record who changed protection and are read by rollback
-comparison; deleting them is an explicit compliance/storage choice. `events_days: keep` or `ended_rules_days: keep` turns that
-class off; a lower outgoing value follows ADR 050's privacy advice.
+**Off by default:** an upgrade must not delete history existing deployments chose not to prune.
+`audit_days: keep` is default because audit rows record who changed protection and are read by rollback. When
+enabled, defaults match documented ages and [ADR 050](050-outgoing-attacks.md).
 
-### Who runs it, limits and clock risk
+Exactly one active controller cleans the database: it holds its own active POP fence ([ADR 042](042-controller-fence.md)) **and** a
+database-wide session advisory lock with fixed tag `prefixd-retention\0` (single-bigint form, like the migration
+lock) on a dedicated connection. A standby or non-holder runs no retention query. Losing either
+lock stops starting batches and releases the retention session; it cannot undo a COMMIT already
+sent. Another active controller may acquire it. Each pass re-reads published policies; a changed,
+disabled or unknown policy stops that class at its next batch.
 
-Only the active controller runs retention, through the controller fence ([ADR 042](042-controller-fence.md)). A standby
-runs no retention query. Each batch belongs to a fence turn; losing the fence stops starting
-further batches, but cannot undo a batch whose COMMIT was already sent. A commit is never
-cancelled mid-flight; retention holds no lifecycle mutex and changes no speaker. Each batch
-sets short `lock_timeout` and `statement_timeout` (initial 1 s and 30 s): a timeout aborts before commit and the row is
-retried later.
+### Limits, locks and clock risk
 
-A pass runs about every `interval_seconds`, deleting at most one `batch_size` batch per configured class; a class
-whose last batch was empty waits until its next age allows rows. Work is one short
-transaction per batch, never one transaction for the backlog.
-
-Age compares the database clock with timestamps written by the controller (or database). A
-forward clock step can make newer rows look old; a backward step delays deletion. Reference
-guards survive clock steps, configured days do not: hosts need synchronized clocks, and a
-clock jump is a deletion risk to weigh before enabling.
+A pass runs about every `interval_seconds`, deleting at most one `batch_size` batch per configured class; each batch is
+one short transaction. Initial `lock_timeout` is 1 s and `statement_timeout` 30 s; a timeout aborts before commit and retries
+the same cursor. Repeated timeouts stall visibly and the operator lowers `batch_size`. A DELETE still takes
+a `ROW EXCLUSIVE` table lock and row locks for the statement; it blocks DDL and conflicting row writes, not
+ordinary reads. Timeouts bound waits, not work. Age compares the database clock with
+controller-written timestamps: a forward clock step can make newer rows look old, a backward step
+delays deletion. Reference guards survive clock steps; configured days do not. Hosts need
+synchronized clocks; a clock jump is a deletion risk to weigh.
 
 ### What a batch may delete
 
-- **Events:** older than its class age (7 days, or 90 when `sent_pps` is not null), never referenced by a
-  retained mitigation's `triggering_event_id`, `last_event_id` or `deferred_unban_event_id`, never in `signal_group_events`, never in an unban decision list, and
-  never `paused` while its pause is in force or unknown. After deleting events, the batch removes
-  only their `attack_ends` and `automation_paused_events` rows; signal groups stay.
-- **Ended rules:** only `mitigations.status IN ('expired', 'withdrawn')` older than `ended_rules_days`, with no `withdrawal_requests` row at all, no `flowspec_announcements` row, and no other ledger
-  reference. **Never delete** any `withdrawal_requests` row (pending or completed), any non-terminal mitigation (`pending`, `active`,
-  `escalated`), any `flowspec_announcements` row, or a terminal mitigation linked to one; such linked rules stay forever.
-- **Audit rows:** only older than `audit_days` when that class is not `keep`. Rows are independent; no foreign key
-  points at them.
+Events older than the effective class age (90 days for `sent_pps IS NOT NULL`, otherwise
+`events_days`) are deleted only when no kept mitigation names the event in `triggering_event_id`,
+`last_event_id` or `deferred_unban_event_id` or is named by the event's `outcome_mitigation_ids`,
+and the event is not in `signal_group_events` or referenced by `observed_rules.event_id`, and passes
+the pause guard. V1 keeps every mitigation, so a row any kept rule names in any column stays,
+including `outcome_mitigation_ids`. A paused event stays unless every `automation_paused_events` row for it has an `automation_controls` row with
+`revision > paused.revision` (its pause ended); a missing control row is unknown and keeps the event. Exact SQL, matching
+`docs/manual-cleanup`:
 
-Candidates are locked with `FOR UPDATE SKIP LOCKED`; locked rows are skipped and retried later. After taking
-those locks, the batch rechecks every guard in a fresh READ COMMITTED statement snapshot.
-References without foreign keys (event links in mitigations, `signal_group_events`, `automation_paused_events`, and mitigation IDs in
-event unban lists) must be serialized: a writer adding one takes `FOR KEY SHARE` on the referenced row
-and does nothing if it is missing, so it cannot race the retention row lock. A DELETE still
-takes a `ROW EXCLUSIVE` table lock and row locks for the statement; it blocks DDL and conflicting row
-writes, not ordinary reads. The timeouts bound that wait; they do not make a batch quick.
+```sql
+AND (
+  e.outcome IS DISTINCT FROM 'paused'
+  OR (
+    EXISTS (SELECT 1 FROM automation_paused_events p WHERE p.event_id = e.event_id)
+    AND NOT EXISTS (
+      SELECT 1 FROM automation_paused_events p
+      WHERE p.event_id = e.event_id
+        AND NOT EXISTS (
+          SELECT 1 FROM automation_controls c
+          WHERE c.pop = p.pop AND c.revision > p.revision))))
+```
 
-### Batching, indexes and measurement
+The manual guide's SQL has the same missing-control gap; fixing it is a separate small docs change
+(`docs/manual-cleanup`). A negative-control test must prove a paused event with no control row survives and a
+resumed pause is eligible. Deleting a report forgets its event ID: a detector that sends the same
+ban or unban again after retention reports something new; the ban can create a rule and the unban
+can end a newer one. Attacks are not exempt (open attacks are at most 24 hours old). Orphan `attack_ends`
+and `automation_paused_events` are removed in bounded batches, not only for the current event batch.
 
-A batch uses a keyset cursor `(time, id)` and advances past every examined row, including skipped
-ones, avoiding a first-run rescan of dead index entries. When a pass exhausts eligible rows
-the cursor wraps to the oldest row for the next pass, retrying rows previously skipped or
-newly old; a settings change or restart starts at the oldest row. `DELETE ... LIMIT` without a cursor and
-full-table age scans are rejected for the rescan/guard cost.
+Audit rows older than `audit_days` are deleted only when that class is not `keep`. Never delete rollback
+receipts: exempt every row with `action = 'rollback.apply' OR target_type = 'rollback'` (their lookup in `src/bin/prefixdctl/rollback/receipt.rs` must stay intact). V1 never deletes any
+`withdrawal_requests`, `flowspec_announcements` or mitigation row.
 
-The migration adds indexes: `events (ingested_at, event_id)`, `mitigations (updated_at, mitigation_id) WHERE status IN ('expired','withdrawn')`, `mitigations (triggering_event_id)`, `(last_event_id)`, partial `(deferred_unban_event_id)`, `signal_group_events (event_id)`, `automation_paused_events (event_id)`, and `audit_log (timestamp, audit_id)` (replacing
-the single-column timestamp index if unused elsewhere).
+Candidates are locked with `FOR UPDATE SKIP LOCKED`; after taking row locks the batch rechecks every guard in a fresh
+READ COMMITTED snapshot. References without foreign keys (mitigation event columns, `signal_group_events`, `automation_paused_events`, `observed_rules.event_id`,
+event `outcome_mitigation_ids`) must be serialized: a writer adding one takes `FOR KEY SHARE` on the referenced row and does
+nothing if it is missing. A batch cursor `(time, id)` advances past examined/skipped rows and wraps to the
+oldest row when a pass exhausts; settings changes and restarts start oldest.
 
-**Measurement is a proxy, not the proposed strict query.** On 2026-12-26, in a
-disposable PostgreSQL 18-alpine container with default settings, `synchronous_commit=on`, one client, under the
-machine timing lock with `nice`/`taskset`: 1,000,000 synthetic rows each in `events`, `audit_log` and terminal
-`mitigations`, plus 100,000 completed and 1,000 pending withdrawal requests, 1,000 announcements and
-1,000 signal-group members. The measured ended-rule batch **deleted completed withdrawal requests and excluded only pending ones**, as the manual guide does; the
-strict design (never delete any withdrawal request or linked rule) was not timed. One
-1,000-row batch, including commit (baseline batches rolled back):
+### Online index build
 
-| Class | Before new indexes | 5 keyset batches, new indexes | Index build, 1M rows |
-|---|---|---|---|
-| Events with guards | 43.4 s | 115, 526, 318, 219, 220 ms; median 220 ms | 0.67 s |
-| Rule proxy + completed request | 1.44 s | 133, 362, 269, 239, 196 ms; median 239 ms | 0.51-1.03 s per index |
-| Audit | 2.1 s | 319, 3230, 1145, 1809, 1222 ms; median 1.22 s | 2.92 s |
+Do **not** put these indexes in a startup transaction: on PostgreSQL 16 with 1,000,000 rows per
+table, one transaction building all eight then-proposed indexes held SHARE and blocked a concurrent
+event INSERT for 14.16 s. V1 adds a non-transactional migration form: one `CREATE INDEX CONCURRENTLY` per file, never inside a
+transaction, recorded only after the index is valid; startup drops and rebuilds an INVALID
+leftover and does not ANALYZE in the migration. Remaining measured step times on 1M rows
+(transactional figures; concurrent builds take two scans and can be slower, but do not block
+writes): `events(ingested_at, event_id)` 1.84 s; `signal_group_events(event_id)` 0.18 s; `mitigations(triggering_event_id)` 2.67 s; `mitigations(last_event_id)` 0.62 s; partial `mitigations(deferred_unban_event_id)` 0.12 s; `audit_log(timestamp, audit_id)` 5.70 s; `automation_paused_events(event_id)` <0.01
+s. No ended-rule status index. On a large database the operator can run the same `CREATE INDEX CONCURRENTLY` statements
+one at a time during low load before upgrading/enabling, verify `indisvalid`, and let migration see them;
+each step is interruptible and repeatable. Splitting into transactional startup migrations is
+rejected because each step would still hold SHARE.
 
-These are observations on this machine, not upper bounds: disk sync, locks, database size
-and concurrent load can make a batch much slower. Audit varied widely with filesystem sync.
-Guard indexes are essential: without them one event batch full-scanned `mitigations` per candidate and
-took 43 seconds.
+Measured on PostgreSQL 16-alpine, 1M rows each in `events`, `audit_log` and `mitigations`, 100k completed + 1k pending
+requests, 1k announcements, one concurrent writer committing 2 inserts + 20 ms sleep (230 inserts
+during the run), under hostlock/`taskset`: 1,000-row keyset batches events 756, 1664, 2679, 2001, 4731
+ms (median 2001 ms); audit 104, 207, 810, 2212, 606 ms (median 606 ms). Writer inserts stayed at
+median 15-16 ms (max 447 ms events, 632 ms audit), no failures. These are observations, not upper
+bounds; a repeatedly timed-out batch must be visible and `batch_size` lowered. The old PostgreSQL 18 proxy
+numbers (which deleted completed ledger requests) are withdrawn.
 
-### First run and visibility
+### Readers, reports and visibility
 
-On a big old database the first pass starts at the oldest rows and commits one small batch
-per class. With defaults at most 1,000 rows per class per minute are removed; a
-1,000,000-row class takes about 1,000 passes (~17 hours). Each transaction stays bounded by
-the timeouts, not measured times, and a timeout retries later. Files do not shrink
-immediately: autovacuum reclaims dead tuples afterward, so WAL, disk usage and autovacuum
-activity rise. Operators can lower `interval_seconds` or raise `batch_size`, or run the manual SQL with `enabled: false`; do not
-run both, and a manual `VACUUM ANALYZE` afterward is optional.
+After cleanup, address history (`GET /v1/ip/{ip}/history`) and the incident report see only retained
+events; reports of a rule (`GET /v1/events?mitigation_id=`) lose events older than effective
+`events_days` even while the rule remains; outgoing reports last 90 days, other events default 7.
+Audit stays unless configured; rollback receipts remain, but older audit rows disappear if
+`audit_days` is set (mitigations stay in v1, so the audit list's mitigation IP join still resolves;
+rollback fingerprint/activity inputs shrink as audit history shrinks). Attacks still close by 24
+hours; their reports are not permanent.
 
-Expose `prefixd_retention_deleted_rows_total{class="events|outgoing_events|ended_rules|audit"}` and `prefixd_retention_last_success_timestamp_seconds{class}` (last committed batch). A stale timestamp or flat counter while enabled
-shows a stalled class; failures log the class and batch number without row data.
+Expose `prefixd_retention_deleted_rows_total{class="events|outgoing_events|audit"}` and `prefixd_retention_last_success_timestamp_seconds{class}` (last committed batch); a stale timestamp or flat counter shows a stalled
+class, and failures log class/batch without row data. First run on a big old database starts
+oldest and commits one small batch per class; defaults remove at most 1,000 rows/class/minute (~17
+h for 1M rows). Files shrink only after autovacuum; WAL, disk and autovacuum rise during catch-up.
+Operators may lower `interval_seconds` or raise `batch_size`, or use the manual SQL with `enabled: false`; do not run both.
 
-## Consequences
+## Later
 
-- Old history is removed in small, restartable, fenced batches; ingest, withdrawals and
-  speaker turns do not wait for a backlog transaction, though a batch takes table/row locks
-  and a lost fence cannot undo an in-flight commit.
-- Off by default. Audit history is never deleted unless configured. Built-in cleanup never
-  deletes ledger rows: completed withdrawal requests, announcements and their terminal rules
-  stay forever.
-- New indexes add write cost and a one-time migration build (seconds per 1M rows here). Rows
-  referenced by live rules, pending withdrawals, announcements, pauses or closed signal
-  groups remain; cleaning them is a separate design.
-- Design only: no settings, migration, worker, metric or docs change to `troubleshooting.md` ships until
-  implemented.
+The age of withdrawal-ledger and announcement-ledger rows, and therefore of ended rules, needs its
+own design; v1 has no ended-rule class, setting, status index or metric label. Legacy terminal
+rules with no `withdrawal_requests` or `flowspec_announcements` row can be reviewed and removed only by the manual SQL, never
+automatically. Ledger cleanup must then guard mitigation `escalated_from_id`, event `outcome_mitigation_ids`, `observed_rules.live_mitigation_id` and every ledger
+reference.
