@@ -41,6 +41,7 @@ impl Held {
     pub(super) fn invalidate(&mut self) {
         self.reset_confirmation();
         self.lost = self.generation.take();
+        self.adopted_until = None;
         self.renewal_cap = None;
         self.state = LeaseState::EstimateLapsed;
     }
@@ -161,6 +162,11 @@ impl LeaseKeeper {
                 Answer::Dead
             }
             Ok(Ok(Some(row))) => {
+                // Only a new positive observation revises the protected end.
+                // Failed reads leave the previous monotonic countdown running.
+                if let Some(end) = &mut held.adopted_until {
+                    *end = now + Duration::from_millis(u64::from(row.remaining_ms));
+                }
                 // The wire value rounds up to ms. Use the lower edge and
                 // charge transit to the sample, never to the next retry.
                 let deadline = started + Duration::from_millis(u64::from(row.remaining_ms - 1));

@@ -27,6 +27,18 @@ rows, successful snapshots and acknowledged writes across the keepers.
 An empty runtime read uses the read time instead. In the withdrawal case
 the inventory becomes empty only after the speaker delete.
 
+### A longer lease at startup
+
+In `upgrade`, the speaker starts with two lease periods left. `Status` can
+refresh that deadline or fail, even repeatedly. `Preserved` forbids shortening
+before `Ready`. `Normal` allows one RPC budget and the next clock boundary to
+return to the configured duration. `Gone` still checks the outage bound.
+`Continuous` requires a live rule through its TTL while renewals succeed.
+Crashes and restarts can interleave with delivery, but time advances only
+with a running keeper that had a renewal opportunity. This does not cover
+downtime, another writer changing the deadline unseen, or a stalled speaker.
+`NoReadyRestart` requires a trace through two restarts and early readiness.
+
 ### Two deadlines across takeover
 
 In `batch`, both keepers start with deadlines 9 and 11. One transaction

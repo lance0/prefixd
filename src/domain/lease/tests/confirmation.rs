@@ -181,6 +181,8 @@ async fn stopped_active_rechecks_a_standby_renewed_pair_without_changing_its_bou
     let standby =
         LeaseKeeper::new(OWNER.into(), 60).with_fence(Arc::new(ControllerFence::new(false)));
     active.recover(&speaker).await.unwrap();
+    // A ready writer restores the normal duration before standby adopts it.
+    assert!(speaker.renew_lease(OWNER, PAIR, 60).await.unwrap());
     standby.recover(&speaker).await.unwrap();
     active.seed_from_active_rows(&[]);
     standby.observe_intent_expiry(Some(Timestamp::now() + jiff::SignedDuration::from_mins(10)));
@@ -189,7 +191,7 @@ async fn stopped_active_rechecks_a_standby_renewed_pair_without_changing_its_bou
     advance(Duration::from_secs(40)).await;
     standby.renew_once(&speaker).await;
     advance(Duration::from_secs(20)).await;
-    // First local lapse precedes the longer sample. The other keeper shortened it.
+    // First local lapse precedes the longer sample. The standby kept it live.
     active.confirm_lapse(&speaker).await;
     assert_eq!(active.health().remaining_seconds, Some(40));
     standby.renew_once(&speaker).await;
@@ -197,7 +199,7 @@ async fn stopped_active_rechecks_a_standby_renewed_pair_without_changing_its_bou
     active.confirm_lapse(&speaker).await;
     assert_eq!(active.health().remaining_seconds, Some(40));
     active.renew_once(&speaker).await;
-    assert_eq!(speaker.renewals.load(SeqCst), 2);
+    assert_eq!(speaker.renewals.load(SeqCst), 3);
     let health = active.health();
     assert_eq!(health.state, LeaseState::Live);
     assert_eq!(health.renew_until, bound);
@@ -212,6 +214,72 @@ async fn stopped_active_rechecks_a_standby_renewed_pair_without_changing_its_bou
     assert_eq!(active.health().state, LeaseState::Expired);
     assert_eq!(active.health().remaining_seconds, Some(0));
     assert_eq!(active.generation(), Some(PAIR));
+}
+
+#[tokio::test(start_paused = true)]
+async fn before_ready_failed_reads_neither_cut_nor_outlast_the_adopted_end() {
+    for active in [false, true] {
+        let speaker = LostRenewal {
+            read_delay: Duration::from_secs(1),
+            ..LostRenewal::new()
+        };
+        let keeper =
+            LeaseKeeper::new(OWNER.into(), 60).with_fence(Arc::new(ControllerFence::new(active)));
+        keeper.recover(&speaker).await.unwrap();
+        keeper.seed_from_active_rows(&[leased_rule(600)]);
+        let end = speaker.inner.deadline.lock().unwrap().unwrap();
+        // At the second failure, the upper edge has exactly one lease left.
+        for (step, due) in [(60, false), (60, false), (20, true)] {
+            advance(Duration::from_secs(step)).await;
+            let failed = ReadGate::new(Err(PrefixdError::LeaseReadTimeout));
+            failed.release.notify_one();
+            keeper.confirm_lapse(&failed).await;
+            assert_eq!(failed.reads.load(SeqCst), 1);
+            keeper.renew_once(&speaker.inner).await;
+            if !due {
+                assert_eq!(*speaker.inner.deadline.lock().unwrap(), Some(end));
+                assert_eq!(speaker.inner.renewals.load(SeqCst), 0);
+            } else {
+                assert_eq!(speaker.inner.renewals.load(SeqCst), 1);
+                assert_eq!(
+                    *speaker.inner.deadline.lock().unwrap(),
+                    Some(Instant::now() + LEASE)
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn before_ready_restart_skips_immediately_then_ready_wakes_renewal() {
+    let speaker = Arc::new(LostRenewal::new().inner);
+    let end = *speaker.deadline.lock().unwrap();
+    for active in [true, false] {
+        let fence = Arc::new(ControllerFence::new(active));
+        let keeper = Arc::new(LeaseKeeper::new(OWNER.into(), 60).with_fence(fence.clone()));
+        keeper.recover(speaker.as_ref()).await.unwrap();
+        let started = Instant::now();
+        let task =
+            start_lease_renewals_from_rows(keeper.clone(), speaker.clone(), &[leased_rule(600)])
+                .unwrap();
+        keeper.first_renewal(Duration::from_secs(2)).await;
+        assert!(started.elapsed() < Duration::from_millis(10));
+        assert_eq!(*speaker.deadline.lock().unwrap(), end);
+        assert_eq!(keeper.health().last_renewal_at, None);
+        if !active {
+            fence.ready_recorded.notify_one();
+            fence.set(true);
+            tokio::time::timeout(Duration::from_secs(1), speaker.renewed.notified())
+                .await
+                .unwrap();
+            assert_eq!(
+                *speaker.deadline.lock().unwrap(),
+                Some(Instant::now() + LEASE)
+            );
+        }
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
 }
 
 struct ReadGate {
