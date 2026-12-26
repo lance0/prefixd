@@ -2,7 +2,9 @@
 use super::{EXPORT_OBSERVATION_BUDGET, ReconciliationLoop};
 use crate::{
     bgp::{EXPORT_PAGE_ROWS, ExportObserver, ExportRead, MAX_EXPORT_KEYS, PeerStatus},
-    domain::{BlackholeExportEvidence, ExportEvidenceStore, ExportReadCause, FlowSpecNlri},
+    domain::{
+        BlackholeExportEvidence, ExportEvidenceStore, ExportReadCause, FlowSpecNlri, ObservedRow,
+    },
     error::{PrefixdError, Result},
 };
 use ipnet::IpNet;
@@ -294,12 +296,28 @@ impl Pass<'_> {
     }
 }
 
+/// An active enforced blackhole whose export this pass reads.
+#[derive(Clone)]
+pub(super) struct ObservedBlackhole {
+    pub id: Uuid,
+    pub prefix: IpNet,
+    pub row: Option<ObservedRow>,
+}
+
+#[cfg(test)]
+impl From<(Uuid, IpNet)> for ObservedBlackhole {
+    fn from((id, prefix): (Uuid, IpNet)) -> Self {
+        let row = None;
+        Self { id, prefix, row }
+    }
+}
+
 impl ReconciliationLoop {
     /// Batch each kind separately, scheduling whichever has the earliest
     /// unread UUID in the shared rotation. Never hold the fence over an RPC.
     pub(super) async fn observe_exports(
         &self,
-        blackholes: Option<Vec<(Uuid, IpNet)>>,
+        blackholes: Option<Vec<ObservedBlackhole>>,
         flowspec: Option<Vec<(Uuid, FlowSpecNlri)>>,
         sessions: Option<&Result<Vec<PeerStatus>>>,
         epoch: Option<u64>,
@@ -310,11 +328,14 @@ impl ReconciliationLoop {
         if state.fence.epoch().ok() != Some(epoch) {
             return;
         }
+        let mut seen: HashMap<_, _> = (blackholes.iter().flatten())
+            .filter_map(|row| Some((row.id, row.row.clone()?)))
+            .collect();
         let paths = blackholes.zip(self.announcer.export_observer());
         let rules = flowspec.zip(self.announcer.flowspec_export_observer());
         let mut order = Vec::new();
         if let Some((rows, _)) = &paths {
-            order.extend(rows.iter().map(|&(id, prefix)| (id, Key::Path(prefix))));
+            order.extend(rows.iter().map(|row| (row.id, Key::Path(row.prefix))));
         }
         if let Some((rows, _)) = &rules {
             order.extend(
@@ -425,6 +446,9 @@ impl ReconciliationLoop {
                 )
                 .await;
             }
+        }
+        for (id, (_, evidence)) in &mut path_snapshot.routes {
+            evidence.row = seen.remove(id);
         }
         let published = state.fence.with_observation_epoch(|current| {
             if current != Some(epoch) {

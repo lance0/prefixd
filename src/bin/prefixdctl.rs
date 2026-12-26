@@ -391,6 +391,14 @@ enum MitigationCommands {
         reason: String,
     },
 
+    /// Add transit providers or set a later end on a live leased blackhole
+    Upstreams {
+        /// Mitigation ID
+        id: uuid::Uuid,
+        #[command(flatten)]
+        change: UpstreamChangeArgs,
+    },
+
     /// Withdraw a mitigation
     Withdraw {
         /// Mitigation ID
@@ -404,6 +412,30 @@ enum MitigationCommands {
         #[arg(short, long)]
         operator: Option<String>,
     },
+}
+
+#[derive(clap::Args)]
+#[command(group = clap::ArgGroup::new("change").required(true).multiple(true))]
+struct UpstreamChangeArgs {
+    /// Add a configured transit provider; repeat to add more than one
+    #[arg(long = "upstream", value_name = "NAME", group = "change")]
+    upstreams: Vec<String>,
+
+    /// Requested remaining lifetime in seconds, subject to current policy
+    #[arg(long, group = "change", value_parser = clap::value_parser!(u32).range(1..))]
+    ttl_seconds: Option<u32>,
+
+    /// Detail updated_at last read with mitigations get
+    #[arg(long, value_name = "TIME")]
+    expected_updated_at: String,
+
+    /// Nonblank explanation, at most 1,024 UTF-8 bytes
+    #[arg(short, long, value_parser = parse_reason)]
+    reason: String,
+
+    /// Confirm an untested provider for the victim's address family; repeat as needed
+    #[arg(long = "confirm-untested-provider", value_name = "NAME")]
+    confirm_untested_providers: Vec<String>,
 }
 
 #[derive(clap::Args)]
@@ -850,6 +882,9 @@ struct MitigationResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tcp_flags: Option<prefixd::domain::TcpFlagsMatch>,
     created_at: String,
+    /// When the row last changed; absent from older controllers.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    updated_at: String,
     expires_at: String,
     scope_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -857,6 +892,9 @@ struct MitigationResponse {
     /// Present only for a blackhole, which drops all traffic to the victim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     blackhole: Option<BlackholeRoute>,
+    /// Transit providers of a blackhole, kept as sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    upstreams: Vec<serde_json::Value>,
     /// Absent when the controller did not read the withdrawal ledger,
     /// `null` when the ledger was read and nothing is pending, or the durable
     /// withdrawal that is still pending completion.
@@ -2841,6 +2879,136 @@ async fn cmd_manual_mitigation(
     Ok(())
 }
 
+/// Human detail for one mitigation, shared by `get` and the live change answer.
+fn print_mitigation_detail(m: &MitigationResponse, detail: bool) {
+    println!("Mitigation ID:  {}", m.mitigation_id);
+    match live_intent_note(&m.status, m.origin_mode.as_deref()) {
+        Some(note) => println!("Status:         {} ({note})", m.status),
+        None => println!("Status:         {}", m.status),
+    }
+    if detail || m.export_evidence.is_some() {
+        for line in m.export_evidence_lines() {
+            println!("{line}");
+        }
+    }
+    println!("Victim IP:      {}", m.destination_label());
+    println!("Vector:         {}", m.vector);
+    println!("Action:         {}", m.action_type);
+    println!("Match:          {}", m.match_summary());
+    println!(
+        "Scope:          {}",
+        vpn_scope_summary(
+            m.vpn_scope.as_ref().map(|scope| &scope.identity),
+            m.vpn_scope
+                .as_ref()
+                .map_or(&[], |scope| scope.route_targets.as_slice())
+        )
+    );
+    if let Some(dscp) = m.dscp {
+        println!("DSCP:           {dscp}");
+    }
+    if let Some(rate) = m.rate_bps {
+        println!("Rate (bps):     {}", rate);
+    }
+    if let Some(route) = &m.blackhole {
+        println!("Blackhole:      drops all traffic to the victim");
+        println!("Next hop:       {}", route.next_hop);
+        println!("Communities:    {}", route.communities.join(" "));
+        if !route.large_communities.is_empty() {
+            println!("Large comms:    {}", route.large_communities.join(" "));
+        }
+    }
+    for line in upstream_lines(&m.upstreams) {
+        println!("{line}");
+    }
+    println!(
+        "Customer:       {}",
+        human_text(m.customer_id.as_deref().unwrap_or("N/A"))
+    );
+    println!("Reason:         {}", human_text(&m.reason));
+    for line in m.policy_decision_lines() {
+        println!("{line}");
+    }
+    println!("Created:        {}", m.created_at);
+    if !m.updated_at.is_empty() {
+        println!("Updated:        {}", m.updated_at);
+    }
+    println!("Expires:        {}", m.expires_at);
+    match &m.withdrawal_pending {
+        None if detail => println!("Withdrawal:     state unknown"),
+        None | Some(None) => {}
+        Some(Some(pending)) => {
+            println!("Withdrawal:     pending since {}", pending.requested_at);
+            match (&pending.actor, &pending.reason) {
+                (Some(actor), Some(reason)) => {
+                    println!("Requested by:   {}", human_text(actor));
+                    println!("Reason:         {}", human_text(reason));
+                }
+                _ => println!("Requested by:   requires operator role"),
+            }
+            println!("Operation:      {}", pending.operation_id);
+        }
+    }
+    println!("Scope Hash:     {}", m.scope_hash);
+}
+
+/// Add providers or set a later end on a live leased blackhole. The saved
+/// body is the response; a 202 warns that the local add is not confirmed.
+async fn cmd_change_upstreams(
+    client: &Client,
+    id: uuid::Uuid,
+    change: UpstreamChangeArgs,
+    format: OutputFormat,
+) -> Result<(), CliError> {
+    let UpstreamChangeArgs {
+        upstreams,
+        ttl_seconds,
+        expected_updated_at,
+        reason,
+        confirm_untested_providers,
+    } = change;
+    let mut body = serde_json::json!({
+        "upstreams": upstreams,
+        "expected_updated_at": expected_updated_at,
+        "reason": reason,
+        "confirm_untested_providers": confirm_untested_providers,
+    });
+    if let Some(ttl_seconds) = ttl_seconds {
+        body["ttl_seconds"] = serde_json::json!(ttl_seconds);
+    }
+    let path = format!("/v1/mitigations/{id}/upstreams");
+    let resp = client.post_response(&path, &body).await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(response_error(resp, client.credential()).await);
+    }
+    let value: serde_json::Value = response_json(resp).await?;
+    if status == StatusCode::ACCEPTED || value["announcement_outcome"] == "unconfirmed" {
+        let warning = if value["status"] == "withdrawn" {
+            "warning: change saved, but the blackhole was withdrawn; prefixd will not add it again"
+        } else if value["status"] == "expired"
+            || value["expires_at"]
+                .as_str()
+                .and_then(|end| end.parse::<jiff::Timestamp>().ok())
+                .is_some_and(|end| end <= jiff::Timestamp::now())
+        {
+            "warning: change saved, but the blackhole expired; prefixd will not add it again"
+        } else {
+            "warning: change saved, add not confirmed; prefixd automatically retries the add while the rule remains live"
+        };
+        let _ = diagnostic(warning);
+    }
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&value).unwrap()),
+        OutputFormat::Table => {
+            let m = serde_json::from_value(value)
+                .map_err(|error| CliError::failure(format!("parse error: {error}")))?;
+            print_mitigation_detail(&m, false);
+        }
+    }
+    Ok(())
+}
+
 async fn cmd_mitigations(
     client: &Client,
     cmd: MitigationCommands,
@@ -2894,69 +3062,7 @@ async fn cmd_mitigations(
                 OutputFormat::Json => {
                     println!("{}", serde_json::to_string_pretty(&m).unwrap());
                 }
-                OutputFormat::Table => {
-                    println!("Mitigation ID:  {}", m.mitigation_id);
-                    match live_intent_note(&m.status, m.origin_mode.as_deref()) {
-                        Some(note) => println!("Status:         {} ({note})", m.status),
-                        None => println!("Status:         {}", m.status),
-                    }
-                    for line in m.export_evidence_lines() {
-                        println!("{line}");
-                    }
-                    println!("Victim IP:      {}", m.destination_label());
-                    println!("Vector:         {}", m.vector);
-                    println!("Action:         {}", m.action_type);
-                    println!("Match:          {}", m.match_summary());
-                    println!(
-                        "Scope:          {}",
-                        vpn_scope_summary(
-                            m.vpn_scope.as_ref().map(|scope| &scope.identity),
-                            m.vpn_scope
-                                .as_ref()
-                                .map_or(&[], |scope| scope.route_targets.as_slice())
-                        )
-                    );
-                    if let Some(dscp) = m.dscp {
-                        println!("DSCP:           {dscp}");
-                    }
-                    if let Some(rate) = m.rate_bps {
-                        println!("Rate (bps):     {}", rate);
-                    }
-                    if let Some(route) = &m.blackhole {
-                        println!("Blackhole:      drops all traffic to the victim");
-                        println!("Next hop:       {}", route.next_hop);
-                        println!("Communities:    {}", route.communities.join(" "));
-                        if !route.large_communities.is_empty() {
-                            println!("Large comms:    {}", route.large_communities.join(" "));
-                        }
-                    }
-                    println!(
-                        "Customer:       {}",
-                        human_text(m.customer_id.as_deref().unwrap_or("N/A"))
-                    );
-                    println!("Reason:         {}", human_text(&m.reason));
-                    for line in m.policy_decision_lines() {
-                        println!("{line}");
-                    }
-                    println!("Created:        {}", m.created_at);
-                    println!("Expires:        {}", m.expires_at);
-                    match &m.withdrawal_pending {
-                        None => println!("Withdrawal:     state unknown"),
-                        Some(None) => {}
-                        Some(Some(pending)) => {
-                            println!("Withdrawal:     pending since {}", pending.requested_at);
-                            match (&pending.actor, &pending.reason) {
-                                (Some(actor), Some(reason)) => {
-                                    println!("Requested by:   {}", human_text(actor));
-                                    println!("Reason:         {}", human_text(reason));
-                                }
-                                _ => println!("Requested by:   requires operator role"),
-                            }
-                            println!("Operation:      {}", pending.operation_id);
-                        }
-                    }
-                    println!("Scope Hash:     {}", m.scope_hash);
-                }
+                OutputFormat::Table => print_mitigation_detail(&m, true),
             }
         }
 
@@ -2988,12 +3094,49 @@ async fn cmd_mitigations(
             }
         }
 
+        MitigationCommands::Upstreams { id, change } => {
+            cmd_change_upstreams(client, id, change, format).await?;
+        }
+
         MitigationCommands::Withdraw { id, reason, .. } => {
             cmd_withdraw_mitigation(client, &id, reason, format).await?;
         }
     }
 
     Ok(())
+}
+
+/// One line per transit provider of a blackhole, in the words of ADR 029. None
+/// says that a provider got the route or discards the traffic.
+fn upstream_lines(upstreams: &[serde_json::Value]) -> Vec<String> {
+    let mut lines: Vec<_> = (upstreams.iter())
+        .map(|line| {
+            let state = match (line["state"].as_str(), line["selected"].as_bool()) {
+                (Some("sent_to_edge_router"), _) => "sent to edge router",
+                (Some("waiting_for_session"), _) => "waiting for session",
+                (Some("not_selected"), _) | (None, Some(false)) => "not selected",
+                (Some(other), _) => other,
+                (None, _) => "selected",
+            };
+            let warning = line["warning"]
+                .as_str()
+                .map_or_else(String::new, |warning| format!(". {warning}"));
+            let name = line["name"].as_str().unwrap_or("?");
+            human_text(&format!("{name}: {state}{warning}"))
+        })
+        .collect();
+    if upstreams.iter().any(|line| line["state"].is_string()) {
+        lines.push(
+            "This address is offline for its users too. Less traffic in your detector does not \
+             prove that the attack has ended."
+                .into(),
+        );
+    }
+    for (index, line) in lines.iter_mut().enumerate() {
+        let label = if index == 0 { "Providers:" } else { "" };
+        *line = format!("{label:<16}{line}");
+    }
+    lines
 }
 
 /// Table lines for one mitigation. Detector and operator text is escaped.
@@ -3117,6 +3260,10 @@ async fn cmd_withdraw_mitigation(
                     }
                     OutputFormat::Table => {
                         println!("Withdrawn mitigation {}", human_text(id));
+                        let upstreams = answer["upstreams"].as_array();
+                        for line in upstream_lines(upstreams.map_or(&[], Vec::as_slice)) {
+                            println!("{line}");
+                        }
                     }
                 }
                 return Ok(());
@@ -4603,6 +4750,36 @@ mod tests {
                 .unwrap()["192.0.2.1"],
             "operator_disabled"
         );
+    }
+
+    #[test]
+    fn provider_lines_use_the_exact_words() {
+        let text =
+            |upstreams: serde_json::Value| upstream_lines(upstreams.as_array().unwrap()).join("\n");
+        assert_eq!(
+            text(serde_json::json!([
+                {"name": "a", "selected": true, "state": "sent_to_edge_router", "warning": "Drop not confirmed."},
+                {"name": "b", "selected": true, "state": "waiting_for_session"},
+                {"name": "c", "selected": true, "state": "unknown", "warning": "Not checked yet."},
+                {"name": "d", "selected": false, "state": "not_selected", "warning": "The attack can still fill this link."},
+                {"name": "e", "selected": true, "state": "later\u{1b}"},
+            ])),
+            "Providers:      a: sent to edge router. Drop not confirmed.
+                b: waiting for session
+                c: unknown. Not checked yet.
+                d: not selected. The attack can still fill this link.
+                e: later\\u{1b}
+                This address is offline for its users too. Less traffic in your detector does not prove that the attack has ended."
+        );
+        // A simulation or an ended rule says nothing about delivery.
+        assert_eq!(
+            text(serde_json::json!([
+                {"name": "a", "selected": true, "warning": "withdrawn here."},
+                {"name": "b", "selected": false},
+            ])),
+            "Providers:      a: selected. withdrawn here.\n                b: not selected"
+        );
+        assert!(upstream_lines(&[]).is_empty());
     }
 
     fn mitigation_with_export(export: Option<serde_json::Value>) -> MitigationResponse {

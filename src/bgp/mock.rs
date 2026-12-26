@@ -41,6 +41,15 @@ pub struct MockAnnouncer {
     #[cfg(test)]
     pub peer_clock_advance:
         std::sync::Mutex<Option<(Arc<crate::clock::ManualClock>, jiff::SignedDuration)>>,
+    /// Session reads so far.
+    #[cfg(test)]
+    pub session_reads: std::sync::atomic::AtomicUsize,
+    /// The next session read never answers.
+    #[cfg(test)]
+    pub stall_sessions: std::sync::atomic::AtomicBool,
+    /// Every session read fails.
+    #[cfg(test)]
+    pub fail_sessions: std::sync::atomic::AtomicBool,
 }
 
 type ExportOverrides<K = ipnet::IpNet> =
@@ -66,7 +75,19 @@ impl MockAnnouncer {
             stall_exports: Default::default(),
             #[cfg(test)]
             peer_clock_advance: Default::default(),
+            #[cfg(test)]
+            session_reads: Default::default(),
+            #[cfg(test)]
+            stall_sessions: Default::default(),
+            #[cfg(test)]
+            fail_sessions: Default::default(),
         }
+    }
+
+    /// Exports follow the peers again.
+    #[cfg(test)]
+    pub fn clear_exports(&self) {
+        self.export_overrides.lock().unwrap().clear();
     }
 
     /// Replace the peer rows reported by later reads, for health freshness tests.
@@ -89,6 +110,12 @@ impl MockAnnouncer {
             stall_exports: Default::default(),
             #[cfg(test)]
             peer_clock_advance: Default::default(),
+            #[cfg(test)]
+            session_reads: Default::default(),
+            #[cfg(test)]
+            stall_sessions: Default::default(),
+            #[cfg(test)]
+            fail_sessions: Default::default(),
         }
     }
 
@@ -601,6 +628,17 @@ impl PeerObserver for MockAnnouncer {
         if let Some((clock, advance)) = self.peer_clock_advance.lock().unwrap().take() {
             clock.advance(advance);
         }
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.session_reads.fetch_add(1, SeqCst);
+            if self.stall_sessions.swap(false, SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            if self.fail_sessions.load(SeqCst) {
+                return Err(PrefixdError::Internal("seeded".into()));
+            }
+        }
         Ok(self.peers.lock().unwrap().clone())
     }
 }
@@ -828,6 +866,9 @@ impl FlowSpecAnnouncer for FaultyBlackholes {
     }
     fn injection_leases(&self) -> Option<&dyn InjectionLeases> {
         Some(self)
+    }
+    fn peer_observer(&self) -> Option<&dyn PeerObserver> {
+        self.inner.peer_observer()
     }
     fn export_observer(&self) -> Option<&dyn ExportObserver> {
         self.inner.export_observer()
