@@ -16,7 +16,6 @@ import { HOUR, useAttackRates } from "@/hooks/use-attack-rates"
 import { useEverySecond } from "@/hooks/use-controller-now"
 import { apiErrorMessage, isNotFound, type Mitigation } from "@/lib/api"
 import { mitigationTargetHref } from "@/lib/destination"
-import { vectorName } from "@/lib/rule-row"
 
 const back = { href: "/mitigations", label: "Rules" }
 
@@ -35,7 +34,7 @@ function Rule({ mitigation, isOld, onRetry }: { mitigation: Mitigation; isOld: b
         meta={
           <>
             <span className="flex items-center gap-2"><StatusDot tone={row.tone} /><StatusWord row={row} /></span>
-            <span className="text-muted-foreground">{[vectorName(mitigation.vector), row.service, row.customer, `Location ${mitigation.pop}`].filter(Boolean).join(" · ")}</span>
+            <span className="text-muted-foreground">{[row.attack, row.service, row.customer, `Location ${mitigation.pop}`].filter(Boolean).join(" · ")}</span>
             <RuleTags mitigation={mitigation} />
           </>
         }

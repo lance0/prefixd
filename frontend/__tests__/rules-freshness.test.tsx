@@ -112,6 +112,21 @@ describe("rows of the rules list", () => {
 })
 
 describe("a linked rule", () => {
+  it("names a rule a person added as added by hand, in the list and the drawer", async () => {
+    rows[0] = rule("one", { vector: "unknown", policy_decision: null, reason: "Manual dashboard drill" })
+    await open()
+    const row = itemButton("one").closest("tr")!
+    expect(row).toHaveTextContent("Added by hand")
+    expect(row).not.toHaveTextContent("Unknown attack")
+    expect(itemButton("one")).toHaveTextContent(/Added by hand/)
+    fireEvent.click(itemButton("one"))
+    const details = within(await screen.findByRole("complementary", { name: "Details" }))
+    await details.findByRole("button", { name: /^Withdraw/ })
+    expect(details.queryByText("Unknown attack")).not.toBeInTheDocument()
+    expect(details.getAllByText("Added by hand").length).toBeGreaterThanOrEqual(2)
+    expect(details.getByText("Attack").parentElement).toHaveTextContent("Added by hand")
+  })
+
   it("opens when only the list cannot be read", async () => {
     failing = "list"
     renderLive(<RulesView />, "/mitigations?id=one")

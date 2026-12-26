@@ -725,11 +725,14 @@ describe("the state of the transit providers", () => {
   })
 })
 
-it("offers no blackhole where the settings have them off", async () => {
+it("shows blackholes as off in a disabled entry where the settings have them off", async () => {
   configure({ enabled: false, leased: false, max_ttl_seconds: 3600, upstreams: [] })
   signIn(controller, "credentials", operatorResponse("admin"))
   renderApp(<RulesView />, { url: "/mitigations" })
   fireEvent.click(await screen.findByRole("button", { name: "Add by hand" }))
   expect(await screen.findByRole("menuitem", { name: /^Custom rule/ })).toBeInTheDocument()
-  await waitFor(() => expect(screen.queryByRole("menuitem", { name: /^Blackhole/ })).not.toBeInTheDocument())
+  const item = await screen.findByRole("menuitem", { name: /^Blackhole an address/ })
+  expect(item).toHaveAttribute("aria-disabled", "true")
+  expect(item).toHaveTextContent("Off in prefixd.yaml")
+  expect(within(item).getByRole("link", { name: /How to turn it on/ })).toHaveAttribute("href", "https://github.com/lance0/prefixd/blob/main/docs/reference/configuration.md#blackhole")
 })

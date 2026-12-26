@@ -10,6 +10,7 @@ import { useAuditLog } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
 import { apiErrorMessage, type AuditEntry, type Mitigation } from "@/lib/api"
 import { actionName, changeName, cleanupNote, reasonOf } from "@/lib/change"
+import { addedByHand } from "@/lib/rule-row"
 import { cn } from "@/lib/utils"
 
 // ponytail: one page at the API maximum; a rule with more history shows its latest entries and says so.
@@ -37,7 +38,11 @@ function Step({ label, at, now, isAhead = false, children }: {
   )
 }
 
-function Report({ mitigation: { triggering_event_id: id } }: { mitigation: Mitigation }) {
+function Report({ mitigation }: { mitigation: Mitigation }) {
+  if (addedByHand(mitigation)) return null
+
+  const id = mitigation.triggering_event_id
+
   return <p className="text-muted-foreground">For the report <Link href={`/events?id=${encodeURIComponent(id)}`} className="rounded-sm font-mono text-xs underline underline-offset-4">{id.slice(0, 8)}</Link></p>
 }
 

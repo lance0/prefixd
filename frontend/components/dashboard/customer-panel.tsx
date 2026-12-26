@@ -11,7 +11,7 @@ import { useConfigPlaybooks, useDiversions } from "@/hooks/use-api"
 import type { ConfigCustomer, ConfigService } from "@/lib/api"
 import { diversionWords } from "@/lib/diversion"
 import { playbookHref } from "@/lib/playbook-words"
-import { actionWords, vectorName } from "@/lib/rule-row"
+import { actionWords } from "@/lib/rule-row"
 
 const number = (value: number) => value.toLocaleString("en-US")
 
@@ -31,7 +31,7 @@ function Rules({ id, facts: { rules, isLoading } }: { id: string; facts: Custome
             <li key={row.id} className="grid grid-cols-[1fr_auto] items-baseline gap-x-3 py-1 @max-3xs:grid-cols-1">
               <span className="flex min-w-0 items-baseline gap-2"><StatusDot tone={row.tone} className="self-center" /><Link href={`/mitigations/${row.id}`} className={TARGET}>{row.address}</Link></span>
               <span className="@max-3xs:pl-4"><RuleEnd row={row} /></span>
-              <span className="col-span-full pl-4 text-muted-foreground"><StatusWord row={row} /> · {actionWords(row.mitigation)} · {vectorName(row.mitigation.vector)}</span>
+              <span className="col-span-full pl-4 text-muted-foreground"><StatusWord row={row} /> · {actionWords(row.mitigation)} · {row.attack}</span>
             </li>
           )}
         </Several>
