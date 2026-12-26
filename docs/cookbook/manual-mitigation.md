@@ -103,7 +103,12 @@ Expect one of these outcomes:
 - **`409`:** an active mitigation already owns this rule. Find it with
   `GET /v1/mitigations?victim_ip=203.0.113.10`.
 
-In the dashboard, **Rules** shows the same rule with its expiry.
+In the dashboard, **Rules** shows the same rule with its expiry. The **Add
+rule** form starts at 30 minutes, or at the site's limit if that is lower, and
+shows the clock time when the rule ends. The API and `prefixdctl` have no default:
+each request names its TTL. Nothing extends a rule added by hand while the
+detector stays quiet, so [extend it](../how-to/extending-mitigations.md) if the
+attack goes on.
 
 ### Subnet destination
 
@@ -190,6 +195,11 @@ check the mitigation and audit before retrying. Do not recreate the rule.
 
 In the dashboard, **Withdraw** on the page of a rule opens a
 confirmation dialog that requires a reason, then sends the same request.
+
+A withdrawal does not stop the next report. If a detector sends a new report for
+the address and a playbook answers it, prefixd adds the rule of that playbook,
+also after you withdrew a rule added by hand. To prevent that, an Admin can first
+[protect the address](../reference/configuration.md#safelist) or pause automation.
 
 ## 6. Read the audit entry and confirm absence
 
