@@ -9,7 +9,6 @@ use prefixd::{
 use std::{
     net::TcpListener,
     os::unix::fs::{MetadataExt, PermissionsExt},
-    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 use testcontainers::{
@@ -56,8 +55,6 @@ pub fn release() -> (String, serde_json::Value) {
 pub fn release_version() -> String {
     release().0
 }
-
-static FIXTURE_CONTAINERS: AtomicU64 = AtomicU64::new(0);
 
 pub struct Speaker {
     pub container: ContainerAsync<GenericImage>,
@@ -467,11 +464,6 @@ prefixd-test = "operator"
         .unwrap();
         drop(sockets);
         let rpc_container_port = ports[2];
-        let container_name = format!(
-            "prefixd-fixture-rustbgpd-{}-{}",
-            std::process::id(),
-            FIXTURE_CONTAINERS.fetch_add(1, Ordering::Relaxed)
-        );
         let image = GenericImage::new(name, tag);
         let image = if bridged {
             image.with_exposed_port(ports[2].tcp())
@@ -518,8 +510,7 @@ prefixd-test = "operator"
                 ]
             } else {
                 vec!["rustbgpd", "/fixture/config.toml"]
-            })
-            .with_container_name(container_name);
+            });
         let container = image
             .start()
             .await

@@ -11,7 +11,7 @@ use tokio::{
     process::{Child, Command},
     sync::watch,
     task::JoinHandle,
-    time::{Instant, sleep_until},
+    time::{Instant, sleep_until, timeout_at},
 };
 
 pub fn ephemeral(settings: &mut prefixd::config::Settings) {
@@ -111,19 +111,9 @@ impl Controller {
     }
 
     pub async fn wait_until(&mut self, deadline: Instant, what: &str) -> ExitStatus {
-        let outcome = tokio::select! {
-            biased;
-            status = self.child.wait() => ExitOutcome::Exited(status.expect("wait for controller")),
-            _ = sleep_until(deadline) => ExitOutcome::TimedOut,
-        };
-        match outcome {
-            ExitOutcome::Exited(status) => {
-                self.drain().await;
-                status
-            }
-            ExitOutcome::TimedOut => {
-                panic!("controller did not exit before {what}\n{}", self.output())
-            }
+        match timeout_at(deadline, self.wait()).await {
+            Ok(status) => status.expect("wait for controller"),
+            Err(_) => panic!("controller did not exit before {what}\n{}", self.output()),
         }
     }
 
@@ -139,24 +129,16 @@ impl Controller {
         what: &str,
         work: impl Future<Output = T>,
     ) -> T {
-        let outcome = tokio::select! {
+        tokio::select! {
             biased;
-            status = self.child.wait() => UntilOutcome::Exited(status.expect("wait for controller")),
-            _ = sleep_until(deadline) => UntilOutcome::TimedOut,
-            result = work => UntilOutcome::Done(result),
-        };
-        match outcome {
-            UntilOutcome::Done(result) => result,
-            UntilOutcome::Exited(status) => {
+            status = self.child.wait() => {
                 self.drain().await;
-                panic!(
-                    "controller exited before {what}: {status}\n{}",
-                    self.output()
-                )
+                panic!("controller exited before {what}: {status:?}\n{}", self.output())
             }
-            UntilOutcome::TimedOut => {
+            _ = sleep_until(deadline) => {
                 panic!("controller timed out before {what}\n{}", self.output())
             }
+            result = work => result,
         }
     }
 
@@ -180,51 +162,17 @@ impl Controller {
         what: &str,
         find: impl Fn(&str) -> Option<T>,
     ) -> T {
-        let mut version = self.log.version.subscribe();
-        loop {
-            let found = {
-                let text = self.log.text.lock().unwrap();
-                find(&text)
-            };
-            if let Some(value) = found {
-                return value;
-            }
-            let outcome = tokio::select! {
-                biased;
-                status = self.child.wait() => WatchOutcome::Exited(status.expect("wait for controller")),
-                _ = sleep_until(deadline) => WatchOutcome::TimedOut,
-                _ = version.changed() => WatchOutcome::Changed,
-            };
-            match outcome {
-                WatchOutcome::Changed => {}
-                WatchOutcome::Exited(status) => {
-                    self.drain().await;
-                    panic!(
-                        "controller exited before {what}: {status}\n{}",
-                        self.output()
-                    );
+        let log = self.log.clone();
+        let mut version = log.version.subscribe();
+        self.until(deadline, what, async {
+            loop {
+                let found = find(&log.text.lock().unwrap());
+                if let Some(value) = found {
+                    return value;
                 }
-                WatchOutcome::TimedOut => {
-                    panic!("controller timed out before {what}\n{}", self.output())
-                }
+                version.changed().await.expect("the log outlives the wait");
             }
-        }
+        })
+        .await
     }
-}
-
-enum ExitOutcome {
-    Exited(ExitStatus),
-    TimedOut,
-}
-
-enum UntilOutcome<T> {
-    Done(T),
-    Exited(ExitStatus),
-    TimedOut,
-}
-
-enum WatchOutcome {
-    Changed,
-    Exited(ExitStatus),
-    TimedOut,
 }
