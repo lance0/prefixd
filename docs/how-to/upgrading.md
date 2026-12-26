@@ -5583,7 +5583,7 @@ dc exec -T postgres psql -Xq -v ON_ERROR_STOP=1 -U prefixd -d "$probe" < "$rehea
 dc exec -T postgres psql -X -U prefixd -d "$probe" \
   -c 'SELECT max(version) AS schema, (SELECT count(*) FROM mitigations) AS rows FROM schema_migrations' &&
 dc exec -T postgres dropdb -U prefixd "$probe" &&
-echo "rehearsal took $(( $(date +%s) - start ))s"
+echo "rehearsal took $(( $(date +%s) - start ))s" && rm -r "$rehearsal"
 ```
 
 Expect schema **39** and the original mitigation row count. The rehearsal dump is not the backup; a larger `events` table makes migrations 042 and 044 read under `ACCESS EXCLUSIVE` and lengthens the start. Directly before stopping, run `ctl status && rules && lease`: require `Pending withdrawals: 0`, `remaining_seconds` near `lease_seconds`, no overdue renewal, and the shortest `time_left` above the measured time plus `shutdown.drain_timeout_seconds` (5 s shipped; 30 s if unset) plus up to 30 s for in-flight requests. Do not upgrade during an attack unless the measured time fits the lease with room to spare. Then stop and take the final dump; the rehearsal proved restore and timing, so a quick structural check is enough:
