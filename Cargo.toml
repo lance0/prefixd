@@ -113,6 +113,10 @@ tonic = { version = "0.14", features = ["tls-connect-info"] }
 name = "benchmarks"
 harness = false
 
+[[example]]
+name = "update_sampler"
+required-features = ["bgp-rustbgpd", "test-utils"]
+
 [features]
 default = ["bgp-rustbgpd"]
 test-utils = []

@@ -580,8 +580,28 @@ size each for WAL and the dump pending a rehearsal. `-f json` separates
 `refusals`, `unverified` checks and `errors`. Exit 0 means ready for a
 rehearsal, 7 a known refusal, 8 missing evidence without a known refusal,
 and 1 a local error. The preview lists manual steps but does not rehearse,
-back up, stop or change the deployment. Without `--plan`, the command
-reports that applying upgrades is unavailable.
+back up, stop or change the deployment.
+
+### Apply or resume a Compose upgrade
+
+```bash
+prefixdctl --token-file .prefixd/cli.token update apply 0.32.0
+prefixdctl update back
+```
+
+Run from the [bundled Compose installation](../how-to/upgrading.md#upgrade-the-bundled-compose-installation)
+on the Docker host. `apply` tests a backup, then asks for the exact target
+version before stopping the controller. `--confirm X.Y.Z` replaces typing only
+when there are no active rules and no manual steps before the upgrade.
+The command changes only the two image pins in `.env`. Keep `.prefixd/update.json`
+for recovery. `back` resumes a failed start; it is not a downgrade command.
+Use text output for `apply` and `back`. Only the preview accepts `-f json`.
+Neither command restores a dump. The controller and dashboard never need the
+Docker socket.
+
+Exit 0 means done, 1 means the upgrade failed with a controller running,
+7 means refused, 8 means verification was incomplete and 14 means no running
+controller could be confirmed. Follow the printed recovery command.
 
 ### Verify an upgrade
 

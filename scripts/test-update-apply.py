@@ -10,15 +10,15 @@ the disk cases, a pre-created tmpfs data volume. The forward drills include
 nginx, Grafana and Prometheus without binding their ports on the host.
 
 Run:
+  cargo build --locked --features test-utils --bin prefixdctl --example update_sampler
   python3 scripts/test-update-apply.py \
-      --pctl /abs/path/prefixdctl \
+      --pctl target/debug/prefixdctl \
       --controller-image prefixd:apply-lab \
       --dashboard-image prefixd-dashboard:apply-lab
 Use --case happy --postgres 16 for the smallest real upgrade.
 """
 
 import argparse
-import base64
 import contextlib
 import copy
 import datetime
@@ -294,13 +294,6 @@ def find_uuid(value):
     return None
 
 
-def get_any(obj, *names, default=None):
-    for name in names:
-        if isinstance(obj, dict) and name in obj:
-            return obj[name]
-    return default
-
-
 # --------------------------------------------------------------------------
 # Manifests and owned registry
 # --------------------------------------------------------------------------
@@ -459,71 +452,6 @@ class Lab:
 # --------------------------------------------------------------------------
 
 
-def grpc_loader_mounts():
-    grpcurl = shutil.which("grpcurl")
-    require(grpcurl, "grpcurl is required on PATH for speaker sampling")
-    result = subprocess.run(["ldd", grpcurl], capture_output=True, text=True, timeout=10)
-    libc = None
-    for line in result.stdout.splitlines():
-        match = re.search(r"libc\.so\.\d+\s*=>\s*(\S+)", line)
-        if match:
-            libc = Path(match.group(1)).resolve()
-    require(libc and libc.is_file(), f"cannot find libc for {grpcurl}")
-    loader = None
-    for candidate in ("/lib64/ld-linux-x86-64.so.2", "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"):
-        if Path(candidate).exists():
-            loader = Path(candidate).resolve()
-            break
-    require(loader, "cannot find the ELF interpreter for grpcurl")
-    return Path(grpcurl).resolve(), loader, libc
-
-
-SAMPLER_SCRIPT = r"""#!/bin/sh
-set -u
-export GOMAXPROCS=2
-while [ ! -e /out/stop ]; do
-  /host-ld --library-path /host-lib /grpcurl -plaintext -max-time 3 \
-    -import-path /proto -proto rustbgpd.proto \
-    -d '{"receivedPeerAddress":"0.0.0.0"}' \
-    unix:///run/rustbgpd/grpc.sock rustbgpd.v1.RibService/ListFlowSpecRoutes \
-    > /tmp/grpc.out 2>&1
-  rc=$?
-  now=$(cut -d' ' -f1 /proc/uptime)
-  enc=$(base64 < /tmp/grpc.out | tr -d '\n')
-  printf '%s\t%s\t%s\n' "$now" "$rc" "$enc" >> /out/samples.txt
-  sleep 0.02
-done
-"""
-
-
-def parse_routes(response):
-    routes = {}
-    items = get_any(response, "receivedRoutes", "received_routes", default=[]) or []
-    for item in items:
-        route = get_any(item, "route", default=item) or item
-        owner = get_any(route, "injectionOwner", "injection_owner", default="") or ""
-        if not owner:
-            continue
-        prefix = None
-        for component in get_any(route, "components", default=[]) or []:
-            if int(get_any(component, "type", default=0) or 0) == 1:
-                prefix = get_any(component, "prefix")
-                if prefix:
-                    break
-        if not prefix:
-            continue
-        generation = get_any(route, "leaseGeneration", "lease_generation", default={}) or {}
-        routes[prefix] = {
-            "owner": owner,
-            "incarnation": int(get_any(generation, "incarnation", default=0) or 0),
-            "sequence": int(get_any(generation, "sequence", default=0) or 0),
-            "remaining_ms": int(
-                get_any(route, "leaseRemainingMs", "lease_remaining_ms", default=0) or 0
-            ),
-        }
-    return routes
-
-
 class Sample:
     __slots__ = ("error", "rc", "routes", "time_ms")
 
@@ -542,13 +470,9 @@ class Sampler:
         self.out_dir.chmod(0o777)
         self.samples_file = self.out_dir / "samples.txt"
         self.container = None
-        self.script = out_dir / "sampler.sh"
-        self.script.write_text(SAMPLER_SCRIPT)
-        self.script.chmod(0o755)
 
     def start(self):
         stack = self.stack
-        grpcurl, loader, libc = grpc_loader_mounts()
         volume = stack.volume_name("rustbgpd-runtime")
         name = f"prefixd-ua-sampler-{stack.run_id}"
         cmd = [
@@ -563,23 +487,14 @@ class Sampler:
             "--user",
             "999:999",
             "--entrypoint",
-            "/bin/sh",
+            "/update_sampler",
             "-v",
-            f"{volume}:/run/rustbgpd",
+            f"{volume}:/run/rustbgpd:ro",
             "-v",
-            f"{ROOT / 'proto'}:/proto:ro",
-            "-v",
-            f"{grpcurl}:/grpcurl:ro",
-            "-v",
-            f"{loader}:/host-ld:ro",
-            "-v",
-            f"{libc}:/host-lib/libc.so.6:ro",
-            "-v",
-            f"{self.script}:/sampler.sh:ro",
+            f"{stack.ctx.sampler}:/update_sampler:ro",
             "-v",
             f"{self.out_dir}:/out",
             stack.controller_image_ref(),
-            "/sampler.sh",
         ]
         result = docker(*cmd, timeout=60)
         self.container = result.stdout.strip()
@@ -601,25 +516,13 @@ class Sampler:
             lines = lines[-1:]
         samples = []
         for line in lines:
-            parts = line.split(b"\t", 2)
-            if len(parts) != 3:
-                continue
-            try:
-                time_ms = int(float(parts[0]) * 1000)
-                rc = int(parts[1])
-                body = base64.b64decode(parts[2]).decode("utf-8", "replace")
-            except Exception:
-                continue
-            routes = {}
-            error = None
-            if rc == 0:
-                try:
-                    routes = parse_routes(json.loads(body))
-                except Exception as parse_error:
-                    error = f"invalid grpcurl JSON: {parse_error}"
+            timestamp, body = line.split(b"\t", 1)
+            time_ms = int(float(timestamp) * 1000)
+            routes = json.loads(body)
+            if routes is None:
+                samples.append(Sample(time_ms, 1, {}, "injection view unavailable or incomplete"))
             else:
-                error = body.strip()[:200]
-            samples.append(Sample(time_ms, rc, routes, error))
+                samples.append(Sample(time_ms, 0, routes))
         return samples
 
     def samples(self):
@@ -2055,6 +1958,12 @@ def plan_case(ctx, major):
 
 def refusal_case(ctx, major):
     with Stack(ctx, major, "refusals") as stack:
+        # Without leased intent there is no independent reason to refuse.
+        run = ApplyRun(stack, [], command="plan", api_override="http://127.0.0.1:1")
+        code = run.wait(timeout=120)
+        out = run.stdout + run.stderr
+        require(code == 8 and "Not verified" in out, f"unverified plan exited {code}\n{out}")
+        assert_no_secrets(stack, out, "unverified plan output")
         seed = stack.seed()
         before = base_before(stack, seed)
         # Active rules refuse --confirm.
@@ -2075,11 +1984,11 @@ def refusal_case(ctx, major):
             stack.schema() == 39 and stack.container_snapshot("prefixd-rustbgpd")["running"],
             "abort changed the running stack",
         )
-        # Health detail unavailable leaves the preview incomplete: exit 8.
+        # With active leases, unknown speaker state is a hard refusal.
         run = ApplyRun(stack, [], command="plan", api_override="http://127.0.0.1:1")
         code = run.wait(timeout=120)
         out = run.stdout + run.stderr
-        require(code == 8, f"unverified plan exited {code}\n{out}")
+        require(code == 7 and "lease state is unknown" in out, f"unsafe plan exited {code}\n{out}")
         assert_no_secrets(stack, out, "unverified plan output")
         # No leased rules (and before points still present) also refuses --confirm.
         for mid in seed["victims"].values():
@@ -3475,6 +3384,8 @@ def main():
 
     pctl = Path(args.pctl).resolve()
     require(pctl.is_file(), f"prefixdctl not found: {pctl}")
+    sampler = pctl.parent / "examples" / "update_sampler"
+    require(sampler.is_file(), f"build --example update_sampler with test-utils: {sampler}")
     commit = args.commit
     if not commit:
         commit = run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], timeout=20).stdout.strip()
@@ -3517,6 +3428,7 @@ def main():
         lab.build()
         ctx = SimpleNamespace(
             pctl=pctl,
+            sampler=sampler,
             registry=registry,
             lab=lab,
             work_root=work_root,

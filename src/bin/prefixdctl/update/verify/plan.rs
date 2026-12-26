@@ -10,7 +10,6 @@ const POLICY: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/release/upgrades.json"
 ));
-const UNAVAILABLE: &str = "Applying an upgrade is not available yet; use --plan to preview it.";
 const BUILD: &str =
     "This binary does not match the target release; use the target release's prefixdctl.";
 const MANUAL: &str =
@@ -271,14 +270,6 @@ impl Plan {
 pub(crate) fn credential_error(format: OutputFormat) -> ExitCode {
     Plan {
         errors: vec!["Cannot read the token file; check its permissions and contents."],
-        ..Default::default()
-    }
-    .print(format, false)
-}
-
-pub(crate) fn unavailable(format: OutputFormat) -> ExitCode {
-    Plan {
-        refusals: vec![UNAVAILABLE],
         ..Default::default()
     }
     .print(format, false)

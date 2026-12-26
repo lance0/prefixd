@@ -201,9 +201,9 @@ enum UpdateCommands {
     Check,
     /// Verify a signed release and its direct upgrade path without installing
     Verify(update::verify::Args),
-    #[command(hide = true)]
+    /// Resume recovery of an interrupted Compose upgrade
     Back,
-    /// Preview a Compose upgrade (applying changes is not available)
+    /// Upgrade the bundled Compose deployment or resume an interrupted upgrade
     Apply {
         /// Stable release version, without a leading v
         target: String,
@@ -211,7 +211,7 @@ enum UpdateCommands {
         #[arg(long)]
         plan: bool,
         /// Supply the target version instead of typing it (no active rules or manual steps)
-        #[arg(long, conflicts_with = "plan", hide = true)]
+        #[arg(long, conflicts_with = "plan")]
         confirm: Option<String>,
         /// Include storage and lease measurements
         #[arg(short, long)]
@@ -1966,17 +1966,10 @@ async fn main() -> ExitCode {
         }
         if error.use_stderr() && std::env::args_os().skip(1).any(|a| a == "apply") {
             clap::Error::raw(clap::error::ErrorKind::InvalidValue,
-                "Usage: prefixdctl [OPTIONS] update apply X.Y.Z --plan [-v]\n").exit();
+                "Usage: prefixdctl [OPTIONS] update apply X.Y.Z [--plan [-v] | --confirm X.Y.Z]\n").exit();
         }
         error.exit()
     });
-    if matches!(
-        cli.command,
-        Commands::Update(UpdateCommands::Apply { plan: false, .. } | UpdateCommands::Back)
-    ) && !update::verify::plan::lab()
-    {
-        return update::verify::plan::unavailable(cli.format.unwrap_or_default());
-    }
     // A blank or whitespace-only token or cookie, such as `PREFIXD_TOKEN=`, is
     // unset: it is no credential to send and conflicts with no other source.
     cli.token = cli.token.filter(|token| !token.trim().is_empty());
