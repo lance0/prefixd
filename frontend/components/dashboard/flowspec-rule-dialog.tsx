@@ -18,9 +18,10 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { useConfigPlaybooks, useConfigSettings } from "@/hooks/use-api"
+import { useEverySecond } from "@/hooks/use-controller-now"
 import { confirmLeave } from "@/hooks/use-unsaved-changes"
 import { useTimeFormat } from "@/components/time-zone-provider"
-import { apiErrorMessage, createMitigation, createVpnFlowSpec, createSourceOnlyVpn, previewVpnFlowSpec, previewSourceOnlyVpn, readVpnScopes, formatRoutingScope, previewFlowSpecAdmission, requestOutcomeUnknown, REQUEST_OUTCOME_UNKNOWN_MESSAGE, type SourceOnlyVpnRequest, type VpnScopePolicy, type CreateFlowSpecRequest, type FlowSpecAdmissionPreview, type JsonValue, type ConfigPlaybook } from "@/lib/api"
+import { apiErrorMessage, isRecord, createMitigation, createVpnFlowSpec, createSourceOnlyVpn, previewVpnFlowSpec, previewSourceOnlyVpn, readVpnScopes, formatRoutingScope, previewFlowSpecAdmission, requestOutcomeUnknown, REQUEST_OUTCOME_UNKNOWN_MESSAGE, type SourceOnlyVpnRequest, type VpnScopePolicy, type CreateFlowSpecRequest, type FlowSpecAdmissionPreview, type JsonValue, type ConfigPlaybook } from "@/lib/api"
 import { parseDestination } from "@/lib/destination"
 import { playbookMode } from "@/lib/playbook-mode"
 import { durationWords, ruleWords } from "@/lib/rule-words"
@@ -30,7 +31,8 @@ import { Field, FieldError, Section, Submitting } from "./form-parts"
 import { StatusPill } from "./status-pill"
 
 const PROTOCOLS = ["udp", "tcp", "icmp", "icmpv6", "any"] as const
-const DEFAULT_TTL_SECONDS = "300"
+/** Long enough for an operator to come back: nothing extends the rule while the detector is quiet. */
+const DEFAULT_TTL_SECONDS = 1800
 const OWNERSHIP_UNCHECKED = "Ownership could not be checked"
 const ADMISSION_UNCHECKED = "Admission checks could not finish"
 
@@ -79,7 +81,7 @@ const EMPTY_FORM: RuleForm = {
   nonFirstFragments: false,
   lengthMin: "",
   lengthMax: "",
-  ttl: DEFAULT_TTL_SECONDS,
+  ttl: String(DEFAULT_TTL_SECONDS),
   reason: "",
 }
 
@@ -303,6 +305,20 @@ function readGuardrails(settings: { [key: string]: JsonValue } | undefined): Rul
   }
 }
 
+/** The longest that one rule may last in all: the limit of the site and, without a destination, that of its VPN scope. */
+function longestLife(settings: { [key: string]: JsonValue } | undefined, sourceOnlyScope: VpnScopePolicy | undefined): number {
+  const limit = isRecord(settings?.guardrails) ? settings.guardrails.max_lifetime_seconds : undefined
+
+  return Math.min(typeof limit === "number" ? limit : Infinity, sourceOnlyScope?.max_source_only_ttl_seconds ?? Infinity)
+}
+
+/** The time that the form starts with: 30 minutes, or less where the controller would refuse that. */
+function defaultTtl(settings: { [key: string]: JsonValue } | undefined, life: number): number {
+  const limit = isRecord(settings?.timers) ? settings.timers.max_ttl_seconds : undefined
+
+  return Math.min(DEFAULT_TTL_SECONDS, typeof limit === "number" ? limit : Infinity, life)
+}
+
 /** The host vectors whose playbooks a single FlowSpec rule can carry, with the protocol each implies. */
 export const MITIGATE_NOW_VECTORS = [
   { value: "udp_flood", label: "UDP flood", protocol: "udp" },
@@ -324,7 +340,8 @@ export interface PlaybookPrefill {
  * The rule fields implied by the first general playbook for `vector`: host scope, and none of the
  * matchers on source, customer, service or size. The dialog doesn't know those values, so a
  * playbook that sets one never fills the form, even if policy would pick it for an event. A
- * single-action step names no destination ports, so the operator's ports stay as entered.
+ * single-action step names no destination ports, so the operator's ports stay as entered. Its time
+ * is for a rule that a detector keeps extending, so it doesn't fill the form.
  */
 export function playbookPrefill(vector: string, playbooks: ConfigPlaybook[], form: Pick<RuleForm, "victimIp" | "dstPorts">): PlaybookPrefill {
   const entry = MITIGATE_NOW_VECTORS.find((candidate) => candidate.value === vector)
@@ -351,8 +368,6 @@ export function playbookPrefill(vector: string, playbooks: ConfigPlaybook[], for
 
   const step = playbook.steps[0]
   const fields: Partial<RuleForm> = { protocol }
-
-  if (step && step.ttl_seconds > 0) fields.ttl = String(step.ttl_seconds)
 
   if (step?.action === "police" && step.rate_bps) {
     fields.action = "police"
@@ -417,16 +432,6 @@ export function applyPrefill(
     filled.delete("rateBps")
   }
 
-  if (own.has("ttl")) {
-    filled.delete("ttl")
-  } else if (next.fields.ttl !== undefined) {
-    result.ttl = next.fields.ttl
-    filled.add("ttl")
-  } else if (filled.has("ttl")) {
-    result.ttl = DEFAULT_TTL_SECONDS
-    filled.delete("ttl")
-  }
-
   // A reason the operator typed is kept; one the picker wrote follows the playbook.
   if (own.has("reason")) {
     filled.delete("reason")
@@ -446,6 +451,13 @@ function previewProtocol(protocol: string): number | null {
     case "icmpv6": return 58
     default: return null
   }
+}
+
+/** When a rule that is added now ends. Only this is drawn again each second. */
+function RuleEnd({ ttl }: { ttl: number }) {
+  const { formatMoment } = useTimeFormat()
+
+  return <time className="font-medium whitespace-nowrap tabular-nums">{useEverySecond((now) => formatMoment(now + ttl * 1000, now))}</time>
 }
 
 interface FlowSpecRuleDialogProps {
@@ -470,7 +482,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
   const navigating = useRef(false)
   const { data: settings } = useConfigSettings()
   const { data: playbooks, error: playbooksError } = useConfigPlaybooks(fromPlaybook && open)
-  const [form, setForm] = useState<RuleForm>(EMPTY_FORM)
+  const [entered, setForm] = useState<RuleForm>(EMPTY_FORM)
   const [vector, setVector] = useState("")
   const [appliedPrefill, setAppliedPrefill] = useState<{ playbook: string | null; key: string } | null>(null)
   // Fields the operator changed after choosing a vector; a later prefill leaves them alone.
@@ -492,8 +504,11 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
   const admissionGeneration = useRef(0)
 
   const scopes = readVpnScopes(settings?.settings)
-  const scopeName = form.routingScope ?? "global"
+  const scopeName = entered.routingScope ?? "global"
   const scopePolicy = scopes[scopeName]
+  const life = longestLife(settings?.settings, entered.sourceOnly ? scopePolicy : undefined)
+  // The limits can arrive or change after the form has opened. A typed time stays.
+  const form = touched.has("ttl") ? entered : { ...entered, ttl: String(defaultTtl(settings?.settings, life)) }
   const errors = validateRule(form, { ...readGuardrails(settings?.settings), vpnScope: scopePolicy })
 
   if (scopeName !== "global" && !scopePolicy) errors.routingScope = "This VPN scope is unavailable. Refresh settings before creating a rule."
@@ -522,6 +537,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
   }
 
   const ttl = Number(form.ttl)
+  const canExtend = form.action !== "mark" && ttl < life && settings?.settings.mode !== "dry-run"
 
   const rule = (form.sourceOnly || destination?.networkAligned) && matchValid && form.action !== "" ? {
     vpn_scope: selectedSnapshot,
@@ -869,8 +885,8 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
                   help={playbooksError ? "Playbooks could not be loaded. Set the rule fields directly."
                     : appliedPrefill && !appliedCurrent
                       ? "The playbook match changed after fields were filled; those fields were not updated. Choose the vector again to update them."
-                      : appliedCurrent && prefill?.playbook ? `Protocol, action, rate and TTL from playbook ${prefill.playbook}, unless you change them. Destination ports stay as entered.`
-                        : "Fills in protocol, action, rate and TTL from the first general enforcing playbook for this attack."}
+                      : appliedCurrent && prefill?.playbook ? `Protocol, action and rate from playbook ${prefill.playbook}, unless you change them. Destination ports and TTL stay as they are.`
+                        : "Fills in protocol, action and rate from the first general enforcing playbook for this attack."}
                 >
                   <NativeSelect
                     id="fs-vector"
@@ -912,7 +928,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
                       <div className="flex items-center gap-2">
                         <Checkbox id="fs-source-only" checked={form.sourceOnly === true} disabled={!scopePolicy.allow_source_only} onCheckedChange={(checked) => {
                           invalidateAdmission()
-                          setForm((prev) => ({ ...prev, action: checked === true && prev.action === "mark" ? "discard" : prev.action, sourceOnly: checked === true, confirmDestinationAny: false, victimIp: "", dstPorts: "", srcPorts: "", nonFirstFragments: false, lengthMin: "", lengthMax: "", ttl: String(scopePolicy.max_source_only_ttl_seconds) }))
+                          setForm((prev) => ({ ...prev, action: checked === true && prev.action === "mark" ? "discard" : prev.action, sourceOnly: checked === true, confirmDestinationAny: false, victimIp: "", dstPorts: "", srcPorts: "", nonFirstFragments: false, lengthMin: "", lengthMax: "" }))
                         }} />
                         <Label htmlFor="fs-source-only">Source-only rule (destination: any)</Label>
                       </div>
@@ -1088,7 +1104,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
                       value={form.ttl}
                       onChange={(e) => update("ttl", e.target.value)}
                       aria-invalid={Boolean(shown("ttl"))}
-                      aria-describedby={describedBy("ttl", "fs-ttl")}
+                      aria-describedby={["fs-ttl-end", describedBy("ttl", "fs-ttl")].filter(Boolean).join(" ")}
                       className="font-mono"
                     />
                   </Field>
@@ -1118,8 +1134,13 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
                     </>
                   ) : <p className="text-muted-foreground">{form.sourceOnly ? "Enter a source" : "Enter a destination"} and an action to see the rule.</p>}
                 </div>
+                {ttl > 0 && Number.isInteger(ttl) ? (
+                  <p id="fs-ttl-end" className="text-xs text-pretty">
+                    Ends at <RuleEnd ttl={ttl} />, after {durationWords(ttl * 1000)}, while the controller runs. Nothing extends it while the detector stays quiet
+                    {canExtend ? ", but you can extend it by hand on its page." : ", and it cannot be extended by hand."}
+                  </p>
+                ) : <p id="fs-ttl-end" className="text-xs text-muted-foreground">Set a valid TTL.</p>}
                 <p className="text-xs text-muted-foreground">
-                  {ttl > 0 && Number.isInteger(ttl) ? `Ends after ${durationWords(ttl * 1000)}, while the controller runs. ` : "Set a valid TTL. "}
                   {form.action === "police" ? "The rate applies to the matching flow, across the whole destination. " : ""}
                   Routers do not report whether they apply it.
                 </p>

@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { describe, expect, it, vi } from "vitest"
 import { WithdrawConfirmDialog, WithdrawnRule } from "@/components/dashboard/withdraw-confirm-dialog"
 import type { Event, Mitigation } from "@/lib/api"
-import { deferred, json, renderApp, settle, useFakeController } from "./support/fake-controller"
+import { deferred, failure, json, renderApp, settle, useFakeController } from "./support/fake-controller"
 
 type TriggerState = "present" | "removed" | "disabled"
 
@@ -277,6 +277,42 @@ describe("what a withdrawal does", () => {
     const said = await text(events)
     expect(said).toContain("If the attack goes on, expect that traffic again.")
     expect(said).not.toContain("last reported")
+  })
+
+  const AGAIN = "A new report can add a rule for this address again. To prevent that, an admin can first protect the address or pause automation."
+  const owned = { ...rule, customer_id: "cust_a" }
+  const entry = (prefix: string) => ({ prefix, reason: null, added_by: "alice", added_at: report.ingested_at, expires_at: null })
+
+  /** `null` answers with an error, so that the state is not known. */
+  function serve(automation: string | null, protectedPrefixes: string[] | null) {
+    controller.route("GET", "/v1/health/detail", () => automation ? json({ status: "healthy", pop: "test", bgp_sessions: {}, gobgp: { status: "connected" }, automation: { state: automation } }) : failure(503))
+    controller.route("GET", "/v1/safelist", () => protectedPrefixes ? json(protectedPrefixes.map(entry)) : failure(503))
+  }
+
+  it.each<[string, Partial<Mitigation>, string]>([
+    ["a rule of a detector", {}, AGAIN],
+    ["a rule added by hand", { triggering_event_id: "manual", last_event_id: "manual" }, AGAIN],
+    ["a network that is protected in part", { victim_ip: "203.0.113.0/24", dst_prefix: "203.0.113.0/24" }, AGAIN.replace("this address", "this network").replace("the address", "the network")],
+  ])("says that a new report can add a rule again after %s", async (_, change, sentence) => {
+    serve("active", ["198.51.100.0/24", "203.0.113.200/32"])
+    expect(await text([report], { ...owned, ...change })).toContain(sentence)
+  })
+
+  it.each<[string, string | null, string[] | null, Partial<Mitigation>]>([
+    ["the address is protected", "active", ["203.0.113.0/24"], {}],
+    ["automation is paused", "paused", [], {}],
+    ["the state of automation is unknown", "unknown", [], {}],
+    ["health cannot be read", null, [], {}],
+    ["the protected addresses cannot be read", "active", null, {}],
+    ["no customer has the address", "active", [], { customer_id: null }],
+    ["the rule has no destination", "active", [], { victim_ip: "any", dst_prefix: "", src_prefix: "198.51.100.0/24" }],
+    ["the rule is of another location", "active", [], { pop: "other" }],
+  ])("claims no new rule when %s", async (_, automation, protectedPrefixes, change) => {
+    serve(automation, protectedPrefixes)
+    const said = await text([report], { ...owned, ...change })
+    expect(controller.calls("GET", "/v1/safelist")).not.toHaveLength(0)
+    expect(controller.calls("GET", "/v1/health/detail")).not.toHaveLength(0)
+    expect(said).not.toContain("A new report")
   })
 
   it("says nothing about an end that has passed", async () => {
