@@ -15229,6 +15229,19 @@ async fn test_openapi_creation_outcome_is_optional_and_manual_accepted_is_docume
     assert!(document["paths"]["/v1/mitigations"]["post"]["responses"]["201"].is_object());
     assert!(document["paths"]["/v1/mitigations"]["post"]["responses"]["202"].is_object());
     assert!(document["paths"]["/v1/mitigations"]["post"]["responses"]["400"].is_object());
+    let change = &document["paths"]["/v1/mitigations/{id}/upstreams"]["post"];
+    for status in ["200", "202"] {
+        assert_eq!(
+            change["responses"][status]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/MitigationResponse"
+        );
+    }
+    for status in ["400", "401", "403", "404", "409", "422", "503"] {
+        assert_eq!(
+            change["responses"][status]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ErrorResponse"
+        );
+    }
     let protocol =
         &document["components"]["schemas"]["CreateMitigationRequest"]["properties"]["protocol"];
     assert_eq!(protocol["example"], "icmpv6");

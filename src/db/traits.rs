@@ -720,6 +720,13 @@ pub trait RepositoryTrait: Send + Sync {
         actor: &crate::observability::CreationActor,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()>;
+    /// Compare and save live leased intent and its operator audits in one transaction.
+    /// None means the selection and end were unchanged.
+    async fn change_upstreams(
+        &self,
+        change: &crate::domain::UpstreamChange<'_>,
+        guard: &crate::domain::UnbanCommitGuard<'_>,
+    ) -> Result<Option<Mitigation>>;
     async fn update_mitigation(&self, m: &Mitigation) -> Result<()>;
     /// Extend unchanged detector intent and associate it with the event
     /// atomically. Recheck the expected row and pending withdrawal after taking
