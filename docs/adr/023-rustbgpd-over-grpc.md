@@ -2,9 +2,9 @@
 
 ## Status
 
-**Amendment, 2026-12-26.** Compose ships rustbgpd 0.90.2; the minimum stays
-0.88.0, and 0.88.0 and 0.90.2 are qualified. See
-[the amendment](#amendment-ship-rustbgpd-0902-keep-the-0880-minimum).
+**Amendment, 2026-12-26.** Compose ships rustbgpd 0.90.3; the minimum stays
+0.88.0, and 0.88.0 and 0.90.3 are qualified. See
+[the amendment](#amendment-ship-rustbgpd-0903-keep-the-0880-minimum).
 
 **Amendment, 2026-12-25.** Compose ships rustbgpd 0.90.1; the minimum stays
 0.88.0 and 0.88.0 and 0.90.1 are qualified. See
@@ -403,14 +403,15 @@ fixture releases, the CI matrix and the release policy list the same versions,
 and that Compose and the CI labs pin the newest. A release that prefixd does
 need still raises the minimum.
 
-## Amendment: ship rustbgpd 0.90.2, keep the 0.88.0 minimum
+## Amendment: ship rustbgpd 0.90.3, keep the 0.88.0 minimum
 
 **Status:** Accepted 2026-12-26. It replaces the shipped release named in the
 0.90.1 amendment above; the rest of that decision stands, including the 0.88.0
 minimum and the vendored 0.88.0 proto.
 
-rustbgpd 0.90.2 fixes two more cases where a deleted blackhole could stay at a
-client after a planned restart. Its `rustbgpd.proto` differs from 0.90.1 only in
-comments. Compose, the CI labs and the second CI speaker lane move from 0.90.1
-to 0.90.2, so 0.88.0 and 0.90.2 are the qualified releases. prefixd still
-accepts 0.90.0 and 0.90.1.
+rustbgpd 0.90.2 and 0.90.3 fix three more cases where a deleted blackhole, or in
+one of them a deleted FlowSpec rule, could stay at a client after a planned
+restart. `rustbgpd.proto` differs from 0.90.1 only in comments. Compose, the CI
+labs and the second CI speaker lane move from 0.90.1 to 0.90.3, so 0.88.0 and
+0.90.3 are the qualified releases. prefixd still accepts 0.90.0, 0.90.1 and
+0.90.2.
