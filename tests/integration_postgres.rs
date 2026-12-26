@@ -4052,7 +4052,8 @@ async fn test_documented_retention_preserves_live_intent_and_referenced_history(
     transaction.rollback().await.unwrap();
 
     // Old events of an ended pause go with their link rows; those of the pause
-    // still in force, or of one without a record, stay for its review.
+    // still in force, or of one without a record, stay for its review. One of
+    // them was also held by the pause that ended.
     sqlx::raw_sql(
         "INSERT INTO events (event_id, external_event_id, source, event_timestamp, ingested_at,
                              victim_ip, vector, action, outcome)
@@ -4065,6 +4066,7 @@ async fn test_documented_retention_preserves_live_intent_and_referenced_history(
          VALUES ('retention-pop', true, 3, now(), 'noc', 'bad detector');
          INSERT INTO automation_paused_events (pop, revision, event_id)
          VALUES ('retention-pop', 1, '00000000-0000-4000-8000-0000000000e1'),
+                ('retention-pop', 1, '00000000-0000-4000-8000-0000000000e2'),
                 ('retention-pop', 3, '00000000-0000-4000-8000-0000000000e2'),
                 ('no-record-pop', 1, '00000000-0000-4000-8000-0000000000e4');
          INSERT INTO events (event_id, external_event_id, source, event_timestamp, ingested_at,
@@ -4172,7 +4174,7 @@ async fn test_documented_retention_preserves_live_intent_and_referenced_history(
             .fetch_all(&context.pool)
             .await
             .unwrap();
-    assert_eq!(paused, [1, 3]);
+    assert_eq!(paused, [1, 1, 3]);
     let audit_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
         .fetch_one(&context.pool)
         .await
