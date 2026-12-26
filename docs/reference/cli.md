@@ -60,6 +60,57 @@ The list is not a lock or proof of export. Intent can change during the read,
 and a same-key replacement can match an older installation. Recheck the ID
 before acting.
 
+### Repeated reads with --watch
+
+`prefixd-router-check --watch --config-dir DIR --out-dir DIR` reads up to 16
+routers again and again and keeps one report file for each. **Nothing shows
+these reports yet**: the controller and the dashboard do not read them. See
+[setup](../how-to/juniper.md#keep-reading-routers-with---watch).
+
+Each file `NAME.json` in the settings folder describes one router. `NAME` has 1
+to 32 lowercase letters, digits or hyphens. Other fields stop the start:
+
+| Field | Meaning |
+| --- | --- |
+| `router`, `user`, `key`, `known_hosts` | Management address and login, as for a single check |
+| `peer`, `local` | IPv4 addresses of the speaker and of the router in their BGP session |
+| `min_wait_seconds` | Optional. Shortest wait between two reads, 30 (default) to 120 |
+
+There is no `profile`: every Junos version is read. The reader also refuses to
+start with two files for one `router` or one `local` address.
+
+The report folder must hold reports only. The reader empties it at the start and
+refuses a folder with other files. It writes `NAME.json` (mode 0640) after each
+read, and removes it on SIGTERM or SIGINT, or when a write fails.
+
+| Report field | Meaning |
+| --- | --- |
+| `started_at`, `finished_at`, `interval_seconds` | When the read ran, and the time until the next one |
+| `version` | Junos version as the router names it |
+| `families` | For `ipv4` and `ipv6`: `rows`, or an `error` for that family |
+| `error` | Why the whole read failed, instead of `families` |
+
+A row has the destination `dst`, the `match` (protocol and ports), the `rate` in
+bytes per second (0 discards) and a `state`: `installed`, `adding`, `refused` or
+`unclear` with a `reason`. `installed` means that the route, its programming
+text and the filter entry agree. It does not prove that packets are dropped.
+A part that cannot be read is `null`.
+
+After a good read the reader waits nine times as long as the read took, 30 to
+120 seconds. After failures it waits 30 seconds, then twice as long each time, up
+to 300. Each failure is one line on stderr with a code, the request and the
+element. It never contains a value from the router. Common codes:
+
+| Code | Check |
+| --- | --- |
+| `key` | The private key must be a regular file without any group or other permission |
+| `connect`, `timeout` | Address, port 830, host key, login |
+| `rights` | The login class must be exactly the documented one |
+| `session_down` | The router has no established session with `peer` |
+| `not_covered` | The session is internal, uses another `local` address or is in a routing instance |
+
+The exit code is 0 after a signal and 3 when the reader cannot start.
+
 ## Installation
 
 The CLI is built alongside the daemon:

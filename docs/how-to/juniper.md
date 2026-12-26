@@ -464,6 +464,46 @@ precedence over 1 for unknown, pending or unsupported. Exit 3 means a usage,
 input or connection error, including no live rules or a stale list.
 The check makes no changes to prefixd or the router.
 
+### Keep reading routers with --watch
+
+`prefixd-router-check --watch` reads the same tables every 30 to 120 seconds and
+writes a report file for each router. **Nothing shows these reports yet.** Use it
+to try the reader against a router, not to monitor rules.
+
+It needs the account, key and pinned host key from above. The key file must have
+no group or other permission. Create one settings file per router. The file name
+names the router:
+
+```bash
+mkdir -p routers reports
+cat > routers/edge-1.json <<'JSON'
+{
+  "router": "192.0.2.1",
+  "user": "observer",
+  "key": "/etc/prefixd/observer",
+  "known_hosts": "/etc/prefixd/router_hosts",
+  "peer": "198.51.100.10",
+  "local": "198.51.100.9"
+}
+JSON
+target/debug/prefixd-router-check --watch --config-dir routers --out-dir reports
+```
+
+Stop it with Ctrl+C. It then removes its reports. See
+[fields, codes and waits](../reference/cli.md#repeated-reads-with---watch).
+
+One external BGP session per router over IPv4 is covered, in the main routing
+instance. Junos Evolved leaves the filter empty, so its accepted rules are never
+`installed`.
+
+If the router logs commands, each read adds 11 lines, up to 30,000 a day. This
+leaves out the lines that name the account. Four of the 11 do not name it and
+stay:
+
+```text
+set system syslog file interactive-commands match "!(.*User 'observer'.*)"
+```
+
 ## 7. Unblock it
 
 ```bash
