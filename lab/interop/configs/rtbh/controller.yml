@@ -1,0 +1,34 @@
+    # Inserted under topology.nodes for rtbh-prefixd only.
+    postgres:
+      kind: linux
+      image: postgres:16-alpine@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea
+      network-mode: container:speaker-host
+      stages:
+        create:
+          wait-for:
+            - node: speaker-host
+              stage: create
+      cmd: postgres -c listen_addresses=127.0.0.1
+      env:
+        POSTGRES_USER: prefixd
+        POSTGRES_DB: prefixd
+      env-files:
+        - .run/prefixd-frr-rtbh/postgres.env
+
+    controller:
+      kind: linux
+      image: prefixd:interop
+      network-mode: container:speaker-host
+      stages:
+        create:
+          wait-for:
+            - node: speaker-host
+              stage: create
+      entrypoint: sleep
+      cmd: infinity
+      env-files:
+        - .run/prefixd-frr-rtbh/prefixd.env
+      binds:
+        - configs/rtbh/prefixd.yaml:/etc/prefixd/prefixd.yaml:ro
+        - configs/inventory.yaml:/etc/prefixd/inventory.yaml:ro
+        - configs/rtbh/playbooks.yaml:/etc/prefixd/playbooks.yaml:ro
