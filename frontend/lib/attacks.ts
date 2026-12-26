@@ -50,7 +50,7 @@ export interface WaitingAttack {
 /** One attack is one kind of attack on, or from, one address at one location. A rule of another location does nothing here. */
 export type Place = Pick<Event, "victim_ip" | "vector" | "pop">
 
-function sameAttack(a: Place, b: Place): boolean {
+export function sameAttack(a: Place, b: Place): boolean {
   return a.victim_ip === b.victim_ip && a.vector === b.vector && a.pop === b.pop
 }
 

@@ -239,6 +239,16 @@ describe("what is going on now", () => {
     expect(result.current.waiting).toHaveLength(2)
   })
 
+  it.each([["iad1", false], ["ams1", true]])("confirms a location without a rule only by its own report: %s", async (pop, isConfirmed) => {
+    groups = [group("198.51.100.40", { primary_dimensions: { pops: ["ams1", "iad1"] } })]
+    mitigations = [...mitigations, rule("at-iad", "198.51.100.40", { pop: "iad1" })]
+    controller.route("GET", "/v1/events", ({ query }) => (query.has("outcome") || query.has("attack")
+      ? json({ events: [], count: 0, next_cursor: null, has_more: false })
+      : json({ events: [{ ...report("198.51.100.40", "awaiting_corroboration"), pop }], count: 1, next_cursor: null, has_more: true })))
+    const { result } = show()
+    await waitFor(() => expect(result.current).toMatchObject({ attacks: isConfirmed ? "known" : "unknown", waiting: [{ attack: { places: [{ pop: "ams1" }] }, isConfirmed }] }))
+  })
+
   it("counts an address once in every spelling, and each rule that matches only a source", async () => {
     const sourceOnly = (id: string, src_prefix: string) => rule(id, "any", { dst_prefix: "0.0.0.0/0", src_prefix })
     mitigations = [rule("v6", "2001:db8::10"), rule("mapped", "::ffff:203.0.113.10"), sourceOnly("one", "198.51.100.0/25"), sourceOnly("two", "198.51.100.128/25")]

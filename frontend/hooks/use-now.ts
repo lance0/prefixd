@@ -11,7 +11,7 @@ import { useEverySecond } from "@/hooks/use-controller-now"
 import { useFreshnessState } from "@/hooks/use-data-freshness"
 import { useWebSocket } from "@/hooks/use-websocket"
 import { getAllMitigations, getEvents, type Event, type Mitigation, type SignalGroup } from "@/lib/api"
-import { isOfGroup, mergeRefusals, ONE_REQUEST_MS, RECENT_REPORT_MS, REFUSED_OR_OVER, refusedAttacks, reportsCover, waitingAttack, type WaitingAttack } from "@/lib/attacks"
+import { mergeRefusals, ONE_REQUEST_MS, RECENT_REPORT_MS, REFUSED_OR_OVER, refusedAttacks, reportsCover, sameAttack, waitingAttack, type WaitingAttack } from "@/lib/attacks"
 import { controllerNow } from "@/lib/controller-clock"
 import { resolveCorroborationRequirement } from "@/lib/corroboration"
 import { canonicalAddress } from "@/lib/destination"
@@ -179,8 +179,8 @@ export function useNow(): NowView {
   const waiting = candidates.flatMap(({ group, requirement }) => {
     const events = latestOf.get(group.victim_ip) ?? NO_EVENTS
     const attack = waitingAttack(group, { requirement, events, liveRules: rows, now })
-    // The newest reports come first: with one of this attack here, its latest one is here too.
-    const isConfirmed = read !== undefined && (events.some((event) => event.action === "ban" && isOfGroup(group, event)) || reportsCover(read, Date.parse(group.created_at) - ONE_REQUEST_MS))
+    // The newest reports come first: with one from a location without a rule here, its latest one is here too.
+    const isConfirmed = read !== undefined && (attack?.places.some((place) => events.some((event) => event.action === "ban" && sameAttack(event, place))) || reportsCover(read, Date.parse(group.created_at) - ONE_REQUEST_MS))
 
     return attack ? [{ group, attack, isConfirmed }] : []
   })
