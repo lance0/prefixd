@@ -5,6 +5,7 @@ use tokio::sync::broadcast;
 
 use crate::alerting::AlertingService;
 use crate::bgp::{AddAuth, FlowSpecAnnouncer, RetryPolicy};
+#[cfg(test)]
 use crate::correlation::CorrelationEngine;
 use crate::db::RepositoryTrait;
 use crate::domain::{
@@ -1256,17 +1257,7 @@ impl ReconciliationLoop {
         }
 
         let playbooks = state.playbooks.read().await.clone();
-        let now = jiff::Timestamp::now();
-
         for group in groups {
-            let events = self
-                .pass_repo()?
-                .list_signal_group_events(group.group_id)
-                .await?;
-            if events.is_empty() {
-                continue;
-            }
-
             let resolved_playbook = group
                 .playbook_name
                 .as_deref()
@@ -1277,24 +1268,9 @@ impl ReconciliationLoop {
                 continue;
             }
 
-            let triples: Vec<crate::correlation::ConfidenceTriple> = events
-                .iter()
-                .map(|e| (e.confidence, e.source_weight, e.ingested_at))
-                .collect();
-            let new_derived =
-                CorrelationEngine::compute_derived_confidence_decayed(&triples, now, half_life);
-
-            // Skip rewrite when nothing meaningful changed (avoids
-            // churning the row + WAL on idle groups).
-            if (new_derived - group.derived_confidence).abs() < 0.0005 {
-                continue;
-            }
-
-            let mut updated = group;
-            updated.derived_confidence = new_derived;
-            // corroboration_met is sticky once true (ADR 022); the field
-            // is left as-is. source_count is unaffected by decay.
-            self.repo.update_signal_group(&updated, None).await?;
+            self.pass_repo()?
+                .update_signal_group(&group, crate::db::GroupRefresh::Decay(half_life), None)
+                .await?;
         }
 
         crate::observability::metrics::SIGNAL_GROUP_DECAY_REFRESHES_TOTAL.inc();

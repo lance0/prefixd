@@ -908,9 +908,45 @@ impl Repository {
         .await?)
     }
 
+    async fn group_members(
+        connection: &mut PgConnection,
+        group_id: Uuid,
+    ) -> Result<Vec<SignalGroupEvent>> {
+        let rows = sqlx::query_as::<_, SignalGroupEventRow>(
+            r#"
+                SELECT sge.group_id, sge.event_id, sge.source_weight, sge.is_corroborating,
+                       CASE
+                           WHEN sge.is_corroborating THEN sge.corroborator_source
+                           ELSE e.source
+                       END AS source,
+                       CASE
+                           WHEN sge.is_corroborating THEN sge.corroborator_confidence
+                           ELSE e.confidence
+                       END AS confidence,
+                       CASE
+                           WHEN sge.is_corroborating THEN sge.corroborator_ingested_at
+                           ELSE e.ingested_at
+                       END AS ingested_at
+                FROM signal_group_events sge
+                LEFT JOIN events e ON e.event_id = sge.event_id
+                WHERE sge.group_id = $1
+                ORDER BY
+                    CASE
+                        WHEN sge.is_corroborating THEN sge.corroborator_ingested_at
+                        ELSE e.ingested_at
+                    END ASC NULLS LAST
+                "#,
+        )
+        .bind(group_id)
+        .fetch_all(connection)
+        .await?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
     async fn save_signal_group(
         &self,
         group: &SignalGroup,
+        refresh: super::GroupRefresh,
         fingerprint: Option<&[u8; 32]>,
         gates: &[AutomationGate<'_>],
         whole_group: bool,
@@ -924,26 +960,24 @@ impl Repository {
                 async |db| {
                     let mut tx = db.write_transaction(3000, 4000).await?;
                     Self::hold_automation(&mut tx, gates).await?;
-                    if whole_group {
-                        // After the control rows: a POP that joined since the
-                        // caller's read has no gate held, so nothing is written.
-                        let pops: Vec<&str> = gates.iter().map(|gate| gate.pop).collect();
+                    // Lock after automation controls. The next statement gets a fresh
+                    // READ COMMITTED snapshot, including members committed during the wait.
+                    let resolving = matches!(refresh, super::GroupRefresh::Members(_))
+                        && group.status == crate::correlation::SignalGroupStatus::Resolved;
+                    if !resolving {
+                        let pops = whole_group.then(|| gates.iter().map(|gate| gate.pop).collect::<Vec<_>>());
                         let covered: Option<bool> = sqlx::query_scalar(
-                            "SELECT COALESCE(primary_dimensions->'pops', '[]'::jsonb)
+                            "SELECT $2::text[] IS NULL OR COALESCE(primary_dimensions->'pops', '[]'::jsonb)
                                  <@ to_jsonb($2::text[])
-                             FROM signal_groups
-                             WHERE group_id = $1 AND status = 'open'
-                             FOR UPDATE",
-                        )
-                        .bind(group.group_id)
-                        .bind(&pops)
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                        if covered == Some(false) {
-                            return Err(PrefixdError::AutomationChanged);
+                             FROM signal_groups WHERE group_id = $1 AND status = 'open' FOR UPDATE",
+                        ).bind(group.group_id).bind(pops).fetch_optional(&mut *tx).await?;
+                        match covered {
+                            None => return Ok(tx),
+                            Some(false) => return Err(PrefixdError::AutomationChanged),
+                            Some(true) => (),
                         }
                     }
-                    if group.status == crate::correlation::SignalGroupStatus::Resolved {
+                    if resolving {
                         // A mitigation can finish after expiry. Its snapshot isn't authoritative
                         // for evidence refreshed since the handler read the group.
                         sqlx::query(
@@ -954,6 +988,16 @@ impl Repository {
                         .execute(&mut *tx)
                         .await?;
                     } else {
+                        let members = Self::group_members(&mut tx, group.group_id).await?;
+                        let (confidence, count) = refresh.aggregate(&members);
+                        let Some(count) = count else {
+                            if !members.is_empty() {
+                                sqlx::query("UPDATE signal_groups SET derived_confidence = $2
+                                    WHERE group_id = $1 AND abs(derived_confidence - $2) >= 0.0005")
+                                    .bind(group.group_id).bind(confidence).execute(&mut *tx).await?;
+                            }
+                            return Ok(tx);
+                        };
                         sqlx::query(
                             r#"
                             UPDATE signal_groups SET
@@ -1061,8 +1105,8 @@ impl Repository {
                             "#,
                         )
                         .bind(group.group_id)
-                        .bind(group.derived_confidence)
-                        .bind(group.source_count)
+                        .bind(confidence)
+                        .bind(count)
                         .bind(group.status.as_str())
                         .bind(fingerprint.map(SignalGroup::stamp))
                         .bind(
@@ -6647,21 +6691,31 @@ impl RepositoryTrait for Repository {
     async fn update_signal_group(
         &self,
         group: &SignalGroup,
+        refresh: crate::db::GroupRefresh,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
-        self.save_signal_group(group, None, &[], false, fence).await
+        self.save_signal_group(group, refresh, None, &[], false, fence)
+            .await
     }
 
     async fn corroborate_signal_group(
         &self,
         group: &SignalGroup,
+        half_life: u32,
         fingerprint: &[u8; 32],
         gates: &[AutomationGate<'_>],
         whole_group: bool,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
-        self.save_signal_group(group, Some(fingerprint), gates, whole_group, fence)
-            .await
+        self.save_signal_group(
+            group,
+            super::GroupRefresh::Members(half_life),
+            Some(fingerprint),
+            gates,
+            whole_group,
+            fence,
+        )
+        .await
     }
 
     async fn get_signal_group(&self, group_id: Uuid) -> Result<Option<SignalGroup>> {
@@ -6752,35 +6806,7 @@ impl RepositoryTrait for Repository {
         // signal_id and the denormalized columns on signal_group_events provide the data.
         self.read_phase("list_signal_group_events", async |db| {
             let mut connection = db.bounded_read_connection().await?;
-            let rows = sqlx::query_as::<_, SignalGroupEventRow>(
-                r#"
-                SELECT sge.group_id, sge.event_id, sge.source_weight, sge.is_corroborating,
-                       CASE
-                           WHEN sge.is_corroborating THEN sge.corroborator_source
-                           ELSE e.source
-                       END AS source,
-                       CASE
-                           WHEN sge.is_corroborating THEN sge.corroborator_confidence
-                           ELSE e.confidence
-                       END AS confidence,
-                       CASE
-                           WHEN sge.is_corroborating THEN sge.corroborator_ingested_at
-                           ELSE e.ingested_at
-                       END AS ingested_at
-                FROM signal_group_events sge
-                LEFT JOIN events e ON e.event_id = sge.event_id
-                WHERE sge.group_id = $1
-                ORDER BY
-                    CASE
-                        WHEN sge.is_corroborating THEN sge.corroborator_ingested_at
-                        ELSE e.ingested_at
-                    END ASC NULLS LAST
-                "#,
-            )
-            .bind(group_id)
-            .fetch_all(&mut *connection)
-            .await?;
-            Ok(rows.into_iter().map(Into::into).collect())
+            Self::group_members(&mut connection, group_id).await
         })
         .await
     }

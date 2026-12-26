@@ -558,7 +558,10 @@ async fn ban_quota_and_correlation_calls_charge_the_lifecycle_budget() {
                     .count_active_detector_prefix_by_customer("owner")
                     .await
                     .map(drop),
-                "update_signal_group" => repo.update_signal_group(&group, None).await,
+                "update_signal_group" => {
+                    repo.update_signal_group(&group, crate::db::GroupRefresh::Members(0), None)
+                        .await
+                }
                 "get_signal_group" => repo.get_signal_group(group.group_id).await.map(drop),
                 "add_event_to_group" => repo
                     .add_event_to_group(group.group_id, Uuid::new_v4(), 1.0, None)

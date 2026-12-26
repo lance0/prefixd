@@ -1382,7 +1382,7 @@ async fn pause_of_another_pop_holds_only_shared_groups() {
     };
     let both = [gate(POP), gate("other-pop")];
     let refused = repo
-        .corroborate_signal_group(&group, &[1; 32], &both, false, None)
+        .corroborate_signal_group(&group, 0, &[1; 32], &both, false, None)
         .await;
     assert!(
         matches!(refused, Err(PrefixdError::AutomationPaused)),
@@ -1394,7 +1394,7 @@ async fn pause_of_another_pop_holds_only_shared_groups() {
         .unwrap()
         .unwrap();
     assert!(!stored.corroboration_met);
-    repo.corroborate_signal_group(&group, &[1; 32], &[gate(POP)], false, None)
+    repo.corroborate_signal_group(&group, 0, &[1; 32], &[gate(POP)], false, None)
         .await
         .unwrap();
     let stored = repo
@@ -1406,7 +1406,9 @@ async fn pause_of_another_pop_holds_only_shared_groups() {
     // A write based on an older read, such as the corroborator's fallback after
     // a refused gate, never clears it.
     group.corroboration_met = false;
-    repo.update_signal_group(&group, None).await.unwrap();
+    repo.update_signal_group(&group, crate::db::GroupRefresh::Members(0), None)
+        .await
+        .unwrap();
     let stored = repo
         .get_signal_group(group.group_id)
         .await

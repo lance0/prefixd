@@ -2330,7 +2330,7 @@ async fn recompute_group_once(state: &Arc<AppState>, group_id: Uuid) -> Result<(
     let has_primary = events.iter().any(|e| !e.is_corroborating);
 
     // Same snapshot and lock order as primary admission.
-    let (derived, earned) = {
+    let (derived, half_life, earned) = {
         let playbooks = state.playbooks.read().await;
         let correlation_config = state.correlation_config.read().await;
         let resolved_playbook = group
@@ -2361,6 +2361,7 @@ async fn recompute_group_once(state: &Arc<AppState>, group_id: Uuid) -> Result<(
         });
         (
             derived,
+            half_life,
             earned
                 .map(|book| crate::correlation::pass_fingerprint(&correlation_config, Some(book))),
         )
@@ -2390,7 +2391,7 @@ async fn recompute_group_once(state: &Arc<AppState>, group_id: Uuid) -> Result<(
             .collect();
         match state
             .repo
-            .corroborate_signal_group(&updated, &key, &gates, true, None)
+            .corroborate_signal_group(&updated, half_life, &key, &gates, true, None)
             .await
         {
             Ok(()) => {
@@ -2412,7 +2413,7 @@ async fn recompute_group_once(state: &Arc<AppState>, group_id: Uuid) -> Result<(
     }
     state
         .repo
-        .update_signal_group(&updated, None)
+        .update_signal_group(&updated, crate::db::GroupRefresh::Members(half_life), None)
         .await
         .map_err(AppError)?;
     Ok(())
