@@ -83,6 +83,8 @@ jobs:
           - speaker: rustbgpd
             scenario: blackhole
           - speaker: rustbgpd
+            scenario: rtbh-prefixd
+          - speaker: rustbgpd
             scenario: amplification
           - speaker: gobgp
             scenario: amplification
@@ -115,6 +117,7 @@ jobs:
 
       - name: Run FRR lab (${{ matrix.speaker }}/${{ matrix.scenario }})
         env:
+          RTBH_SKIP_TIMINGS: "1"
           CLAB: sudo containerlab
           PREFIXD_INTEROP_RECEIPTS: ${{ runner.temp }}/interop-receipts
         run: lab/interop/run-frr.sh "${{ matrix.speaker }}" "${{ matrix.scenario }}"
