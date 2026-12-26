@@ -516,8 +516,12 @@ pub async fn get_ip_history(
         })
         .collect();
 
-    let mitigation_responses: Vec<MitigationResponse> =
-        mitigations.iter().map(MitigationResponse::from).collect();
+    let visibility =
+        super::WithdrawalVisibility::load(&state, &principal, mitigations.iter()).await;
+    let mitigation_responses: Vec<MitigationResponse> = mitigations
+        .iter()
+        .map(|m| MitigationResponse::visible(m, &visibility))
+        .collect();
 
     Ok(Json(IpHistoryResponse {
         ip,
@@ -570,8 +574,6 @@ pub async fn generate_incident_report(
     if let Err(status) = require_auth(&principal) {
         return AppError(super::auth_status_error(status)).into_response();
     }
-
-    let include_operator_details = principal.has_role(crate::domain::OperatorRole::Operator);
 
     // Require exactly one of mitigation_id or ip
     let (ip, saved_owner) = match (query.mitigation_id, &query.ip) {
@@ -650,6 +652,9 @@ pub async fn generate_incident_report(
             Err(error) => return incident_report_internal(error),
         }
     };
+    let visibility =
+        super::WithdrawalVisibility::load(&state, &principal, mitigations.iter()).await;
+    let include_operator_details = visibility.operator;
     let mitigations_truncated = mitigations.len() == MITIGATION_LIMIT as usize
         && match state
             .repo
@@ -804,11 +809,8 @@ pub async fn generate_incident_report(
             timeline.push(TimelineEntry {
                 timestamp: withdrawn_at,
                 kind: "Mitigation".to_string(),
-                description: if include_operator_details {
-                    format!(
-                        "Mitigation `{}` {} — {}",
-                        m.mitigation_id, m.status, m.reason,
-                    )
+                description: if let Some(reason) = visibility.reason(m) {
+                    format!("Mitigation `{}` {} — {}", m.mitigation_id, m.status, reason,)
                 } else {
                     format!("Mitigation `{}` {}", m.mitigation_id, m.status)
                 },

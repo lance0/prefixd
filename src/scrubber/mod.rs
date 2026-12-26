@@ -89,6 +89,15 @@ impl DiversionStatus {
 }
 
 impl Diversion {
+    /// Only for response-owned copies. Manual requests always record the
+    /// requester with the reason; controller transitions have no requester.
+    pub(crate) fn redact_for_viewer(&mut self) {
+        self.actor.clear();
+        if self.withdrawal_actor.take().is_some() {
+            self.withdrawal_reason = None;
+        }
+    }
+
     /// Durable lifecycle only moves forward, and the first withdrawal reason
     /// and requester are immutable once recorded.
     pub fn may_replace(&self, saved: &Self) -> bool {
