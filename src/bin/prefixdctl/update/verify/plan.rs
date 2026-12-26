@@ -68,6 +68,9 @@ pub(super) struct Plan {
     pub(super) speaker_version: Option<[u32; 3]>,
     #[serde(skip)]
     pub(super) target_id: Option<uuid::Uuid>,
+    /// The registered speaker's backend, endpoint and namespace.
+    #[serde(skip)]
+    pub(super) bound_speaker: Option<[String; 3]>,
     #[serde(skip)]
     pub(super) database_owner: Option<String>,
     #[serde(skip)]

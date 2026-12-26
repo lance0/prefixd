@@ -78,8 +78,10 @@ SELECT json_build_object(
   ),
   'schema', (SELECT max(version) FROM public.schema_migrations),
   'bindings', (
-    SELECT coalesce(json_agg(json_build_array(pop, target_id)), '[]'::json)
-    FROM (SELECT pop, target_id FROM public.speaker_pop_bindings LIMIT 2) bindings
+    SELECT coalesce(json_agg(json_build_array(pop, target_id,
+      json_build_array(backend, endpoint, routing_namespace))), '[]'::json)
+    FROM (SELECT * FROM public.speaker_pop_bindings LIMIT 2) bindings
+    LEFT JOIN public.speaker_targets USING (target_id)
   ),
   'sessions', (
     SELECT coalesce(json_agg(json_build_object(
@@ -183,11 +185,15 @@ fn apply_extras(extras: &Value, plan: &mut Plan) {
     }
 }
 
-fn apply_bindings(bindings: &[(String, Uuid)], plan: &mut Plan) {
+/// POP, target ID, and the target's backend, endpoint and namespace.
+type Binding = (String, Uuid, [String; 3]);
+
+fn apply_bindings(bindings: &[Binding], plan: &mut Plan) {
     match bindings {
         [] => plan.refuse(NO_BINDING),
-        [(pop, target)] => {
+        [(pop, target, speaker)] => {
             plan.target_id = Some(*target);
+            plan.bound_speaker = Some(speaker.clone());
             plan.database_owner = Some(prefixd::domain::controller_owner(pop, *target));
         }
         _ => plan.refuse(MULTIPLE_BINDINGS),
@@ -429,9 +435,7 @@ pub(super) async fn inspect(deployment: &Deployment, plan: &mut Plan) {
 fn apply_state(object: &mut serde_json::Map<String, Value>, controller_ip: &str, plan: &mut Plan) {
     apply_extras(object.get("extras").unwrap_or(&Value::Null), plan);
     apply_schema(object.get("schema"), plan);
-    match serde_json::from_value::<Vec<(String, Uuid)>>(
-        object.remove("bindings").unwrap_or_default(),
-    ) {
+    match serde_json::from_value::<Vec<Binding>>(object.remove("bindings").unwrap_or_default()) {
         Ok(bindings) => apply_bindings(&bindings, plan),
         Err(_) => plan.unknown(BINDING_UNREADABLE),
     }
@@ -526,12 +530,17 @@ mod tests {
         );
     }
 
+    fn speaker() -> [String; 3] {
+        ["rustbgpd", "unix:///run/rustbgpd/grpc.sock", "GLOBAL"].map(str::to_owned)
+    }
+
     #[test]
     fn one_binding_sets_target_and_controller_owner() {
         let target = Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap();
         let mut plan = Plan::default();
-        apply_bindings(&[("fra1".into(), target)], &mut plan);
+        apply_bindings(&[("fra1".into(), target, speaker())], &mut plan);
         assert_eq!(plan.target_id, Some(target));
+        assert_eq!(plan.bound_speaker, Some(speaker()));
         assert_eq!(
             plan.database_owner.as_deref(),
             Some(prefixd::domain::controller_owner("fra1", target).as_str())
@@ -549,7 +558,10 @@ mod tests {
 
         let mut many = Plan::default();
         apply_bindings(
-            &[("fra1".into(), target), ("ams1".into(), target)],
+            &[
+                ("fra1".into(), target, speaker()),
+                ("ams1".into(), target, speaker()),
+            ],
             &mut many,
         );
         assert_eq!(refusals(&many), vec![MULTIPLE_BINDINGS]);

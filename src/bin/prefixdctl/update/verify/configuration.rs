@@ -38,6 +38,7 @@ const LEASE_UNKNOWN: &str = "The speaker lease state is unknown while leased rul
 const LEASE_INTENT_MISMATCH: &str = "The running controller reports no leased intent while active leased rules exist; reconcile the controller and speaker before upgrading.";
 const LEASE_TOO_SHORT: &str = "The lease is too short to hold the rules during the handover; set blackhole.lease_seconds to at least 10 and restart prefixd first.";
 const POP_MISMATCH: &str = "The running controller's POP differs from prefixd.yaml; check the API address and restore the matching configuration.";
+const SPEAKER_CHANGED: &str = "The speaker in prefixd.yaml is not the one registered in the database, and prefixd would refuse to start; restore the registered speaker before upgrading.";
 const POP_UNKNOWN: &str =
     "The controller did not report its POP; check health detail before upgrading.";
 const EXTRA_LEASE_INTENT: &str = "The controller reports leased intent but the database has no active leased rules; reconcile the controller and database before upgrading.";
@@ -76,6 +77,7 @@ pub(super) async fn inspect(deployment: &Deployment, plan: &mut Plan) {
             &settings.pop,
             settings.injection_lease_seconds().is_some(),
         );
+        evaluate_speaker(plan, &settings.bgp);
     } else {
         plan.unknown(CONFIG_FILES_UNREADABLE);
     }
@@ -232,6 +234,20 @@ fn evaluate_owner(plan: &mut Plan, pop: &str, lease_enabled: bool) {
     }
     if !lease_enabled && plan.running_owner.is_some() {
         plan.refuse(UNEXPECTED_LEASE);
+    }
+}
+
+/// The same comparison as at startup, before the running controller is stopped.
+fn evaluate_speaker(plan: &mut Plan, config: &prefixd::config::BgpConfig) {
+    let Ok(speaker) = prefixd::domain::SpeakerTarget::from_config(config) else {
+        return plan.unknown(TARGET_UNKNOWN);
+    };
+    if plan
+        .bound_speaker
+        .as_ref()
+        .is_some_and(|bound| *bound != [speaker.backend(), speaker.endpoint(), speaker.namespace()])
+    {
+        plan.refuse(SPEAKER_CHANGED);
     }
 }
 
@@ -576,6 +592,23 @@ mod tests {
             "{:?}",
             plan.refusals
         );
+    }
+
+    #[test]
+    fn a_speaker_changed_after_the_start_is_refused_without_its_address() {
+        let yaml = include_str!("../../../../../configs/prefixd.yaml");
+        let (mut settings, _) = prefixd::config::Settings::from_yaml(yaml).unwrap();
+        let speaker = prefixd::domain::SpeakerTarget::from_config(&settings.bgp).unwrap();
+        let bound = [speaker.backend(), speaker.endpoint(), speaker.namespace()];
+        let mut plan = Plan::default();
+        plan.bound_speaker = Some(bound.map(str::to_owned));
+        evaluate_speaker(&mut plan, &settings.bgp);
+        assert!(plan.refusals.is_empty() && plan.unverified.is_empty());
+        settings.bgp.mode = prefixd::config::BgpMode::Gobgp;
+        settings.bgp.gobgp_grpc = "192.0.2.77:50051".into();
+        evaluate_speaker(&mut plan, &settings.bgp);
+        assert_eq!(plan.refusals, [SPEAKER_CHANGED]);
+        assert!(!serde_json::to_string(&plan).unwrap().contains("192.0.2.77"));
     }
 
     #[test]
