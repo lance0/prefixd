@@ -10,21 +10,47 @@ without the controls. Both use the [pinned TLC launcher](../tlc.sh) and the same
 
 ## Helper and old controller as two senders
 
-The [helper model](Helper.tla) checks the lease rule of the guided upgrade:
-one old controller renewal and any number of helper renewals can reach the
-speaker in either order, with the helper's duration chosen each time.
-`Lease` is 20 seconds, the minimum `lease_seconds` for leased upgrades, and
-`Answer` is 5 seconds. The helper asks for durations at least `Lease` and
-keeps `Answer` seconds of room before `Latest`; it sends nothing once less
-than `Lease + Answer` remains. `Protected` forbids a helper renewal from
-lowering a fresh controller lease, `Floor` forbids a duration below `Lease`,
-and `LatestBound` forbids an end after `Latest`.
+The [helper model](Helper.tla) checks the lease rule of the guided upgrade.
+`Lease` is 20 seconds, the minimum `lease_seconds` for leased upgrades,
+`Answer` is 5 seconds, `Sample` is 2 seconds and `Read` is 5 seconds.
+Both runs use a 21-second upgrade window, longer than either initial lease.
+`Latest` is 21 plus `Lease`, so the watch cutoff is 16 seconds. Time runs to
+`Horizon + Answer` so a late delivery can still be observed.
 
-The seeded controls are `floor` (a 5-second renewal cuts a fresh
-20-second lease, violating `Protected`) and `cutoff` (a renewal starts too
-near `Latest`, violating `LatestBound`). Without them the check requires
-histories with both arrival orders (`NoOrderCH`, `NoOrderHC`), a duration
-above the floor (`NoLong`) and the cutoff (`NoCutoff`).
+The helper starts a read every `Sample` seconds. A read samples the lease
+at its start and answers after 0 to `Read` seconds; pending reads overlap.
+A reply dispatches one repair only when no write is outstanding, the helper
+is watching, the read started after the last repair reply (`fresh`) and the
+request would extend the sampled lease. The watch condition is
+`now + Lease + Answer < Latest`; a repair asks for
+`Latest - now - Answer` only if at least `Lease`, reserving time for delivery and
+reply. Delivery and reply stay within `Answer`, with the speaker counting
+from delivery; delivery updates the deadline, reply sets `fresh`. The
+controller renews at the start and at or just before the helper cutoff,
+at most twice, arriving immediately or up to `Answer` later, so a late
+renewal cuts near or after the cutoff and a second renewal lands there.
+Both delivery orders are reachable.
+
+`Floor` forbids a request below `Lease`; `NoShorten` forbids a helper
+delivery that lowers the deadline at all, including from a stale read;
+`LatestBound` forbids a helper delivery after `Latest`; and `Alive` requires
+the lease to live through `Latest - Lease`. Without mutations the check
+requires both delivery orders (`NoOrderCH`, `NoOrderHC`), a request above
+the floor together with time past the cutoff and a live lease
+(`NoLongCut`), and a second controller renewal arriving at or after the
+cutoff and cutting the lease (`NoLateSecond`).
+
+Changing `Lease` to 15 makes `Alive` fail; 20 passes. The 20-second minimum
+leaves room for the worst repair chain: 5 seconds for a repair reply, 2 to
+the next sample, 5 for the read answer and 5 for the next delivery.
+
+Each helper decision has its own control: `floor` (a request one second
+below `Lease`), `shorten` (dispatch without checking that the request
+extends the sampled lease), `fresh` (accept a read started before the last
+repair reply), `margin` (omit the `Answer` reserve) and `cutoff` (keep
+watching past the cutoff). The first two fail `Floor` and `NoShorten`;
+`fresh` fails `NoShorten`; `margin` fails `LatestBound`. `ReadCutoff`
+catches a late sample even if the duration floor prevents a late send.
 
 ## Which deadline counts?
 
@@ -143,7 +169,9 @@ Assumptions about other systems:
 
 Each switch changes one decision. TLC must exit with an invariant failure
 and name the requested invariant. The runner also requires a successor for
-each action across passing runs.
+each action across passing runs. Helper switches use four workers because
+their counterexamples are otherwise slower to reach; the result and named
+invariant are unchanged.
 
 | Change | Required failure |
 | --- | --- |
@@ -160,6 +188,11 @@ each action across passing runs.
 | Take a failed status read as plenty left | `Continuous` |
 | Keep the longer lease after ready, or do not wake the renewal at ready | `Normal` for each |
 | Accept another incarnation or renew an expired generation | `CurrentPair`, `NoRevival` |
+| Change the helper lease from 20 to 15 seconds | `Alive` |
+| Request one second below the helper floor, or dispatch without extending | `Floor`, `NoShorten` |
+| Let a read started before the last repair reply dispatch a repair | `NoShorten` |
+| Omit the helper's reply reserve | `LatestBound` |
+| Keep watching past the cutoff | `ReadCutoff` |
 
 Without mutations, TLC must also find a renewal, a read overlapping a write,
 a takeover with renewal, renewal by a former holder, survival through a short
@@ -194,7 +227,9 @@ expected failures. Distinct states per passing run; totals sum separate graphs.
 | Recipe wall time | 56 s | 40 s |
 
 That normal recipe included 12 guard switches, both documented limits and the
-witnesses. Both recipes reached all 28 actions.
+witnesses. Both recipes reached all 28 actions. The helper check runs after
+those cases. It requires all seven helper actions, the 15-second survival
+counterexample, and a separate counterexample for each of five decisions.
 
 With the batch case, 2026-12-23, OpenJDK 21.0.13.1 and the same TLC settings.
 The extension case now distinguishes a lost reply from an acknowledgement.
@@ -220,6 +255,9 @@ runs both keepers to the cutoff without further reads. The `handoff` case
 allows a slower takeover; `extension` allows a slower write and lost reply.
 The model does not combine every fault, model SQL locks, delayed adds or deletes,
 lease-duration changes, empty startup inventories, clock skew, confirmation
-probes, or RPC acceptance beyond the assumed budget. It does not establish
+probes, or RPC acceptance beyond the assumed budget. The helper model samples
+four delivery/reply splits within `Answer` and three controller send times
+(start, cutoff - 1, cutoff); intermediate delays lie between these bounds.
+It does not establish
 scheduler fairness, router enforcement or cleanup of unleased routes. The
 [ownership model](../rule-ownership/README.md) covers late route operations.

@@ -954,6 +954,20 @@ pub trait InjectionLeases: Send + Sync {
         generation: LeaseGeneration,
         lease_seconds: u32,
     ) -> Result<bool>;
+    /// One `RenewLease` attempt whose wire deadline is `deadline`, with no
+    /// retries. Backends that cannot bound a single attempt refuse this path:
+    /// it never falls back to their retrying `renew_lease`.
+    async fn renew_lease_once(
+        &self,
+        _owner: &str,
+        _generation: LeaseGeneration,
+        _lease_seconds: u32,
+        _deadline: Duration,
+    ) -> Result<bool> {
+        Err(PrefixdError::Internal(
+            "single-attempt injection lease renewal is unsupported".into(),
+        ))
+    }
 }
 
 /// What an add did to the speaker's local route at its key (rustbgpd
@@ -1476,5 +1490,52 @@ mod tests {
         assert_eq!(observed.sessions.len(), 1);
         assert_eq!(observed.sessions[0].name, "192.0.2.1");
         assert!(observed.families.is_empty());
+    }
+
+    #[tokio::test]
+    async fn single_attempt_lease_renewal_default_refuses_without_retrying() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        struct Legacy(AtomicUsize);
+
+        #[async_trait]
+        impl InjectionLeases for Legacy {
+            async fn incarnation(&self) -> Result<u64> {
+                Ok(0)
+            }
+
+            async fn observe_lease(&self, _owner: &str) -> Result<Option<LeaseObservation>> {
+                Ok(None)
+            }
+
+            async fn renew_lease(
+                &self,
+                _owner: &str,
+                _generation: LeaseGeneration,
+                _lease_seconds: u32,
+            ) -> Result<bool> {
+                self.0.fetch_add(1, SeqCst);
+                Ok(true)
+            }
+        }
+
+        let legacy = Legacy(AtomicUsize::new(0));
+        let error = legacy
+            .renew_lease_once(
+                "owner",
+                LeaseGeneration {
+                    incarnation: 1,
+                    sequence: 2,
+                },
+                60,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, PrefixdError::Internal(message) if message.contains("unsupported")),
+            "{error}"
+        );
+        assert_eq!(legacy.0.load(SeqCst), 0, "no retrying fallback");
     }
 }

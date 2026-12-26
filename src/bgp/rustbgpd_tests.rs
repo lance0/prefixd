@@ -2469,6 +2469,8 @@ struct UnicastFake {
     lease_listing: Arc<Mutex<Option<Vec<pb::InjectionLeaseEntry>>>>,
     deletes_seen: Arc<Mutex<Vec<pb::DeletePathRequest>>>,
     renewals: Arc<Mutex<Vec<pb::RenewLeaseRequest>>>,
+    renew_attempts: Arc<AtomicUsize>,
+    renew_deadlines: Arc<Mutex<Vec<Option<String>>>>,
     /// Every `ListReceivedRoutes` request received.
     listed: Arc<Mutex<Vec<pb::ListRoutesRequest>>>,
     /// Report the requested family as releasing on every page, and end each
@@ -2596,6 +2598,14 @@ impl pb::injection_service_server::InjectionService for UnicastFake {
         &self,
         request: Request<pb::RenewLeaseRequest>,
     ) -> std::result::Result<Response<pb::RenewLeaseResponse>, Status> {
+        self.renew_attempts.fetch_add(1, SeqCst);
+        self.renew_deadlines.lock().unwrap().push(
+            request
+                .metadata()
+                .get("grpc-timeout")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+        );
         auth(&request)?;
         if let Some(status) = self.refusal.lock().unwrap().clone() {
             return Err(status);
@@ -3609,6 +3619,62 @@ async fn failed_lease_rpcs_never_imply_absence_or_fall_back_to_add_path() {
         speaker.observe_lease(LEASE_OWNER).await,
         Err(PrefixdError::LeaseReadTimeout)
     ));
+    server.abort();
+}
+
+#[tokio::test]
+async fn helper_lease_renewal_is_one_attempt_with_a_five_second_wire_deadline() {
+    let (speaker, fake, server) = unicast_speaker().await;
+    let window = Duration::from_secs(5);
+    assert!(
+        speaker
+            .renew_lease_once(LEASE_OWNER, live(), 60, window)
+            .await
+            .unwrap()
+    );
+    assert_eq!(fake.renew_attempts.load(SeqCst), 1);
+    assert_eq!(
+        *fake.renew_deadlines.lock().unwrap(),
+        vec![Some("5000000u".to_owned())]
+    );
+    assert_eq!(fake.renewals.lock().unwrap().len(), 1);
+
+    // FAILED_PRECONDITION still means only "that generation is not live".
+    fake.mode.store(PRECONDITION, SeqCst);
+    assert!(
+        !speaker
+            .renew_lease_once(LEASE_OWNER, live(), 60, window)
+            .await
+            .unwrap()
+    );
+    fake.mode.store(0, SeqCst);
+
+    // A transient failure costs the helper one attempt, never a retry.
+    *fake.refusal.lock().unwrap() = Some(Status::unavailable("restarting"));
+    fake.renew_attempts.store(0, SeqCst);
+    fake.renew_deadlines.lock().unwrap().clear();
+    assert!(
+        speaker
+            .renew_lease_once(LEASE_OWNER, live(), 60, window)
+            .await
+            .is_err()
+    );
+    assert_eq!(fake.renew_attempts.load(SeqCst), 1);
+
+    // The controller's durable renewal still retries three times with its
+    // unchanged 30 s attempt deadline.
+    let before = fake.renew_attempts.load(SeqCst);
+    assert!(speaker.renew_lease(LEASE_OWNER, live(), 60).await.is_err());
+    assert_eq!(fake.renew_attempts.load(SeqCst) - before, 3);
+    assert_eq!(
+        *fake.renew_deadlines.lock().unwrap(),
+        vec![
+            Some("5000000u".to_owned()),
+            Some("30000000u".to_owned()),
+            Some("30000000u".to_owned()),
+            Some("30000000u".to_owned()),
+        ]
+    );
     server.abort();
 }
 

@@ -1,19 +1,19 @@
-//! The caller persists the wall-clock limit. Anchor it to monotonic time once;
-//! a backwards wall-clock adjustment must not buy another hold.
-use super::{MIN_LEASE, Result};
+//! Only a confirmed renewal of the observed generation establishes a hold.
+use super::{
+    Fence, MAX_LEASE, MIN_LEASE, Result,
+    clock::{Deadline, EXPIRED},
+};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use prefixd::bgp::{InjectionLeases, LeaseGeneration, LeaseObservation};
 use serde::Deserialize;
 use std::time::Duration;
-use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
+use uuid::Uuid;
 
 pub(super) const SAMPLE: Duration = Duration::from_secs(2);
 pub(super) const READ: Duration = Duration::from_secs(5);
 const REPAIR: Duration = Duration::from_secs(5);
-const MAX_LEASE: u32 = 3600;
 const UNKNOWN: &str = "lease unavailable or generation changed";
-const EXPIRED: &str = "upgrade hold window expired";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,8 +21,8 @@ pub(super) struct Lease {
     pub seconds: u32,
     incarnation: u64,
     sequence: u64,
-    #[serde(default)]
-    latest_ms: u64,
+    boot_id: Option<Uuid>,
+    latest_boot_ms: Option<u64>,
 }
 
 impl Lease {
@@ -33,19 +33,13 @@ impl Lease {
         }
     }
 
-    pub fn limit(&self, now_ms: u64, now: Instant) -> Result<Instant> {
-        let left = self.latest_ms.checked_sub(now_ms).ok_or(EXPIRED)?;
-        if left == 0 || left > latest_ms(0, self.seconds)? {
-            return Err(EXPIRED);
-        }
-        Ok(now + Duration::from_millis(left))
+    pub fn limit(&self) -> Result<Deadline> {
+        Deadline::hold(
+            self.boot_id.ok_or(EXPIRED)?,
+            self.latest_boot_ms.ok_or(EXPIRED)?,
+            self.seconds,
+        )
     }
-}
-
-pub(super) fn latest_ms(stop_ms: u64, seconds: u32) -> Result<u64> {
-    stop_ms
-        .checked_add((240 + u64::from(seconds)) * 1000)
-        .ok_or(EXPIRED)
 }
 
 pub(super) fn budget(copy_ms: u64, migration_ms: u64, seconds: Option<u32>) -> Result<Duration> {
@@ -53,10 +47,10 @@ pub(super) fn budget(copy_ms: u64, migration_ms: u64, seconds: Option<u32>) -> R
     let migration = Duration::from_millis(migration_ms.max(5000)) * 3;
     if let Some(seconds) = seconds {
         if !(MIN_LEASE..=MAX_LEASE).contains(&seconds) {
-            return Err("leased upgrades require a lease of 20 to 3600 seconds");
+            return Err("leased upgrades require a lease of 20 to 3360 seconds");
         }
         let total = copy + migration + Duration::from_secs(160 + u64::from(seconds));
-        if total > Duration::from_millis(latest_ms(0, seconds)?) {
+        if total > Duration::from_secs(240 + u64::from(seconds)) {
             return Err("copy and migration exceed the lease budget");
         }
     }
@@ -70,11 +64,8 @@ fn enough(seconds: u32, remaining_ms: u32, age: Duration) -> bool {
 }
 
 fn renewal(seconds: u32, left: Duration, remaining_ms: u32) -> Option<u32> {
-    let duration = left
-        .checked_sub(REPAIR)?
-        .as_secs()
-        .min(u64::from(MAX_LEASE)) as u32;
-    (duration >= seconds.max(5) && duration * 1000 > remaining_ms).then_some(duration)
+    let duration = u32::try_from(left.checked_sub(REPAIR)?.as_secs()).ok()?;
+    (duration >= seconds && duration <= 3600 && duration * 1000 > remaining_ms).then_some(duration)
 }
 
 pub(super) struct Keeper<'a> {
@@ -109,52 +100,43 @@ impl Keeper<'_> {
         .map_err(|_| "less than half a lease remains")?
     }
 
-    async fn repair(
-        &self,
-        sample: LeaseObservation,
-        limit: Instant,
-        stop: &watch::Receiver<bool>,
-    ) -> Result<()> {
-        let Some(duration) = renewal(
-            self.lease.seconds,
-            limit.saturating_duration_since(Instant::now()),
-            sample.remaining_ms,
-        ) else {
-            return Ok(());
-        };
-        if *stop.borrow() {
-            return Ok(());
+    async fn renew(&self, duration: u32) -> Result<()> {
+        match timeout(
+            REPAIR,
+            self.speaker
+                .renew_lease_once(self.owner, self.lease.generation(), duration, REPAIR),
+        )
+        .await
+        {
+            Ok(Ok(true)) => Ok(()),
+            _ => Err("lease renewal failed or unconfirmed"),
         }
-        if !matches!(
-            timeout(
-                REPAIR,
-                self.speaker
-                    .renew_lease(self.owner, sample.generation, duration)
-            )
-            .await,
-            Ok(Ok(true))
-        ) {
-            return Err("lease renewal failed or unconfirmed");
-        }
-        Ok(())
     }
 
-    pub async fn first(&self, limit: Instant, stop: &watch::Receiver<bool>) -> Result<()> {
+    pub async fn first(
+        &self,
+        limit: Deadline,
+        authorize: impl Future<Output = Result<()>>,
+    ) -> Result<()> {
         let sample = self.sample().await?;
-        if *stop.borrow() {
-            return Err("caller closed");
-        }
-        if limit.saturating_duration_since(Instant::now()) < self.window() {
+        authorize.await?;
+        // Admission and duration must use the same instant. After admission
+        // the only reason not to write is an already-long-enough lease.
+        let left = limit.left()?;
+        if left < self.window() {
             return Err(EXPIRED);
         }
-        self.repair(sample, limit, stop).await
+        if let Some(duration) = renewal(self.lease.seconds, left, sample.remaining_ms) {
+            self.renew(duration).await?;
+        }
+        Ok(())
     }
 
     fn window(&self) -> Duration {
         Duration::from_secs(self.lease.seconds.into()) + REPAIR
     }
 
-    pub async fn watch(&self, limit: Instant, stop: &watch::Receiver<bool>) -> Result<()> {
+    pub async fn watch(&self, limit: Deadline, fence: Option<&Fence>) -> Result<()> {
         let mut ticks = interval(SAMPLE);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut reads = FuturesUnordered::new();
@@ -169,15 +151,26 @@ impl Keeper<'_> {
                     result?;
                     fresh = Instant::now();
                 }
-                _ = tokio::time::sleep_until(limit - self.window()), if writes.is_empty() => return Ok(()),
+                _ = tokio::time::sleep(limit.left()?.saturating_sub(self.window())), if writes.is_empty() => return Ok(()),
                 _ = ticks.tick() => {
                     reads.push(async { (Instant::now(), self.sample().await) });
                 }
                 Some((started, result)) = reads.next(), if !reads.is_empty() => {
-                    if *stop.borrow() { return Ok(()); }
                     let sample = result?;
-                    if started >= fresh && writes.is_empty() && renewal(self.lease.seconds, limit.saturating_duration_since(Instant::now()), sample.remaining_ms).is_some() {
-                        writes.push(self.repair(sample, limit, stop));
+                    if started < fresh || !writes.is_empty() { continue; }
+                    if renewal(self.lease.seconds, limit.left()?, sample.remaining_ms).is_some() {
+                        writes.push(async move {
+                            if let Some(fence) = fence {
+                                // Charge the ownership check to this read, not
+                                // to an extra round trip outside the lease budget.
+                                tokio::time::timeout_at(started + READ, fence.confirm()).await
+                                    .map_err(|_| super::LOST_FENCE)??;
+                            }
+                            if let Some(duration) = renewal(self.lease.seconds, limit.left()?, sample.remaining_ms) {
+                                self.renew(duration).await?;
+                            }
+                            Ok::<_, &'static str>(())
+                        });
                     }
                 }
             }
@@ -194,15 +187,15 @@ mod tests {
     #[test]
     fn budget_includes_stop_graces_floor_and_last_lease() {
         assert_eq!(budget(1, 0, Some(20)), Ok(D::from_secs(10)));
-        for seconds in [20, 60, 3600] {
+        for seconds in [20, 60, 300, 3360] {
             assert_eq!(budget(10_000, 20_000, Some(seconds)), Ok(D::from_secs(20)));
             assert!(budget(10_001, 20_000, Some(seconds)).is_err());
             assert!(budget(32_501, 0, Some(seconds)).is_err());
         }
         assert!(budget(u64::MAX, u64::MAX, None).is_ok());
         assert!(budget(0, 0, Some(19)).is_err());
-        assert_eq!(latest_ms(1234, 60), Ok(301234));
-        assert!(latest_ms(u64::MAX, 60).is_err());
+        assert!(budget(0, 0, Some(3361)).is_err());
+        assert!(budget(0, 0, Some(3600)).is_err());
     }
 
     #[test]
@@ -213,7 +206,8 @@ mod tests {
         assert_eq!(renewal(60, D::from_secs(10), 1), None);
         assert_eq!(renewal(60, D::from_secs(65), 60_000), None);
         assert_eq!(renewal(60, D::from_millis(65_999), 59_999), Some(60));
-        assert_eq!(renewal(60, D::from_secs(3800), 1), Some(3600));
+        assert_eq!(renewal(3360, D::from_secs(3600), 1), Some(3595));
+        assert_eq!(renewal(60, D::from_secs(3800), 1), None);
         assert_eq!(renewal(60, D::from_secs(300), 300_000), None);
     }
 
@@ -239,6 +233,17 @@ mod tests {
                 remaining_ms,
             }))
         }
+        async fn renew_lease_once(
+            &self,
+            owner: &str,
+            generation: LeaseGeneration,
+            seconds: u32,
+            deadline: D,
+        ) -> prefixd::error::Result<bool> {
+            assert_eq!(deadline, D::from_secs(5));
+            self.renew_lease(owner, generation, seconds).await
+        }
+
         async fn renew_lease(
             &self,
             _: &str,
@@ -259,7 +264,8 @@ mod tests {
             seconds: 20,
             incarnation: 1,
             sequence: 2,
-            latest_ms: 0,
+            boot_id: None,
+            latest_boot_ms: None,
         };
         let keeper = Keeper {
             speaker: &speaker,
@@ -319,6 +325,17 @@ mod tests {
             }))
         }
 
+        async fn renew_lease_once(
+            &self,
+            owner: &str,
+            generation: LeaseGeneration,
+            seconds: u32,
+            deadline: D,
+        ) -> prefixd::error::Result<bool> {
+            assert_eq!(deadline, D::from_secs(5));
+            self.renew_lease(owner, generation, seconds).await
+        }
+
         async fn renew_lease(
             &self,
             _: &str,
@@ -355,7 +372,8 @@ mod tests {
                 seconds,
                 incarnation: 1,
                 sequence: 2,
-                latest_ms: 0,
+                boot_id: None,
+                latest_boot_ms: None,
             };
             let keeper = Keeper {
                 speaker: &speaker,
@@ -363,8 +381,11 @@ mod tests {
                 lease: &lease,
             };
             let limit = start + D::from_secs(240 + u64::from(seconds));
-            let (_, stop) = watch::channel(false);
-            let result = timeout(REPAIR + SAMPLE + READ + REPAIR, keeper.watch(limit, &stop)).await;
+            let result = timeout(
+                REPAIR + SAMPLE + READ + REPAIR,
+                keeper.watch(Deadline::Local(limit), None),
+            )
+            .await;
             let end = *speaker.end.lock().unwrap();
             if seconds == 15 {
                 assert!(matches!(
@@ -388,29 +409,41 @@ mod tests {
             seconds: 60,
             incarnation: 1,
             sequence: 2,
-            latest_ms: 300_000,
+            boot_id: None,
+            latest_boot_ms: None,
         };
         let keeper = Keeper {
             speaker: &speaker,
             owner: "pop",
             lease: &lease,
         };
-        let (_, stop) = watch::channel(false);
+        let authorize = async { Ok(()) };
+        let near = Deadline::Local(start + D::from_secs(65));
+        let result = keeper
+            .first(near, async {
+                tokio::time::advance(D::from_millis(1)).await;
+                Ok(())
+            })
+            .await;
+        assert_eq!(result, Err(EXPIRED));
+        let limit = start + D::from_secs(300);
+        assert_eq!(
+            keeper
+                .first(Deadline::Local(limit), async { Err("caller closed") })
+                .await,
+            Err("caller closed")
+        );
+        assert_eq!(*speaker.0.lock().unwrap(), start + D::from_secs(1));
         let sample = keeper.sample().await.unwrap();
         speaker.renew_lease("pop", GENERATION, 60).await.unwrap();
+        assert_eq!(renewal(60, D::from_secs(10), sample.remaining_ms), None);
         keeper
-            .repair(sample, start + D::from_secs(10), &stop)
+            .first(Deadline::Local(limit), authorize)
             .await
             .unwrap();
-        assert_eq!(*speaker.0.lock().unwrap(), start + D::from_secs(60));
-        speaker.renew_lease("pop", GENERATION, 5).await.unwrap();
-        assert_eq!(*speaker.0.lock().unwrap(), start + D::from_secs(5));
-        let limit = lease.limit(0, start).unwrap();
-        keeper.first(limit, &stop).await.unwrap();
-        assert_eq!(*speaker.0.lock().unwrap(), limit - REPAIR);
-        tokio::time::advance(D::from_secs(100)).await;
-        assert_eq!(lease.limit(100_000, Instant::now()).unwrap(), limit);
-        let watcher = keeper.watch(limit, &stop);
+        assert!(*speaker.0.lock().unwrap() <= limit - REPAIR);
+        tokio::time::advance(D::from_millis(99_999)).await;
+        let watcher = keeper.watch(Deadline::Local(limit), None);
         tokio::pin!(watcher);
         tokio::select! {
             _ = &mut watcher => panic!("early exit"),
@@ -421,7 +454,8 @@ mod tests {
             _ = &mut watcher => panic!("early exit"),
             _ = tokio::time::sleep(SAMPLE) => {}
         }
-        assert_eq!(*speaker.0.lock().unwrap(), limit - REPAIR);
+        let end = *speaker.0.lock().unwrap();
+        assert!(end <= limit - REPAIR && end > limit - REPAIR - D::from_secs(1));
         watcher.await.unwrap();
         assert_eq!(Instant::now(), limit - D::from_secs(65));
     }

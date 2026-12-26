@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live proof for `prefixdctl upgrade-helper hold` and `prepare`.
+"""Live proof for `prefixdctl upgrade-helper hold`, `watch` and `prepare`.
 
 Isolated Docker containers: rustbgpd 0.90.2 and PostgreSQL 16 and 18, with real
 small tmpfs volumes for the pre-copy and during-copy full-disk cases.  Only
@@ -42,6 +42,16 @@ GIB = 1024 * 1024 * 1024
 def require(condition, message):
     if not condition:
         raise AssertionError(message)
+
+
+def boot_ms():
+    return int(float(Path("/proc/uptime").read_text().split()[0]) * 1000)
+
+
+def boot_id():
+    value = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    require(value, "empty kernel boot_id")
+    return value
 
 
 def copy_name(binary):
@@ -173,6 +183,14 @@ class Helper:
         require(not self.stdin_closed and self.proc.stdin is not None, "stdin closed")
         try:
             self.proc.stdin.write(line + "\n")
+            self.proc.stdin.flush()
+        except BrokenPipeError:
+            pass
+
+    def send_lines(self, *lines):
+        require(not self.stdin_closed and self.proc.stdin is not None, "stdin closed")
+        try:
+            self.proc.stdin.write("\n".join(lines) + "\n")
             self.proc.stdin.flush()
         except BrokenPipeError:
             pass
@@ -398,10 +416,9 @@ validation = "off"
         return self.add_lease(owner, seconds)
 
     def deadline_ms(self, owner):
-        started_ms = int(time.time() * 1000)
         entry = self.lease(owner)
         require(entry, "speaker has no lease for owner")
-        return started_ms + entry["remaining_ms"], entry
+        return boot_ms() + entry["remaining_ms"], entry
 
     def pause(self):
         docker("pause", self.name, timeout=20)
@@ -560,6 +577,28 @@ class Postgres:
     def database_exists(self, name):
         return self.psql(f"SELECT count(*) FROM pg_database WHERE datname='{name}';", db="postgres")
 
+    def database_oid(self, name):
+        return self.psql(f"SELECT oid FROM pg_database WHERE datname='{name}';", db="postgres")
+
+    def create_copy(self):
+        self.psql(
+            f'CREATE DATABASE "{self.ctx.target_name}" TEMPLATE prefixd;',
+            db="postgres",
+            timeout=60,
+        )
+
+    def terminate_helper(self):
+        pids = self.psql(
+            "SELECT coalesce(string_agg(pid::text, ','), '') FROM pg_stat_activity "
+            "WHERE datname='prefixd' AND usename='prefixd' AND pid<>pg_backend_pid() "
+            "AND backend_type='client backend' AND application_name NOT LIKE 'uh-%';",
+            db="postgres",
+        )
+        require(pids, "helper database session not found")
+        return self.psql(
+            f"SELECT pg_terminate_backend(unnest(ARRAY[{pids}]::int[]));", db="postgres"
+        )
+
     def cleanup(self):
         docker("rm", "-fv", self.name, timeout=30, check=False)
         self.ctx.unregister_container(self.name)
@@ -624,15 +663,15 @@ class FenceHolder:
 class CopyFault:
     """Drop one reply on the disposable PostgreSQL loopback connection.
 
-    The second connection is the helper's independent read-back. Keep the
-    original backend open in the unknown case, even though the client saw EOF.
+    Only the first session creates the copy. Let fence probes and catalog
+    read-back run independently, even while the first reply is withheld.
     """
 
     def __init__(self, pg, fault):
         self.port = pg.port
         self.fault = fault
         self.listener = socket.create_server(("127.0.0.1", 0))
-        self.listener.settimeout(25)
+        self.listener.settimeout(0.5)
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
 
@@ -672,21 +711,32 @@ class CopyFault:
                         tail = data[-16:]
                     client.sendall(data)
 
+    def connection(self, client, fault):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=20) as server:
+            with client, contextlib.suppress(ConnectionError):
+                self.relay(client, server, fault)
+            if fault == "unknown":
+                # Client saw EOF but the original backend is still present.
+                self.done.wait(25)
+
     def run(self):
+        connections = []
         try:
-            with socket.create_connection(("127.0.0.1", self.port), timeout=20) as first:
-                with self.listener.accept()[0] as client:
-                    self.relay(client, first, self.fault)
-                if self.fault != "unknown":
-                    first.close()
-                with (
-                    self.listener.accept()[0] as client,
-                    socket.create_connection(("127.0.0.1", self.port), timeout=15) as second,
-                ):
-                    self.relay(client, second)
+            while not self.done.is_set():
+                try:
+                    client, _ = self.listener.accept()
+                except TimeoutError:
+                    continue
+                fault = None if connections else self.fault
+                thread = threading.Thread(target=self.connection, args=(client, fault), daemon=True)
+                connections.append(thread)
+                thread.start()
         except OSError:
             if not self.done.is_set():
                 raise
+        finally:
+            for thread in connections:
+                thread.join(timeout=2)
 
 
 class ExtraSession:
@@ -832,12 +882,14 @@ observability:
         lease_seconds,
         generation,
         latest_offset_ms=None,
+        latest_boot_ms=None,
         lease_none=False,
         owner_for_request=None,
         generation_for_request=None,
-        latest_ms=None,
+        boot_id_for_request=None,
         pop=POP,
         port=None,
+        command="hold",
     ):
         self.write_config(lease_seconds=lease_seconds, pop=pop)
         env = self.env(pg)
@@ -845,14 +897,14 @@ observability:
             env["DATABASE_URL"] = (
                 f"postgres://prefixd:{pg.password}@127.0.0.1:{port}/prefixd?sslmode=disable"
             )
-        helper = self.helper(env)
-        if latest_ms is None:
-            offset = (
-                latest_offset_ms
-                if latest_offset_ms is not None
-                else (230_000 if lease_seconds <= 20 else 280_000)
-            )
-            latest_ms = int(time.time() * 1000) + offset
+        helper = self.helper(env, command)
+        offset = (
+            latest_offset_ms
+            if latest_offset_ms is not None
+            else (230_000 if lease_seconds <= 20 else 280_000)
+        )
+        if latest_boot_ms is None:
+            latest_boot_ms = boot_ms() + offset
         lease = None
         if not lease_none:
             gen = generation_for_request or generation
@@ -860,7 +912,8 @@ observability:
                 "seconds": lease_seconds,
                 "incarnation": int(gen["incarnation"]),
                 "sequence": int(gen["sequence"]),
-                "latest_ms": int(latest_ms),
+                "latest_boot_ms": int(latest_boot_ms),
+                "boot_id": boot_id_for_request or boot_id(),
             }
         request = {
             "owner": owner_for_request or owner,
@@ -869,7 +922,7 @@ observability:
             "migration_ms": 5000,
         }
         helper.send(json.dumps(request))
-        return helper, int(latest_ms)
+        return helper, int(latest_boot_ms)
 
     def cleanup_test(self):
         for item in reversed(self.active):
@@ -947,7 +1000,6 @@ def run_tests(ctx):
                 "seconds": 20,
                 "incarnation": gen["incarnation"],
                 "sequence": gen["sequence"],
-                "latest_ms": int(time.time() * 1000) + 230_000,
             },
             "copy_ms": 5000,
             "migration_ms": 5000,
@@ -976,7 +1028,8 @@ def run_tests(ctx):
                         "seconds": 20,
                         "incarnation": gen["incarnation"],
                         "sequence": gen["sequence"],
-                        "latest_ms": int(time.time() * 1000) + 230_000,
+                        "latest_boot_ms": boot_ms() + 230_000,
+                        "boot_id": boot_id(),
                     },
                     "copy_ms": 5000,
                     "migration_ms": 5000,
@@ -1006,7 +1059,8 @@ def run_tests(ctx):
                         "seconds": 20,
                         "incarnation": gen["incarnation"],
                         "sequence": gen["sequence"],
-                        "latest_ms": int(time.time() * 1000) + (240 + 20 + 20) * 1000,
+                        "latest_boot_ms": boot_ms() + (240 + 20 + 20) * 1000,
+                        "boot_id": boot_id(),
                     },
                     "copy_ms": 5000,
                     "migration_ms": 5000,
@@ -1021,9 +1075,24 @@ def run_tests(ctx):
         )
         require("waiting" not in helper.out, "expired window reached waiting")
 
+    def test_first_line_timeout():
+        ctx.write_config(lease_seconds=20)
+        env = os.environ.copy()
+        env["PREFIXD_CONFIG_DIR"] = str(ctx.config_dir)
+        env["DATABASE_URL"] = "postgres://prefixd:unwanted@127.0.0.1:1/prefixd"
+        started = time.monotonic()
+        helper = ctx.helper(env)
+        code = helper.expect_exit(9)
+        elapsed = time.monotonic() - started
+        require(code == 1, f"first-line timeout exit {code}")
+        require(4.2 <= elapsed <= 8.0, f"first-line timeout took {elapsed:.2f}s")
+        require(not helper.out, f"first-line timeout printed stdout: {helper.out}")
+        require(helper.stderr_text().strip(), "first-line timeout printed no error")
+
     run("prepare_speaker_only", test_prepare_speaker_only)
     run("dry_run_config_refused", test_dry_run_config_refused)
     run("latest_over_budget_refused", test_latest_over_budget_refused)
+    run("hold_first_line_timeout", test_first_line_timeout)
 
     def major_tests(pg):
         def test_happy_release_ready():
@@ -1440,7 +1509,9 @@ def run_tests(ctx):
             required = helper.expect_space()
             session = ExtraSession(ctx, pg)
             try:
-                helper.send(f"space {required}")
+                # Opening the competing session can grow the catalog. Test
+                # CREATE's busy refusal, not the independent size recheck.
+                helper.send(f"space {required + 1024 * 1024}")
                 code = helper.expect_exit(20)
             finally:
                 session.close()
@@ -1580,7 +1651,588 @@ def run_tests(ctx):
             require(pg.database_exists(target) == "0", "copy with extra rights")
             assert_fence_free(pg, owner)
 
-        return [
+        def test_eof_after_request():
+            pg.reset(leased=1)
+            gen = ctx.rust.reset_lease(owner, 60)
+            helper, _ = ctx.start(pg, owner, 20, gen)
+            helper.close_stdin()
+            code = helper.expect_exit(10)
+            require(code == 1, f"EOF after request exit {code}: {helper.stderr_text()}")
+            require(helper.stderr_text().strip(), "EOF after request printed no error")
+            require("copied" not in helper.out, "EOF after request copied")
+            require(pg.database_exists(target) == "0", "copy after early EOF")
+            assert_fence_free(pg, owner)
+
+        def test_ready_before_copy_and_eof():
+            for action in ("ready", "eof"):
+                pg.reset(leased=1)
+                gen = ctx.rust.reset_lease(owner, 60)
+                helper, _ = ctx.start(pg, owner, 20, gen)
+                helper.expect("waiting", exact=True)
+                helper.expect("fenced", exact=True)
+                helper.expect_space()
+                if action == "ready":
+                    helper.send("ready")
+                else:
+                    helper.close_stdin()
+                code = helper.expect_exit(10)
+                require(code == 1, f"{action} before copy exit {code}: {helper.stderr_text()}")
+                require(helper.stderr_text().strip(), f"{action} before copy printed no error")
+                require(
+                    not any(line in ("copied", "released") for line in helper.out),
+                    f"{action} before copy succeeded: {helper.out}",
+                )
+                require(pg.database_exists(target) == "0", f"copy after {action} before copy")
+                assert_fence_free(pg, owner)
+                require(
+                    ctx.rust.lease(owner)["generation"] == gen,
+                    f"{action} before copy changed generation",
+                )
+                ctx.cleanup_test()
+
+        def test_pipelined_before_copy():
+            # Pipelined space/release/ready must fail before copied, in both orders.
+            for mode in ("immediate", "at_prompt"):
+                pg.reset(leased=1)
+                gen = ctx.rust.reset_lease(owner, 60)
+                helper, _ = ctx.start(pg, owner, 20, gen)
+                if mode == "at_prompt":
+                    helper.expect("waiting", exact=True)
+                    helper.expect("fenced", exact=True)
+                    space = helper.expect_space()
+                    helper.send_lines(f"space {space}", "release", "ready")
+                else:
+                    helper.send_lines("space 1000000000000", "release", "ready")
+                code = helper.expect_exit(10)
+                require(
+                    code == 1,
+                    f"pipelined {mode} exit {code}: out={helper.out} err={helper.stderr_text()}",
+                )
+                require(helper.stderr_text().strip(), f"pipelined {mode} printed no error")
+                require("copied" not in helper.out, f"pipelined {mode} copied: {helper.out}")
+                require("released" not in helper.out, f"pipelined {mode} released: {helper.out}")
+                assert_fence_free(pg, owner)
+                ctx.cleanup_test()
+
+        def test_release_then_ready_and_eof():
+            for tail in ("ready", "eof"):
+                pg.reset(leased=1)
+                gen = ctx.rust.reset_lease(owner, 60)
+                helper, _ = ctx.start(pg, owner, 20, gen)
+                helper.expect("waiting", exact=True)
+                helper.expect("fenced", exact=True)
+                required = helper.expect_space()
+                helper.send(f"space {required}")
+                helper.expect("copied", exact=True)
+                assert_copy_complete(pg)
+                if tail == "ready":
+                    helper.send_lines("release", "ready")
+                else:
+                    helper.send_lines("release")
+                    helper.close_stdin()
+                helper.expect("released", exact=True)
+                code = helper.expect_exit(10)
+                require(code == 0, f"release+{tail} exit {code}: {helper.stderr_text()}")
+                require(helper.out.count("released") == 1, f"release+{tail} out: {helper.out}")
+                assert_fence_free(pg, owner)
+                assert_copy_complete(pg)
+                assert_no_secret(helper, pg)
+                ctx.cleanup_test()
+
+        def test_fence_lost_before_release():
+            pg.reset(leased=1)
+            gen = ctx.rust.reset_lease(owner, 60)
+            helper, _ = ctx.start(pg, owner, 20, gen)
+            helper.expect("waiting", exact=True)
+            helper.expect("fenced", exact=True)
+            required = helper.expect_space()
+            helper.send(f"space {required}")
+            helper.expect("copied", exact=True)
+            assert_copy_complete(pg)
+            pg.terminate_helper()
+            assert_fence_free(pg, owner, timeout=5)
+            helper.send("release")
+            code = helper.expect_exit(10)
+            require(code == 1, f"lost fence release exit {code}: {helper.stderr_text()}")
+            stderr = helper.stderr_text().lower()
+            require(
+                "recover" in stderr or "lost" in stderr or "connection" in stderr,
+                f"lost fence release stderr: {helper.stderr_text()}",
+            )
+            require("released" not in helper.out, f"lost fence released: {helper.out}")
+            assert_fence_free(pg, owner)
+            assert_copy_complete(pg)
+
+        def test_stray_after_released():
+            pg.reset(leased=1)
+            gen = ctx.rust.reset_lease(owner, 60)
+            helper, _ = ctx.start(pg, owner, 20, gen)
+            helper.expect("waiting", exact=True)
+            helper.expect("fenced", exact=True)
+            required = helper.expect_space()
+            helper.send(f"space {required}")
+            helper.expect("copied", exact=True)
+            helper.send("release")
+            helper.expect("released", exact=True)
+            helper.send_lines("bogus", "extra", "more", "lines", "ready")
+            helper.close_stdin()
+            code = helper.expect_exit(5)
+            require(code == 1, f"stray after released exit {code}: {helper.stderr_text()}")
+            require(helper.stderr_text().strip(), "stray after released printed no error")
+            require("released" in helper.out, f"stray out: {helper.out}")
+            assert_fence_free(pg, owner)
+
+        def test_fence_lost_during_space_wait():
+            pg.reset(leased=1)
+            gen = ctx.rust.reset_lease(owner, 60)
+            helper, _ = ctx.start(pg, owner, 60, gen, latest_offset_ms=280_000)
+            helper.expect("waiting", exact=True)
+            helper.expect("fenced", exact=True)
+            helper.expect_space()
+            pg.terminate_helper()
+            assert_fence_free(pg, owner, timeout=5)
+            ctx.rust.renew(owner, gen, 40)
+            _cut_end, cut = ctx.rust.deadline_ms(owner)
+            code = helper.expect_exit(12)
+            require(code == 1, f"fence lost during space wait exit {code}: {helper.stderr_text()}")
+            stderr = helper.stderr_text().lower()
+            require(
+                "recover" in stderr or "lost" in stderr or "connection" in stderr,
+                f"fence lost during space wait stderr: {helper.stderr_text()}",
+            )
+            require("copied" not in helper.out, f"copied without session: {helper.out}")
+            require(pg.database_exists(target) == "0", "copy after lost fence during space wait")
+            _end, after = ctx.rust.deadline_ms(owner)
+            require(
+                after["remaining_ms"] <= 50_000,
+                f"lease repaired without the fence: {cut} -> {after}",
+            )
+            require(after["generation"] == cut["generation"], "lease generation changed")
+            assert_fence_free(pg, owner)
+
+        def test_blocked_release_leased():
+            pg.reset(leased=1)
+            gen = ctx.rust.reset_lease(owner, 20)
+            started = time.monotonic()
+            helper, latest = ctx.start(pg, owner, 20, gen, latest_offset_ms=26_000)
+            helper.expect("waiting", exact=True)
+            helper.expect("fenced", exact=True)
+            required = helper.expect_space()
+            require(
+                pg.psql(f"SELECT pg_try_advisory_lock({fence_key(owner)});") == "f",
+                "helper released fence at space prompt",
+            )
+            end_ms, _ = ctx.rust.deadline_ms(owner)
+            require(end_ms <= latest, f"initial lease past latest: {end_ms} > {latest}")
+            helper.send(f"space {required}")
+            helper.expect("copied", exact=True)
+            require(helper.proc.poll() is None, "helper exited at copied")
+            code = helper.expect_exit(40)
+            elapsed = time.monotonic() - started
+            require(code == 1, f"blocked leased release exit {code}: {helper.stderr_text()}")
+            require("released" not in helper.out, f"blocked release handed off: {helper.out}")
+            require(
+                22.0 <= elapsed <= 34.0,
+                f"blocked leased release exited at {elapsed:.2f}s, latest window 26s",
+            )
+            require(helper.stderr_text().strip(), "blocked leased release printed no error")
+            assert_fence_free(pg, owner)
+            assert_copy_complete(pg)
+
+        def test_blocked_release_unleased():
+            unleased_owner = controller_owner(UNLEASED_POP, UNLEASED_TARGET)
+            pg.reset(leased=0, pop=UNLEASED_POP, target_id=UNLEASED_TARGET)
+            helper, _ = ctx.start(pg, unleased_owner, 20, None, lease_none=True, pop=UNLEASED_POP)
+            helper.expect("waiting", exact=True)
+            helper.expect("fenced", exact=True)
+            required = helper.expect_space()
+            helper.send(f"space {required}")
+            helper.expect("copied", exact=True)
+            copied_at = time.monotonic()
+            require(
+                pg.psql(f"SELECT pg_try_advisory_lock({fence_key(unleased_owner)});") == "f",
+                "helper released fence at copied",
+            )
+            code = helper.expect_exit(20)
+            elapsed = time.monotonic() - copied_at
+            require(code == 1, f"blocked unleased release exit {code}: {helper.stderr_text()}")
+            require("released" not in helper.out, f"blocked unleased handed off: {helper.out}")
+            require(
+                8.0 <= elapsed <= 13.5,
+                f"blocked unleased release exited {elapsed:.2f}s after copied",
+            )
+            require(helper.stderr_text().strip(), "blocked unleased release printed no error")
+            assert_fence_free(pg, unleased_owner)
+            assert_copy_complete(pg)
+
+        def test_repair_before_release():
+            pg.reset(leased=1)
+            gen = ctx.rust.reset_lease(owner, 20)
+            helper, latest = ctx.start(pg, owner, 20, gen)
+            helper.expect("held", exact=True)
+            helper.send(f"space {helper.expect_space()}")
+            helper.expect("copied", exact=True)
+            ctx.rust.renew(owner, gen, 20)
+            wait_for(
+                "repair while the helper owns the fence",
+                lambda: ctx.rust.deadline_ms(owner)[1]["remaining_ms"] > 120_000,
+                timeout=6,
+            )
+            end, entry = ctx.rust.deadline_ms(owner)
+            require(end <= latest and entry["generation"] == gen, "wrong repair")
+            require(
+                pg.psql(f"SELECT pg_try_advisory_lock({fence_key(owner)});") == "f",
+                "repair released the fence",
+            )
+            helper.send_lines("release", "ready")
+            helper.expect("released", exact=True)
+            require(helper.expect_exit(10) == 0, helper.stderr_text())
+            assert_fence_free(pg, owner)
+
+        def test_lease_300_repaired():
+            pg.reset(leased=1)
+            gen = ctx.rust.reset_lease(owner, 300)
+            helper, latest = ctx.start(pg, owner, 300, gen, latest_offset_ms=400_000)
+            helper.expect("waiting", exact=True)
+            helper.expect("fenced", exact=True)
+            required = helper.expect_space()
+            seed_end, _ = ctx.rust.deadline_ms(owner)
+            require(seed_end <= latest, f"initial 300s lease past latest: {seed_end} > {latest}")
+            require(seed_end >= latest - 15_000, f"initial 300s lease not extended: {seed_end}")
+            helper.send(f"space {required}")
+            helper.expect("copied", exact=True)
+            helper.send("release")
+            helper.expect("released", exact=True)
+            ctx.rust.renew(owner, gen, 300)
+            cut_at = time.monotonic()
+            _cut_end, cut = ctx.rust.deadline_ms(owner)
+            require(cut["remaining_ms"] <= 305_000, f"old renewal did not cut 300s lease: {cut}")
+            wait_for(
+                "300s lease repaired",
+                lambda: ctx.rust.deadline_ms(owner)[1]["remaining_ms"] > 350_000,
+                timeout=6.0,
+                interval=0.05,
+            )
+            elapsed = time.monotonic() - cut_at
+            require(elapsed <= 4.5, f"300s lease repair took {elapsed:.2f}s")
+            repaired_end, repaired = ctx.rust.deadline_ms(owner)
+            require(repaired_end <= latest, f"300s repair past latest: {repaired_end} > {latest}")
+            require(repaired["generation"] == cut["generation"], "300s repair changed generation")
+            helper.send("ready")
+            require(helper.expect_exit(10) == 0, helper.stderr_text())
+            assert_fence_free(pg, owner)
+
+        def test_long_lease_3360_and_refusals():
+            pg.reset(leased=1)
+            gen = ctx.rust.reset_lease(owner, 3360)
+            helper, latest = ctx.start(pg, owner, 3360, gen, latest_offset_ms=3500_000)
+            helper.expect("waiting", exact=True)
+            helper.expect("fenced", exact=True)
+            required = helper.expect_space()
+            end_ms, entry = ctx.rust.deadline_ms(owner)
+            require(end_ms <= latest, f"3360 lease past latest: {end_ms} > {latest}")
+            require(end_ms >= latest - 15_000, f"3360 lease not extended: {end_ms} vs {latest}")
+            require(entry["remaining_ms"] > 3300_000, f"3360 lease clamped: {entry}")
+            helper.send(f"space {required}")
+            helper.expect("copied", exact=True)
+            helper.send("release")
+            helper.expect("released", exact=True)
+            helper.send("ready")
+            require(helper.expect_exit(10) == 0, helper.stderr_text())
+            assert_fence_free(pg, owner)
+            ctx.cleanup_test()
+            for seconds in (3361, 3600):
+                pg.reset(leased=1)
+                gen = ctx.rust.reset_lease(owner, 60)
+                before_end, _ = ctx.rust.deadline_ms(owner)
+                ctx.write_config(lease_seconds=seconds)
+                env = ctx.env(pg)
+                helper = ctx.helper(env)
+                helper.send(
+                    json.dumps(
+                        {
+                            "owner": owner,
+                            "lease": {
+                                "seconds": seconds,
+                                "incarnation": gen["incarnation"],
+                                "sequence": gen["sequence"],
+                                "latest_boot_ms": boot_ms() + (240 + seconds) * 1000,
+                                "boot_id": boot_id(),
+                            },
+                            "copy_ms": 5000,
+                            "migration_ms": 5000,
+                        }
+                    )
+                )
+                code = helper.expect_exit(10)
+                require(code == 1, f"lease {seconds} exit {code}: {helper.stderr_text()}")
+                require(
+                    "3360" in helper.stderr_text(),
+                    f"lease {seconds} missing 3360 refusal: {helper.stderr_text()}",
+                )
+                require("waiting" not in helper.out, f"lease {seconds} reached waiting")
+                require(pg.database_exists(target) == "0", f"lease {seconds} copied")
+                after_end, _ = ctx.rust.deadline_ms(owner)
+                require(abs(after_end - before_end) < 2000, f"lease {seconds} renewed lease")
+                assert_fence_free(pg, owner)
+                ctx.cleanup_test()
+
+        def test_hold_boot_mismatch_and_expired():
+            pg.reset(leased=1)
+            gen = ctx.rust.reset_lease(owner, 60)
+            before_end, _ = ctx.rust.deadline_ms(owner)
+            for label, offset, bid in (
+                ("mismatch", 230_000, "00000000-0000-4000-8000-000000000000"),
+                ("expired", -1000, boot_id()),
+            ):
+                helper, _ = ctx.start(
+                    pg,
+                    owner,
+                    20,
+                    gen,
+                    latest_offset_ms=offset,
+                    boot_id_for_request=bid,
+                )
+                code = helper.expect_exit(10)
+                require(code == 1, f"boot {label} hold exit {code}: {helper.stderr_text()}")
+                require(helper.stderr_text().strip(), f"boot {label} hold printed no error")
+                require("waiting" not in helper.out, f"boot {label} reached waiting")
+                require(pg.database_exists(target) == "0", f"copy after boot {label}")
+                assert_fence_free(pg, owner)
+                ctx.cleanup_test()
+            ctx.write_config(lease_seconds=20)
+            helper = ctx.helper(ctx.env(pg))
+            helper.send(
+                json.dumps(
+                    {
+                        "owner": owner,
+                        "lease": {
+                            "seconds": 20,
+                            "incarnation": gen["incarnation"],
+                            "sequence": gen["sequence"],
+                        },
+                        "copy_ms": 5000,
+                        "migration_ms": 5000,
+                    }
+                )
+            )
+            code = helper.expect_exit(10)
+            require(code == 1, f"missing boot fields hold exit {code}: {helper.stderr_text()}")
+            require("waiting" not in helper.out, "missing boot fields reached waiting")
+            require(pg.database_exists(target) == "0", "copy without boot fields")
+            assert_fence_free(pg, owner)
+            ctx.cleanup_test()
+            after_end, _ = ctx.rust.deadline_ms(owner)
+            require(abs(after_end - before_end) < 2000, "boot refusal changed lease")
+
+        def test_watch_recovery_fence_busy():
+            pg.reset(leased=1)
+            gen = ctx.rust.reset_lease(owner, 60)
+            pg.create_copy()
+            oid = pg.database_oid(target)
+            holder = FenceHolder(ctx, pg, fence_key(owner))
+            try:
+                helper, latest = ctx.start(
+                    pg, owner, 60, gen, latest_offset_ms=280_000, command="watch"
+                )
+                helper.expect("watching", exact=True)
+                require(helper.proc.poll() is None, "watch exited after watching")
+
+                def renewed():
+                    end, entry = ctx.rust.deadline_ms(owner)
+                    if latest - 15_000 <= end <= latest:
+                        return end, entry
+                    return None
+
+                _, entry = wait_for("watch renewed lease", renewed, timeout=8, interval=0.05)
+                require(entry["generation"] == gen, "watch changed lease generation")
+                require(
+                    pg.psql(f"SELECT pg_try_advisory_lock({fence_key(owner)});") == "f",
+                    "watch took a busy controller fence",
+                )
+                require(
+                    not any(line in ("waiting", "fenced", "copied") for line in helper.out),
+                    f"watch printed hold/copy state: {helper.out}",
+                )
+                helper.send("ready")
+                require(helper.expect_exit(10) == 0, helper.stderr_text())
+                require(pg.database_oid(target) == oid, "watch replaced the copied database")
+                require(
+                    pg.psql(f"SELECT pg_try_advisory_lock({fence_key(owner)});") == "f",
+                    "watch released another owner's fence",
+                )
+                assert_no_secret(helper, pg)
+                helper2, _ = ctx.start(pg, owner, 60, gen, latest_boot_ms=latest, command="watch")
+                helper2.expect("watching", exact=True)
+                require(ctx.rust.deadline_ms(owner)[0] <= latest, "restart extended the hold")
+                helper2.close_stdin()
+                require(helper2.expect_exit(10) == 0, helper2.stderr_text())
+                require(pg.database_oid(target) == oid, "watch EOF replaced copied database")
+                require(
+                    pg.psql(f"SELECT pg_try_advisory_lock({fence_key(owner)});") == "f",
+                    "watch EOF released another owner's fence",
+                )
+            finally:
+                holder.release()
+            assert_fence_free(pg, owner)
+
+        def test_watch_wrong_owner_and_generation():
+            fake = "prefixd.other.0123456789abcdef"
+            for label, extra, expected in (
+                ("owner", {"owner_for_request": fake, "generation_for_request": None}, "owner"),
+                (
+                    "generation",
+                    {"owner_for_request": None, "generation_for_request": "wrong"},
+                    "generation",
+                ),
+            ):
+                pg.reset(leased=1)
+                gen = ctx.rust.reset_lease(owner, 60)
+                pg.create_copy()
+                before_end, before = ctx.rust.deadline_ms(owner)
+                kwargs = dict(extra)
+                if kwargs["generation_for_request"] is None:
+                    kwargs["generation_for_request"] = gen
+                elif kwargs["generation_for_request"] == "wrong":
+                    kwargs["generation_for_request"] = {
+                        "incarnation": gen["incarnation"],
+                        "sequence": gen["sequence"] + 1,
+                    }
+                helper, _ = ctx.start(
+                    pg,
+                    owner,
+                    60,
+                    gen,
+                    latest_offset_ms=120_000,
+                    command="watch",
+                    **kwargs,
+                )
+                code = helper.expect_exit(10)
+                require(code == 1, f"watch wrong {label} exit {code}: {helper.stderr_text()}")
+                require("watching" not in helper.out, f"watch wrong {label} watched")
+                stderr = helper.stderr_text()
+                if expected == "owner":
+                    require(
+                        "owner mismatch" in stderr or "lease unavailable" in stderr,
+                        f"watch wrong owner stderr: {stderr}",
+                    )
+                else:
+                    require("lease unavailable" in stderr, f"watch wrong gen stderr: {stderr}")
+                after_end, after = ctx.rust.deadline_ms(owner)
+                require(abs(after_end - before_end) < 2000, f"watch wrong {label} renewed")
+                require(after["generation"] == before["generation"], f"watch {label} changed gen")
+                require(pg.database_exists(target) == "1", f"watch wrong {label} lost copy")
+                assert_fence_free(pg, owner)
+                ctx.cleanup_test()
+
+        def test_watch_db_binding_checks():
+            for label in ("withdrawal", "row_owner"):
+                pg.reset(
+                    leased=1,
+                    row_owner=("prefixd.drill.foreign0000000000" if label == "row_owner" else None),
+                )
+                gen = ctx.rust.reset_lease(owner, 60)
+                if label == "withdrawal":
+                    insert_withdrawal()
+                pg.create_copy()
+                before_end, _ = ctx.rust.deadline_ms(owner)
+                helper, _ = ctx.start(pg, owner, 60, gen, latest_offset_ms=120_000, command="watch")
+                code = helper.expect_exit(10)
+                reason = "pending withdrawal" if label == "withdrawal" else "owner mismatch"
+                require(code == 1, f"watch {label} exit {code}: {helper.stderr_text()}")
+                require(
+                    reason in helper.stderr_text(), f"watch {label} stderr: {helper.stderr_text()}"
+                )
+                require("watching" not in helper.out, f"watch {label} watched")
+                require(pg.database_exists(target) == "1", f"watch {label} lost copy")
+                after_end, _ = ctx.rust.deadline_ms(owner)
+                require(abs(after_end - before_end) < 2000, f"watch {label} renewed")
+                assert_fence_free(pg, owner)
+                ctx.cleanup_test()
+
+        def test_watch_boot_mismatch_and_expired():
+            pg.reset(leased=1)
+            gen = ctx.rust.reset_lease(owner, 60)
+            pg.create_copy()
+            before_end, _ = ctx.rust.deadline_ms(owner)
+            for label, offset, bid in (
+                ("mismatch", 230_000, "00000000-0000-4000-8000-000000000000"),
+                ("expired", -1000, boot_id()),
+            ):
+                helper, _ = ctx.start(
+                    pg,
+                    owner,
+                    60,
+                    gen,
+                    latest_offset_ms=offset,
+                    boot_id_for_request=bid,
+                    command="watch",
+                )
+                code = helper.expect_exit(10)
+                require(code == 1, f"watch boot {label} exit {code}: {helper.stderr_text()}")
+                require("watching" not in helper.out, f"watch boot {label} watched")
+                require(helper.stderr_text().strip(), f"watch boot {label} printed no error")
+                require(pg.database_exists(target) == "1", f"watch boot {label} lost copy")
+                ctx.cleanup_test()
+            after_end, _ = ctx.rust.deadline_ms(owner)
+            require(abs(after_end - before_end) < 2000, "watch boot refusal renewed lease")
+            assert_fence_free(pg, owner)
+
+        def test_watch_longer_preserved():
+            pg.reset(leased=1)
+            gen = ctx.rust.reset_lease(owner, 180)
+            pg.create_copy()
+            oid = pg.database_oid(target)
+            seed_end, _ = ctx.rust.deadline_ms(owner)
+            helper, latest = ctx.start(
+                pg, owner, 60, gen, latest_offset_ms=120_000, command="watch"
+            )
+            require(
+                seed_end > latest, f"fixture lease not longer than latest: {seed_end} vs {latest}"
+            )
+            helper.expect("watching", exact=True)
+            end_ms, entry = ctx.rust.deadline_ms(owner)
+            require(
+                end_ms > seed_end - 5000,
+                f"watch shortened a longer lease: {seed_end} -> {end_ms}",
+            )
+            require(entry["remaining_ms"] > 150_000, f"watch cut longer lease: {entry}")
+            require(entry["generation"] == gen, "watch changed generation on longer lease")
+            require(
+                not any(line in ("waiting", "fenced", "copied") for line in helper.out),
+                f"watch printed hold/copy state: {helper.out}",
+            )
+            helper.send("ready")
+            require(helper.expect_exit(10) == 0, helper.stderr_text())
+            require(pg.database_oid(target) == oid, "watch replaced target database")
+            assert_fence_free(pg, owner)
+
+        def test_speaker_restart_while_watching():
+            pg.reset(leased=1)
+            gen = ctx.rust.reset_lease(owner, 60)
+            helper, _ = ctx.start(pg, owner, 20, gen)
+            helper.expect("waiting", exact=True)
+            helper.expect("fenced", exact=True)
+            required = helper.expect_space()
+            helper.send(f"space {required}")
+            helper.expect("copied", exact=True)
+            helper.send("release")
+            helper.expect("released", exact=True)
+            docker("restart", ctx.rust.name, timeout=30)
+            try:
+                code = helper.expect_exit(15)
+            finally:
+                ctx.rust._wait_ready()
+            require(code == 1, f"speaker restart exit {code}: {helper.stderr_text()}")
+            require(
+                "lease unavailable" in helper.stderr_text(),
+                f"speaker restart stderr: {helper.stderr_text()}",
+            )
+            require("ready" not in helper.out, "speaker restart reported ready")
+            assert_fence_free(pg, owner)
+            assert_copy_complete(pg)
+
+        tests = [
             ("hold_happy_release_ready", test_happy_release_ready),
             ("hold_unleased_release_exits", test_unleased_release_exits),
             ("hold_eof_closes_fence", test_eof_closes_fence),
@@ -1610,8 +2262,36 @@ def run_tests(ctx):
             ),
             ("full_tmpfs_before_and_negative_control", test_full_tmpfs_before_and_negative_control),
             ("full_tmpfs_during_copy", test_full_tmpfs_during_copy),
+            ("probe1_eof_after_request", test_eof_after_request),
+            ("probe8_ready_before_copy_and_eof", test_ready_before_copy_and_eof),
+            ("probe9_pipelined_before_copy", test_pipelined_before_copy),
+            ("probe2_release_then_ready_and_eof", test_release_then_ready_and_eof),
+            ("probe3_fence_lost_before_release", test_fence_lost_before_release),
+            ("probe5_stray_after_released", test_stray_after_released),
+            ("probe10_fence_lost_during_space_wait", test_fence_lost_during_space_wait),
+            ("hold_boot_mismatch_and_expired", test_hold_boot_mismatch_and_expired),
+            ("hold_long_lease_3360_and_refusals", test_long_lease_3360_and_refusals),
+            ("watch_recovery_fence_busy", test_watch_recovery_fence_busy),
+            ("watch_wrong_owner_and_generation", test_watch_wrong_owner_and_generation),
+            ("watch_db_binding_checks", test_watch_db_binding_checks),
+            ("watch_boot_mismatch_and_expired", test_watch_boot_mismatch_and_expired),
+            ("watch_longer_preserved", test_watch_longer_preserved),
+            ("probe4_blocked_release_leased", test_blocked_release_leased),
+            ("probe4_blocked_release_unleased", test_blocked_release_unleased),
+            ("probe7_repair_before_release", test_repair_before_release),
+            ("probe7_lease_300_repaired", test_lease_300_repaired),
+            ("probe6_speaker_restart_while_watching", test_speaker_restart_while_watching),
             ("database_extra_rights_and_owner_refused", test_extra_rights_and_owner_refused_last),
         ]
+        if pg.major != "16":
+            slow = {
+                "probe4_blocked_release_leased",
+                "probe4_blocked_release_unleased",
+                "probe7_lease_300_repaired",
+                "probe6_speaker_restart_while_watching",
+            }
+            tests = [(name, fn) for name, fn in tests if name not in slow]
+        return tests
 
     for major in ("16", "18"):
         pg = Postgres(ctx, major, pick_image(PG_IMAGES[major]), None)

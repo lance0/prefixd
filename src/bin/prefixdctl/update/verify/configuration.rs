@@ -36,7 +36,7 @@ const RUNNING_OWNER_UNKNOWN: &str = "The running controller did not report a lea
 const UNEXPECTED_LEASE: &str = "The running controller reports a lease that the configuration does not enable; align the configuration and the running controller before upgrading.";
 const LEASE_UNKNOWN: &str = "The speaker lease state is unknown while leased rules are active; restore a known lease state and run the plan again.";
 const LEASE_INTENT_MISMATCH: &str = "The running controller reports no leased intent while active leased rules exist; reconcile the controller and speaker before upgrading.";
-const LEASE_TOO_SHORT: &str = "The lease is too short to hold the rules during the handover; set blackhole.lease_seconds to at least 20 and restart prefixd first.";
+const LEASE_RANGE: &str = "To hold the rules during the upgrade, set blackhole.lease_seconds to 20 through 3360 and restart prefixd first.";
 const POP_MISMATCH: &str = "The running controller's POP differs from prefixd.yaml; check the API address and restore the matching configuration.";
 const POP_UNKNOWN: &str =
     "The controller did not report its POP; check health detail before upgrading.";
@@ -247,11 +247,11 @@ fn evaluate_lease(plan: &mut Plan) {
         Some(_) => {}
     }
     // The running keeper, not a pending edit to prefixd.yaml, renews until stop.
-    if plan
-        .lease_seconds
-        .is_some_and(|seconds| seconds < u64::from(super::helper::MIN_LEASE))
-    {
-        plan.refuse(LEASE_TOO_SHORT);
+    if plan.lease_seconds.is_some_and(|seconds| {
+        !(u64::from(super::helper::MIN_LEASE)..=u64::from(super::helper::MAX_LEASE))
+            .contains(&seconds)
+    }) {
+        plan.refuse(LEASE_RANGE);
     }
     if plan.has_leased_intent == Some(false) {
         plan.refuse(LEASE_INTENT_MISMATCH);
@@ -644,10 +644,17 @@ mod tests {
     }
 
     #[test]
-    fn handover_needs_twenty_seconds_only_for_active_leased_rules() {
-        for (leased, seconds, refused) in
-            [(1, 15, true), (1, 19, true), (1, 20, false), (0, 5, false)]
-        {
+    fn handover_range_applies_only_to_active_leased_rules() {
+        for (leased, seconds, refused) in [
+            (1, 15, true),
+            (1, 19, true),
+            (1, 20, false),
+            (1, 3360, false),
+            (1, 3361, true),
+            (1, 3600, true),
+            (0, 3600, false),
+            (0, 5, false),
+        ] {
             let mut plan = Plan::default();
             plan.leased = Some(leased);
             plan.unleased = Some(1);
@@ -658,7 +665,7 @@ mod tests {
             plan.renewal_overdue = Some(false);
             evaluate_lease(&mut plan);
             if refused {
-                assert_eq!(plan.refusals, [LEASE_TOO_SHORT]);
+                assert_eq!(plan.refusals, [LEASE_RANGE]);
             } else {
                 assert!(plan.refusals.is_empty());
             }

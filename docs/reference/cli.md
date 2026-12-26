@@ -572,7 +572,8 @@ releases, the compiled upgrade policy, Compose services, image settings,
 configuration, database, disk space and active rules. It reads the running
 lease owner from authenticated `GET /v1/health/detail`, so the controller
 can record normal token or session use. The database checks are read-only.
-With active leased rules, the preview requires `blackhole.lease_seconds` of at least 20.
+With active leased rules, the preview requires `blackhole.lease_seconds` from 20
+through 3,360. The lease plus 240 seconds must fit the speaker's 3,600-second maximum.
 
 `-v` shows space and lease measurements. Space estimates reserve one database
 size each for WAL and the dump pending a rehearsal. `-f json` separates

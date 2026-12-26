@@ -110,7 +110,10 @@ While prefixd is stopped, the command renews the lease so that active leased rul
 also past their own end. Nobody can withdraw a rule in that time. **All renewals together
 end at one latest time: four minutes plus `blackhole.lease_seconds` after the stop begins,
 so five minutes with the shipped 60 seconds.** It is fixed once, stored, and kept by every
-rerun. The plan names it before the confirmation. Only the command keeps this limit: if it
+rerun. The host saves the Linux boot ID and the deadline in milliseconds of boot time
+(`/proc/sys/kernel/random/boot_id` and `/proc/uptime`). The helper must share the host's
+time namespace. It refuses a different boot and checks boot time before each send.
+Wall time is for display only. The plan names the limit before confirmation. If the command
 is killed while the new version fails again and again, the last sentence of
 [After an interruption](#after-an-interruption) applies, and the confirmation says so.
 
@@ -132,7 +135,8 @@ latest time. Rules without a lease stay until a controller withdraws them.
 
 - **The speaker says what is true.** The command prints only an end time that it has just
   read from the speaker. A missing answer is an error, not "no rules".
-- With leased rules, `lease_seconds` must be at least 20. The old version renews every third
+- With leased rules, `lease_seconds` must be 20 through 3,360. Adding the 240-second
+  upgrade window must fit the speaker's 3,600-second maximum. The old version renews every third
   of it, so normally two thirds are left when it exits, and the handover may take 5 seconds.
   Right before the stop, the speaker must report at least half of it as left. The command
   waits up to one lease for that and otherwise refuses. A speaker that fails its renewals
@@ -143,15 +147,16 @@ latest time. Rules without a lease stay until a controller withdraws them.
   refuses if there is one. It never cuts a longer lease. Every renewal asks for at least
   the configured `lease_seconds`, even under the fence: a controller renewal still in
   flight can arrive first. Both versions use the same configuration. The speaker accepts
-  5 to 3,600 seconds; a later renewal covers the rest. A renewal carries a duration, and the
+  5 to 3,600 seconds. Each helper renewal is one attempt with a 5-second gRPC deadline.
+  A renewal carries a duration, and the
   speaker counts from when it handles it. So each request asks for 5 seconds, its own time
   limit, less than what is left. One that the speaker handles even later can end later by
   that delay.
-- **A controller that is not ready yet never shortens the lease it adopts.** It renews only
+- **A starting controller can renew early after a slow read.** It renews only
   when less than its own `lease_seconds` is left. It counts from the start of
   its read, so after a slow answer it can renew early by that delay. The lease then has
-  `lease_seconds` left, never less. So a new version that dies or hangs does
-  not cut the hold. When it is ready, it renews to its own `lease_seconds`. From then on,
+  `lease_seconds` left, never less. The helper repairs the shorter hold.
+  When it is ready, the controller renews to its own `lease_seconds`. From then on,
   [ADR 003](003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls) and
   [ADR 036](036-unban-hold.md#5-bounds) limit the lease as before. One exception: if all
   leased rules are past their own end by then, it sends no renewal, also none that would
@@ -163,7 +168,17 @@ latest time. Rules without a lease stay until a controller withdraws them.
 **One helper, one fence.** A helper container from the new image is created before the stop
 and waits for the controller fence. It gets it when the old process is gone, checks and renews,
 and makes the copy in the same session. When `.env` is written and the new version may
-start, or when the command dies, it closes that session and with it the fence.
+start, the helper must receive a positive unlock reply before reporting release.
+Before release it checks the fence before each renewal, including while measuring
+space or copying. The first input line has 5 seconds. Closing input or sending ready
+before the copy completes is an error. After `copied`, the helper finishes `release`
+before processing the next line. Ready or EOF stops the watch; other input fails it.
+The fence expires at the boot deadline. Without leased rules the helper allows at most
+10 minutes overall, including at most 10 seconds from `copied` to release.
+
+After interruption, `watch` can resume the hold on the way back without taking the
+fence or making a second copy. It checks the database binding, speaker generation and
+the original boot deadline. It must not run alongside another helper.
 
 The helper watches for a late renewal from the old process, even during migration or
 the way back. It starts a read every 2 seconds, allows 5 seconds for the answer and

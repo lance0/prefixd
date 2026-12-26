@@ -2383,6 +2383,42 @@ impl BlackholeSpeaker for RustBgpdAnnouncer {
     }
 }
 
+fn lease_renewal_request(
+    owner: &str,
+    generation: LeaseGeneration,
+    lease_seconds: u32,
+) -> pb::RenewLeaseRequest {
+    pb::RenewLeaseRequest {
+        owner: owner.into(),
+        generation: Some(pb::LeaseGeneration {
+            incarnation: generation.incarnation,
+            sequence: generation.sequence,
+        }),
+        lease_seconds,
+    }
+}
+
+fn lease_renewal_result(result: std::result::Result<(), tonic::Status>) -> Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        // The status code remains authoritative even without ErrorInfo.
+        Err(status) if status.code() == Code::FailedPrecondition => {
+            let reason = match injection_refusal_reason(&status) {
+                Some(InjectionRefusalReason::GenerationNotLive) => {
+                    InjectionRefusalReason::GenerationNotLive
+                }
+                _ => InjectionRefusalReason::Unspecified,
+            };
+            tracing::warn!(
+                reason = reason.as_str(),
+                "rustbgpd refused injection lease renewal"
+            );
+            Ok(false)
+        }
+        Err(status) => Err(failed("RenewLease", &status)),
+    }
+}
+
 #[async_trait]
 impl InjectionLeases for RustBgpdAnnouncer {
     async fn incarnation(&self) -> Result<u64> {
@@ -2427,39 +2463,32 @@ impl InjectionLeases for RustBgpdAnnouncer {
         generation: LeaseGeneration,
         lease_seconds: u32,
     ) -> Result<bool> {
-        let request = pb::RenewLeaseRequest {
-            owner: owner.into(),
-            generation: Some(pb::LeaseGeneration {
-                incarnation: generation.incarnation,
-                sequence: generation.sequence,
-            }),
-            lease_seconds,
-        };
-        match self
+        let request = lease_renewal_request(owner, generation, lease_seconds);
+        let result = self
             .call("RenewLease", || async {
                 pb::injection_service_client::InjectionServiceClient::new(self.channel.clone())
                     .renew_lease(self.request(request.clone()))
                     .await
             })
             .await
-        {
-            Ok(_) => Ok(true),
-            // The status code remains authoritative even without ErrorInfo.
-            Err(status) if status.code() == Code::FailedPrecondition => {
-                let reason = match injection_refusal_reason(&status) {
-                    Some(InjectionRefusalReason::GenerationNotLive) => {
-                        InjectionRefusalReason::GenerationNotLive
-                    }
-                    _ => InjectionRefusalReason::Unspecified,
-                };
-                tracing::warn!(
-                    reason = reason.as_str(),
-                    "rustbgpd refused injection lease renewal"
-                );
-                Ok(false)
-            }
-            Err(status) => Err(failed("RenewLease", &status)),
-        }
+            .map(|_| ());
+        lease_renewal_result(result)
+    }
+
+    async fn renew_lease_once(
+        &self,
+        owner: &str,
+        generation: LeaseGeneration,
+        lease_seconds: u32,
+        deadline: Duration,
+    ) -> Result<bool> {
+        let request = lease_renewal_request(owner, generation, lease_seconds);
+        let result =
+            pb::injection_service_client::InjectionServiceClient::new(self.channel.clone())
+                .renew_lease(self.request_within(request, deadline))
+                .await
+                .map(|_| ());
+        lease_renewal_result(result)
     }
 }
 

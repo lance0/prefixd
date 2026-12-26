@@ -7,19 +7,20 @@ cp "$here/Leases.tla" "$here/Helper.tla" "$work/"
 cd "$work"
 
 run() {
-    local scenario=$1 fault=${2:-none} rule=${3:-} status=0 expected=0
+    local scenario=$1 fault=${2:-none} rule=${3:-} lease=${4:-} status=0 expected=0
     local module=Leases
     if [[ $scenario == helper ]]; then module=Helper; fi
     local message='Model checking completed. No error has been found.' flags=(-coverage 1)
     sed -e "s/^Case = .*/Case = \"$scenario\"/" -e "s/^Fault = .*/Fault = \"$fault\"/" \
         -e "s/^Interval = .*/Interval = $interval/" -e "s/^Window = .*/Window = $window/" \
         -e "s/^Original = .*/Original = $original/" "$here/$module.cfg" > run.cfg
+    if [[ -n $lease ]]; then sed -i "s/^Lease = .*/Lease = $lease/" run.cfg; fi
     if [[ -n $rule ]]; then
         sed -i '/^INVARIANT /d' run.cfg
         echo "INVARIANT $rule" >> run.cfg
         expected=12
         message="Error: Invariant $rule is violated."
-        flags=(-workers 1)
+        if [[ $module == Helper ]]; then flags=(-workers 4); else flags=(-workers 1); fi
     fi
     echo "$scenario: $fault $rule"
     timeout "$limit" bash "$here/../tlc.sh" "${flags[@]}" -config run.cfg "$module" > run.log 2>&1 || status=$?
@@ -73,6 +74,16 @@ run upgrade empty Preserved
 run upgrade plenty Continuous
 run upgrade 'ready wake' Normal
 
+# One 20-second floor leaves the lease alive through Latest - Lease; 15 does not.
+run helper none Alive 15
+
+# Each helper decision has its own control.
+run helper floor Floor
+run helper shorten NoShorten
+run helper fresh NoShorten
+run helper margin LatestBound
+run helper cutoff ReadCutoff
+
 # Unmutated design: require both ADR 036 limits and positive histories.
 run late none LateLimit
 run standby none StandbyLimit
@@ -92,12 +103,10 @@ run restart none NoLoop
 run speaker none NoRepair
 run upgrade none NoReadyRestart
 
-run helper floor Protected
-run helper cutoff LatestBound
 run helper none NoOrderCH
 run helper none NoOrderHC
-run helper none NoLong
-run helper none NoCutoff
+run helper none NoLongCut
+run helper none NoLateSecond
 
 for module in Leases Helper; do
     grep -oE 'On\("[a-z ]+"\)' "$module.tla" | cut -d'"' -f2 | sort -u > switches
