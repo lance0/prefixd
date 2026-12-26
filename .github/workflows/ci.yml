@@ -112,6 +112,8 @@ jobs:
         if: needs.scope.result != 'success'
         run: exit 1
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the next-version check reads the release tags
 
       - name: Install just
         uses: extractions/setup-just@v4
