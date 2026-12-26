@@ -155,6 +155,7 @@ const addressSize = (address: string, room: number, long: string) => (address.le
 function Card({ item: { address, vector, rule, attack, need }, rulesAreKnown, isRuleDue, color }: { item: WallAttack; rulesAreKnown: boolean; isRuleDue: boolean; color: string }) {
   const bps = rateNow(attack)
   const isUrgent = need !== null || rule?.tone === "bad"
+  const reason = need && !isRuleDue ? needReason(need) : attack ? noRuleWords(attack, isRuleDue) : needReason(need)
 
   return (
     <li className={cn("flex h-23 flex-col justify-between rounded-xl bg-card px-3.5 py-2.5 leading-tight ring-1 ring-foreground/10", isUrgent && "ring-[0.1875rem] ring-inset", isUrgent && (need?.tone === "warn" ? "ring-warning" : "ring-destructive"))}>
@@ -173,7 +174,7 @@ function Card({ item: { address, vector, rule, attack, need }, rulesAreKnown, is
         ) : (
           <>
             <ShieldOff aria-hidden="true" className={cn("size-4 shrink-0", need?.tone === "bad" ? "text-destructive" : need ? "text-warning" : "text-muted-foreground")} />
-            <span className={cn("truncate text-sm tracking-tight", need ? cn("font-medium", need.tone === "bad" ? "text-destructive" : "text-warning") : "text-muted-foreground")}>{!rulesAreKnown ? "Rule not known" : <>{isRuleDue ? null : <span className="sr-only">No rule. </span>}{attack ? noRuleWords(attack, isRuleDue) : needReason(need)}</>}</span>
+            <span className={cn("truncate text-sm tracking-tight", need ? cn("font-medium", need.tone === "bad" ? "text-destructive" : "text-warning") : "text-muted-foreground")}>{!rulesAreKnown ? "Rule not known" : <>{isRuleDue ? null : <span className="sr-only">No rule. </span>}{reason}</>}</span>
           </>
         )}
       </div>

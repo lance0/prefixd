@@ -50,7 +50,7 @@ Format follows [Michael Nygard's template](https://cognitect.com/blog/2011/11/15
 | [040](040-api-error-codes.md) | Machine-readable API error codes | Accepted; implemented | 2026-12-20 |
 | [041](041-doctor.md) | Check FlowSpec bring-up with `prefixdctl doctor` | Accepted | 2026-12-21 |
 | [042](042-controller-fence.md) | PostgreSQL controller fence | Accepted; supersedes the controller fence section of [027](027-blackhole-mitigations.md) | 2026-12-21 |
-| [043](043-router-evidence.md) | Read FlowSpec installation evidence from the router | Accepted (design only) | 2026-12-22 |
+| [043](043-router-evidence.md) | Read FlowSpec installation evidence from the router | Accepted (dashboard reports not built yet) | 2026-12-22 |
 | [044](044-observe-playbooks.md) | Observe a playbook before enforcing it | Accepted (setting and recording built; totals planned) | 2026-12-22 |
 | [045](045-open-attacks.md) | Keep an attack open until its detector ends it | Accepted (slice 1 built) | 2026-12-22 |
 | [046](046-protection-loss.md) | Confirm large losses of protection | Accepted | 2026-12-22 |
