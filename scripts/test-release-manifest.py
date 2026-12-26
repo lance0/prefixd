@@ -755,42 +755,79 @@ class CheckPolicyTests(ManifestFixture):
         fragments = self.source / "changelog.d"
         fragments.mkdir()
         fragment = fragments / "upgrade.md"
-        fragment.write_text("### Upgrade notes\n\n- First change.\n- Second change.\n")
+        guide = self.source / "docs/how-to/upgrading.md"
+        with guide.open("a") as file:
+            file.write("\n### First\n\n### Second\n\n### Skipped\n")
+        fragment.write_text(
+            "### Upgrade notes\n\n- See [alerts](../docs/how-to/alerting.md#first), "
+            "not `[example](docs/how-to/upgrading.md#first)`.\n"
+        )
+        self.assert_refused(self.check("1.1.0"), "Link this Upgrade notes bullet")
+        fragment.write_text(
+            "### Upgrade notes\n\n- [First change](../docs/how-to/upgrading.md#first); "
+            "see also [skipped release](../docs/how-to/upgrading.md#skipped).\n"
+            "- [Second change](../docs/how-to/upgrading.md#second).\n"
+        )
         self.assert_refused(self.check("1.1.0"), "uncovered upgrade note")
         policy = self.policy()
         hops = policy["releases"]["1.2.0"]["upgrades"]
-        first, second, skipped = [
-            hashlib.sha256(f"- {word} change.".encode()).hexdigest()[:16]
-            for word in ("First", "Second", "Skipped")
-        ]
         for hop in hops:
             hop["points"] = [
                 {
-                    "note": first,
                     "when": "before",
                     "text": "Read the first change.",
-                    "guide": hop["guide"],
-                }
+                    "guide": "docs/how-to/upgrading.md#first",
+                },
+                {"when": "after", "text": "Review the upgrade.", "guide": hop["guide"]},
             ]
-            hop["not_shown"] = {second: "Only affects standalone installs."}
+            hop["not_shown"] = {"second": "Only affects standalone installs."}
         result = self.check("1.1.0", policy)
         self.assertEqual(result.returncode, 0, result.stderr)
+        first = hops[0]["points"][0]
+        first["note"] = "old-hash"
+        self.assert_refused(self.check("1.1.0", policy), "unknown field note")
+        del first["note"]
         fragment.unlink()
         log = self.source / "CHANGELOG.md"
         log.write_text(
-            "## [Unreleased]\n\n## [1.2.0]\n\n### Upgrade notes\n\n- First\n  change.\n"
-            "- Second change.\n\n## [1.1.0]\n\n### Upgrade notes\n\n- Skipped change.\n"
+            "## [Unreleased]\n\n## [1.2.0]\n\n### Upgrade notes\n\n"
+            "- [Reworded\n  notice](docs/how-to/upgrading.md#first).\n"
+            "- [Another edit](docs/how-to/upgrading.md#second).\n"
+            "## [1.1.0]\n\n### Upgrade notes\n\n- [Skipped](docs/how-to/upgrading.md#skipped).\n"
         )
         self.assert_refused(self.qualify(policy), "uncovered upgrade note")
-        hops[1]["not_shown"][skipped] = "   "
+        hops[1]["not_shown"]["skipped"] = "   "
         self.assert_refused(self.qualify(policy), "reason")
-        hops[1]["not_shown"][skipped] = "No change to bundled deployments."
+        hops[1]["not_shown"]["skipped"] = "No change to bundled deployments."
         result = self.generate(policy=policy)
         self.assertEqual(result.returncode, 0, result.stderr)
         for hop in json.loads(self.manifest.read_text())["upgrades"]:
             self.assertEqual(set(hop), {"from", "guide", "migration"})
-        hops[0]["not_shown"][first] = "Duplicate disposition."
+        hops[0]["not_shown"]["skipped"] = "Not on this path."
+        self.assert_refused(self.qualify(policy), "no upgrade note")
+        del hops[0]["not_shown"]["skipped"]
+        hops[0]["not_shown"]["first"] = "Duplicate disposition."
         self.assert_refused(self.qualify(policy), "more than once")
+
+    def test_upgrade_notes_cannot_hide_outside_bullets_or_under_a_similar_heading(self):
+        log = self.source / "CHANGELOG.md"
+        for heading in (
+            "### Upgrade Notes",
+            "### Upgrade note",
+            "#### Upgrade notes",
+            "### Upgarde notes",
+        ):
+            with self.subTest(heading=heading):
+                log.write_text(f"## [Unreleased]\n\n{heading}\n\n- Hidden.\n")
+                self.assert_refused(self.check("1.1.0"), "exact heading")
+        for line in ("Hidden.", "* Hidden.", "+ Hidden.", "1. Hidden.", "  No previous bullet."):
+            with self.subTest(line=line):
+                log.write_text(
+                    f"## [Unreleased]\n\n## [1.2.0]\n\n### Upgrade notes\n\n{line}\n\n## [1.1.0]\n"
+                )
+                self.assert_refused(self.qualify(), "start a bullet")
+        log.write_text("## [Unreleased]\n\n### Upgrade notes\n\n- A note.\nStray paragraph.\n")
+        self.assert_refused(self.check("1.1.0"), "start a bullet")
 
     def test_invalid_plan_policy(self):
         for key, value in (("compose", "maybe"), ("points", {}), ("not_shown", [])):

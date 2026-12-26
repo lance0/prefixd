@@ -35,6 +35,7 @@ refused. The install contract never falls back to an unsigned release.
 from __future__ import annotations
 
 import argparse
+import difflib
 import hashlib
 import json
 import re
@@ -395,26 +396,53 @@ def note_coverage(root: Path, policy: dict, version: str, *, pending: bool):
         fail(f"cannot check upgrade notes: {error}")
 
     def notes(section):
+        for line in section.splitlines():
+            if not line.lstrip().startswith("#") or line.rstrip() == "### Upgrade notes":
+                continue
+            title = re.sub("[^a-z]", "", line.lower())
+            if title.startswith("upgrade") or difflib.get_close_matches(
+                title, ["upgradenotes"], cutoff=0.8
+            ):
+                fail(f"Use the exact heading '### Upgrade notes' instead of {line!r}.")
         for category, body in changelog["subsections"](section)[1]:
             if category == "Upgrade notes":
-                for bullet in changelog["bullets"](body):
-                    yield hashlib.sha256(bullet.encode()).hexdigest()[:16], bullet
+                try:
+                    bullets = changelog["bullets"](body, strict=True)
+                except ValueError as error:
+                    fail(f"Upgrade notes: {error}")
+                for bullet in bullets:
+                    # Later links can cross-reference another change.
+                    prose = changelog["FRAGMENT_RELATIVE_LINK"].sub(
+                        lambda m: "code" if m.group("tick") else m.group(), bullet
+                    )
+                    link = re.search(
+                        r"(?<!!)\[[^]]+\]\(docs/how-to/upgrading\.md#([A-Za-z0-9_-]+)\)", prose
+                    )
+                    if not link:
+                        fail(
+                            "Link this Upgrade notes bullet to docs/how-to/upgrading.md#<section>: "
+                            + bullet[:90]
+                        )
+                    anchor = link[1]
+                    guide_heading(root, "docs/how-to/upgrading.md", anchor, "Upgrade notes")
+                    yield anchor, bullet
 
     releases = policy["releases"]
+    current = dict(notes(unreleased))
     if pending:
         targets = [v for v in releases if version_key(v) > version_key(version)]
-        if not targets and dict(notes(unreleased)):
+        if not targets and current:
             fail("uncovered upgrade note: add the next release to release/upgrades.json")
     else:
         targets = [version]
     for target in targets:
         hops = releases[target]["upgrades"]
-        if pending and not hops and dict(notes(unreleased)):
+        if pending and not hops and current:
             fail(f"uncovered upgrade note: no source for {target}")
         for hop in hops:
             source = hop["from"]
             where = f"release/upgrades.json {source} -> {target}"
-            expected = dict(notes(unreleased))
+            expected = current.copy()
             for name, section in sections.items():
                 if VERSION_RE.fullmatch(name) and version_key(source) < version_key(
                     name
@@ -428,7 +456,7 @@ def note_coverage(root: Path, policy: dict, version: str, *, pending: bool):
             covered = set()
             for point in points:
                 require_object(point, f"{where}.points item")
-                require_keys(point, {"when", "text", "guide"}, where, {"note"})
+                require_keys(point, {"when", "text", "guide"}, where)
                 if point["when"] not in ("check", "before", "after"):
                     fail(f"{where}: point must be check, before or after")
                 text = require_string(point["text"], f"{where} point text")
@@ -436,12 +464,11 @@ def note_coverage(root: Path, policy: dict, version: str, *, pending: bool):
                     fail(f"{where}: write a one-line sentence for the point")
                 path, anchor = parse_guide(point["guide"], where)
                 guide_heading(root, path, anchor, where)
-                if "note" in point:
-                    key = require_string(point["note"], where)
-                    if key in covered:
-                        fail(f"{where}: note {key} appears more than once")
-                    covered.add(key)
+                if path == "docs/how-to/upgrading.md":
+                    covered.add(anchor)
             for key, reason in require_object(hop.get("not_shown"), f"{where}.not_shown").items():
+                if key not in expected:
+                    fail(f"{where}: no upgrade note for not_shown anchor {key}")
                 if not require_string(reason, f"{where} not_shown reason").strip():
                     fail(f"{where}: note {key} needs a reason")
                 if key in covered:
@@ -455,8 +482,6 @@ def note_coverage(root: Path, policy: dict, version: str, *, pending: bool):
                     f"{where}: uncovered upgrade note(s); add points or not_shown:\n"
                     + "\n".join(missing)
                 )
-            if extra := covered - expected.keys():
-                fail(f"{where}: no upgrade note for {', '.join(sorted(extra))}")
 
 
 def parse_digests(path: Path, images: dict) -> dict:

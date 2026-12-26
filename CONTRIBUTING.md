@@ -398,11 +398,11 @@ does not count as covered.
 - Add a [changelog fragment](changelog.d/README.md) for every change operators
   can notice; don't edit `[Unreleased]` in CHANGELOG.md
 
-For each Upgrade notes bullet, run `scripts/release-manifest.py check-policy
---base origin/main`. Copy the reported note ID into a `points` entry in
-`release/upgrades.json` for each affected path. Give it a `when` (`check`,
-`before` or `after`), one sentence of `text` and a `guide` link, or put the
-ID in `not_shown` with a reason. Editing the bullet can change its ID.
+Link each Upgrade notes bullet to `../docs/how-to/upgrading.md#section` and
+use its first upgrade guide anchor in `points` or give a reason in `not_shown`
+for each path in `release/upgrades.json`. When opening a path, add the guide
+heading `### vX.Y.Z → next` (replace `next` with the target version), set
+`migration.kind` and set `compose` to `images_only` or `files`.
 
 ### Architecture Decision Records
 

@@ -106,7 +106,7 @@ def load_fragments(root: Path) -> list[Fragment]:
     return fragments
 
 
-def bullets(body: str) -> list[str]:
+def bullets(body: str, *, strict: bool = False) -> list[str]:
     """Split a subsection body into whitespace-normalized bullets."""
     found: list[list[str]] = []
     for line in body.split("\n"):
@@ -114,6 +114,8 @@ def bullets(body: str) -> list[str]:
             found.append([line])
         elif found and line.startswith("  "):
             found[-1].append(line)
+        elif strict and line.strip():
+            raise ValueError(f"start a bullet with '- ' or indent its continuation: {line[:90]}")
     return [" ".join(" ".join(item).split()) for item in found]
 
 

@@ -5489,7 +5489,7 @@ Follow the [upgrade checklist](#upgrade-checklist) before stopping services.
 Back up schema 39 and upgrade all controllers sharing the database together.
 [Migrations 040 to 045](#separate-detector-incidents-and-migration-041)
 are one-way. For rustbgpd, keep the existing speaker running during the
-controller and dashboard replacement. Schedule the [speaker update](#move-rustbgpd-to-0901)
+controller and dashboard replacement. Schedule the [speaker update](#move-rustbgpd-to-0902)
 separately. For GoBGP, [move the network settings](#gobgp-network-service)
 before replacing the Compose file.
 
