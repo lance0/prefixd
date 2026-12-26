@@ -4052,19 +4052,27 @@ async fn test_documented_retention_preserves_live_intent_and_referenced_history(
     transaction.rollback().await.unwrap();
 
     // Old events of an ended pause go with their link rows; those of the pause
-    // still in force stay for its review.
+    // still in force, or of one without a record, stay for its review.
     sqlx::raw_sql(
         "INSERT INTO events (event_id, external_event_id, source, event_timestamp, ingested_at,
                              victim_ip, vector, action, outcome)
          SELECT id::uuid, name, 'retention-test', now() - interval '20 days',
                 now() - interval '20 days', '203.0.113.99', 'udp_flood', 'ban', 'paused'
          FROM (VALUES ('00000000-0000-4000-8000-0000000000e1', 'old-ended-pause'),
-                      ('00000000-0000-4000-8000-0000000000e2', 'old-paused-event')) AS rows(id, name);
+                      ('00000000-0000-4000-8000-0000000000e2', 'old-paused-event'),
+                      ('00000000-0000-4000-8000-0000000000e4', 'old-pause-without-record')) AS rows(id, name);
          INSERT INTO automation_controls (pop, paused, revision, paused_at, paused_by, reason)
          VALUES ('retention-pop', true, 3, now(), 'noc', 'bad detector');
          INSERT INTO automation_paused_events (pop, revision, event_id)
          VALUES ('retention-pop', 1, '00000000-0000-4000-8000-0000000000e1'),
-                ('retention-pop', 3, '00000000-0000-4000-8000-0000000000e2');
+                ('retention-pop', 3, '00000000-0000-4000-8000-0000000000e2'),
+                ('no-record-pop', 1, '00000000-0000-4000-8000-0000000000e4');
+         INSERT INTO events (event_id, external_event_id, source, event_timestamp, ingested_at,
+                             victim_ip, vector, action, outcome, outcome_mitigation_ids)
+         SELECT gen_random_uuid(), 'old-kept-outcome', 'retention-test', now() - interval '20 days',
+                now() - interval '20 days', '203.0.113.99', 'udp_flood', 'ban', 'extended',
+                ARRAY[mitigation_id]
+         FROM mitigations WHERE reason = 'active-completed';
          INSERT INTO events (event_id, external_event_id, source, event_timestamp, ingested_at,
                              victim_ip, vector, action, outcome, sent_bps, sent_pps)
          SELECT gen_random_uuid(), name, 'retention-test', now(), now() - days * interval '1 day',
@@ -4140,7 +4148,9 @@ async fn test_documented_retention_preserves_live_intent_and_referenced_history(
         events,
         [
             "old-group-event",
+            "old-kept-outcome",
             "old-last-event",
+            "old-pause-without-record",
             "old-paused-event",
             "old-triggering-event",
             "recent-ingestion",
@@ -4157,11 +4167,12 @@ async fn test_documented_retention_preserves_live_intent_and_referenced_history(
     .unwrap();
     let events: Vec<_> = events.into_iter().map(Some).collect();
     assert_eq!(ends, events);
-    let paused: Vec<i64> = sqlx::query_scalar("SELECT revision FROM automation_paused_events")
-        .fetch_all(&context.pool)
-        .await
-        .unwrap();
-    assert_eq!(paused, [3]);
+    let paused: Vec<i64> =
+        sqlx::query_scalar("SELECT revision FROM automation_paused_events ORDER BY revision")
+            .fetch_all(&context.pool)
+            .await
+            .unwrap();
+    assert_eq!(paused, [1, 3]);
     let audit_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
         .fetch_one(&context.pool)
         .await

@@ -709,14 +709,13 @@ ORDER BY pg_total_relation_size(relid) DESC;
 
 This keeps active mitigations, pending withdrawals, recent history and audit logs.
 Old terminal mitigations referenced by legacy announcement rows remain for review.
-Events referenced by retained mitigations, whose `outcome_mitigation_ids` names a
-retained mitigation, or that belong to a signal group remain available for
-correlation, detector unbans and incident history. Reports of unended attacks
-stay. An unban decision report stays so a late repeat reuses its stored targets,
-deferred rules and kept rules. Events that a pause still in force recorded, or
-whose pause record is missing, remain for the review before resume. A paused event
-is deleted only when every linked pause has ended, so an old event that a resend
-turns into `paused` while the transaction runs is kept.
+Events that retained mitigations or signal groups refer to, and events whose
+`outcome_mitigation_ids` name a retained mitigation, remain available for
+correlation, detector unbans and incident history. Events that a pause still in
+force recorded, or whose pause record is missing, remain for the review before
+resume. A paused event is deleted only when every pause linked to it has ended,
+so an old event that a resend turns into `paused` while the transaction runs is
+kept.
 
 Reports of attacks that one of your own addresses sent
 ([outgoing reports](../reference/api.md#outgoing-reports)) stay for 90 days
@@ -724,9 +723,9 @@ if they were stored at schema 42 or later, and 7 days otherwise. They
 name addresses of your customers, so choose a shorter time where your rules on
 personal data ask for one.
 
-Deleting a report also forgets its event ID: a later resend of a deleted ban
-event ID is handled as a new event and can create a rule, which no SQL guard can
-prevent.
+Deleting a report also forgets its event ID. A detector that sends the same ban
+or unban again after more than 7 days is treated as reporting something new: the
+ban can create a rule, and the unban can end a newer one.
 
 <!-- database-retention-prune -->
 ```sql
@@ -755,10 +754,6 @@ WHERE event.ingested_at < NOW() - CASE
     WHEN event.sent_pps IS NOT NULL THEN INTERVAL '90 days'
     ELSE INTERVAL '7 days'
   END
-  AND event.unban_target_ids IS NULL
-  AND event.unban_kept_ids IS NULL
-  AND event.unban_deferred_ids IS NULL
-  AND event.unban_deferred_operation_ids IS NULL
   AND NOT EXISTS (
     SELECT 1 FROM mitigations AS mitigation
     WHERE mitigation.triggering_event_id = event.event_id
@@ -769,25 +764,6 @@ WHERE event.ingested_at < NOW() - CASE
   AND NOT EXISTS (
     SELECT 1 FROM signal_group_events AS membership
     WHERE membership.event_id = event.event_id
-  )
-  AND NOT (
-    event.attack_mode IS NOT NULL
-    AND NOT EXISTS (
-      SELECT 1 FROM attack_ends AS ended
-      WHERE ended.event_id = event.event_id
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM events AS ending
-      WHERE ending.source = event.source
-        AND ending.external_event_id = event.external_event_id
-        AND event.external_event_id <> ''
-        AND ending.action = 'unban'
-        AND ending.unban_pop = event.ban_admission_pop
-        AND ending.unban_target_ids IS NOT NULL
-        AND prefixd_victim_inet(ending.victim_ip)
-            IS NOT DISTINCT FROM prefixd_victim_inet(event.victim_ip)
-        AND ending.ingested_at + INTERVAL '24 hours' >= event.ingested_at
-    )
   )
   AND (
     event.outcome IS DISTINCT FROM 'paused'
