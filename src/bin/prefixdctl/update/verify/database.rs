@@ -196,7 +196,7 @@ fn apply_extras(extras: &Value, plan: &mut Plan) {
 }
 
 /// POP, target ID, and the target's backend, endpoint and namespace.
-type Binding = (String, Uuid, [String; 3]);
+pub(super) type Binding = (String, Uuid, [String; 3]);
 
 fn apply_bindings(bindings: &[Binding], plan: &mut Plan) {
     match bindings {

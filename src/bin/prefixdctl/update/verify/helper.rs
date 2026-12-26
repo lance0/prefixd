@@ -652,7 +652,7 @@ async fn hold_and_copy(
 
 #[derive(Deserialize)]
 struct Snapshot {
-    bindings: Vec<(String, Uuid)>,
+    bindings: Vec<super::database::Binding>,
     extras: Vec<String>,
     routes: Routes,
     database_bytes: u64,
@@ -687,7 +687,7 @@ async fn inspect(
     if (copying && !snapshot.extras.is_empty()) || !matches!(snapshot.major, 16 | 18) {
         return Err(DB);
     }
-    let [(bound_pop, target)] = snapshot.bindings.as_slice() else {
+    let [(bound_pop, target, _)] = snapshot.bindings.as_slice() else {
         return Err(DB);
     };
     let routes = snapshot.routes;
@@ -802,6 +802,21 @@ mod tests {
         let result = release_input(wait).await;
         assert_eq!(result, Err("release timed out"));
         assert_eq!(started.elapsed(), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn fenced_snapshot_reads_the_registered_speaker_binding() {
+        let target = Uuid::nil();
+        let snapshot: Snapshot = serde_json::from_value(serde_json::json!({
+            "bindings": [["east", target, ["rustbgpd", "unix:///run/grpc.sock", "default"]]],
+            "extras": [], "major": 16, "database_bytes": 1024,
+            "routes": {"pending_withdrawal": false, "enforced_diversion": false, "leased": 0}
+        }))
+        .unwrap();
+        let [(pop, id, _)] = snapshot.bindings.as_slice() else {
+            panic!("expected one binding");
+        };
+        assert_eq!((pop.as_str(), *id), ("east", target));
     }
 
     #[test]
