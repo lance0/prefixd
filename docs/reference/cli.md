@@ -560,8 +560,13 @@ prefixdctl --token-file .prefixd/cli.token update apply 0.32.0 --plan
 ```
 
 Run the target release's `prefixdctl` from the deployment directory with
-Viewer access, local Docker access and cosign 3.1.6 on `PATH`. This preview
-does not create a verifier container or pull images. It checks both signed
+Viewer access and local Docker access. Like [update verify](#verify-an-upgrade),
+the preview uses cosign 3.1.6 on `PATH` or, if absent, the pinned image in
+temporary containers. Docker may cache that verifier. After verifying the
+target release, the preview downloads only its controller image if missing
+and leaves it in Docker's cache. It runs `prefixd --check` in a temporary
+container with no network, the running controller's user and environment,
+and its mounts read-only. It checks both signed
 releases, the compiled upgrade policy, Compose services, image settings,
 configuration, database, disk space and active rules. It reads the running
 lease owner from authenticated `GET /v1/health/detail`, so the controller

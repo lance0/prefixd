@@ -16,7 +16,7 @@ const BUILD: &str =
 const MANUAL: &str =
     "No image-only upgrade is qualified for this source; follow the manual upgrade guide.";
 const SCHEMA: &str = "The database schema differs from the controller or signed upgrade path; check migrations before upgrading.";
-const EFFECTS: &str = "The upgrade would back up the database, stop the controller, copy and migrate the database, then replace the controller and dashboard images without restarting the speaker. New attacks get no rule during the stop. No rehearsal or upgrade ran.";
+const EFFECTS: &str = "For the configuration check, the preview downloads the signed target controller image if missing and leaves it in Docker's cache. The upgrade would back up the database, stop the controller, copy and migrate the database, then replace the controller and dashboard images without restarting the speaker. New attacks get no rule during the stop. No rehearsal or upgrade ran.";
 
 #[derive(Deserialize, Serialize, Debug)]
 struct Point {
@@ -63,6 +63,8 @@ pub(super) struct Plan {
     hold_limit_seconds: Option<u64>,
     pub(super) config_digest: Option<String>,
     pub(super) running_schema: Option<u32>,
+    #[serde(skip)]
+    pub(super) running_pop: Option<String>,
     pub(super) speaker_version: Option<[u32; 3]>,
     #[serde(skip)]
     pub(super) target_id: Option<uuid::Uuid>,
@@ -143,7 +145,7 @@ impl Plan {
                     );
                 }
                 if self.old_config_valid == Some(true) && self.new_config_valid == Some(true) {
-                    println!("Configuration: accepted by the running controller and this binary");
+                    println!("Configuration: accepted by the running and target controllers");
                 }
                 if let (Some(old), Some(new)) = (self.schema, self.schema_after) {
                     println!("Database schema: {old} to {new}");
@@ -334,7 +336,6 @@ pub(crate) async fn run(
             plan.hold_limit_seconds = plan.lease_seconds.map(|n| 240 + n);
         }
     }
-    // The preview must not create even a temporary verifier container.
     let args = Args {
         to: tag,
         from_version: from.clone().unwrap_or_default(),
@@ -343,15 +344,10 @@ pub(crate) async fn run(
         tags: None,
         trust: Default::default(),
     };
-    if let Err(error) = args
-        .trust
-        .get_or_try_init(|| signature::initialize_online(false))
-        .await
-    {
-        if matches!(error, Failure::Operational(_)) {
-            plan.failure(error, false)
-        } else {
-            plan.unknown("Signature verification is unavailable; install cosign 3.1.6 on PATH and check access to Sigstore.");
+    if let Err(error) = args.trust.get_or_try_init(signature::initialize).await {
+        match error {
+            Failure::Incomplete(reason) => plan.unknown(reason),
+            _ => plan.failure(error, false),
         }
         return plan.print(format, verbose);
     }
@@ -363,6 +359,9 @@ pub(crate) async fn run(
         }
         if let Some(from) = from.as_deref() {
             plan.signed_path(target, from);
+        }
+        if let Some(d) = &deployment {
+            configuration::new_check(d, &target.images.controller, &mut plan).await;
         }
     }
     if let Some(from) = from {

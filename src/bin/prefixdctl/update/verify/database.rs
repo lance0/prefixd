@@ -22,74 +22,70 @@ const READ: &str = r#"
 SELECT json_build_object(
   'major', current_setting('server_version_num')::int / 10000,
   'extras', (
-    SELECT coalesce(json_agg(line ORDER BY line), '[]'::json)
+    SELECT coalesce(json_agg(DISTINCT reason), '[]'::json)
     FROM (
-      SELECT 'database ' || datname AS line
+      SELECT 'extra' AS reason
       FROM pg_database
       WHERE datname NOT IN ('prefixd', 'postgres', 'template0', 'template1')
       UNION ALL
-      SELECT 'role ' || rolname
+      SELECT 'extra'
       FROM pg_roles
       WHERE rolname <> 'prefixd' AND rolname NOT LIKE 'pg\_%' ESCAPE '\'
       UNION ALL
-      SELECT DISTINCT 'ALTER SYSTEM '
+      SELECT 'alter_system'
       FROM regexp_split_to_table(
              coalesce(pg_read_file('postgresql.auto.conf', 0, 100000, true), ''), E'\n') AS line
       WHERE trim(line) <> '' AND trim(line) NOT LIKE '#%'
       UNION ALL
-      SELECT DISTINCT 'setting '
+      SELECT 'setting'
       FROM pg_db_role_setting s
       WHERE s.setdatabase <> 0 OR s.setrole <> 0
       UNION ALL
-      SELECT 'extension ' || extname
+      SELECT 'extra'
       FROM pg_extension
       WHERE extname <> 'plpgsql'
       UNION ALL
-      SELECT 'schema ' || nspname
+      SELECT 'extra'
       FROM pg_namespace
       WHERE nspname NOT IN ('public', 'tower_sessions', 'pg_catalog', 'information_schema', 'pg_toast')
         AND nspname NOT LIKE 'pg\_%' ESCAPE '\'
       UNION ALL
-      SELECT 'tablespace ' || spcname
+      SELECT 'extra'
       FROM pg_tablespace
       WHERE spcname NOT IN ('pg_default', 'pg_global')
       UNION ALL
-      SELECT 'replication slot ' || slot_name
+      SELECT 'extra'
       FROM pg_replication_slots
       UNION ALL
-      SELECT 'database comment '
+      SELECT 'comment'
       FROM pg_database
       WHERE datname = 'prefixd'
         AND shobj_description(oid, 'pg_database') IS NOT NULL
       UNION ALL
-      SELECT 'database owner ' || datname || ' = ' || pg_get_userbyid(datdba)
+      SELECT 'owner'
       FROM pg_database
       WHERE datname = 'prefixd'
         AND datdba <> (SELECT oid FROM pg_roles WHERE rolname = 'prefixd')
       UNION ALL
-      SELECT 'database privilege ' || datname || ' = ' || datacl::text
+      SELECT 'privilege'
       FROM pg_database
       WHERE datname IN ('prefixd', 'postgres') AND datacl IS NOT NULL
       UNION ALL
-      SELECT 'database connection limit ' || datname || ' = ' || datconnlimit
+      SELECT 'limit'
       FROM pg_database
       WHERE datname = 'prefixd' AND datconnlimit <> -1
     ) found
   ),
   'schema', (SELECT max(version) FROM public.schema_migrations),
   'bindings', (
-    SELECT coalesce(json_agg(json_build_object(
-      'pop', pop,
-      'target_id', target_id::text
-    ) ORDER BY pop), '[]'::json)
-    FROM public.speaker_pop_bindings
+    SELECT coalesce(json_agg(json_build_array(pop, target_id)), '[]'::json)
+    FROM (SELECT pop, target_id FROM public.speaker_pop_bindings LIMIT 2) bindings
   ),
   'sessions', (
     SELECT coalesce(json_agg(json_build_object(
       'user', usename,
-      'db', datname,
       'addr', host(client_addr)
-    ) ORDER BY pid), '[]'::json)
+    )), '[]'::json)
     FROM pg_stat_activity
     WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
   ),
@@ -103,18 +99,19 @@ SELECT json_build_object(
         WHERE d.status IN ('pending', 'active', 'withdrawing')
           AND coalesce(d.snapshot_json::jsonb ->> 'dry_run', 'false') <> 'true'
       ),
-      'leased', count(*) FILTER (WHERE
-        coalesce(CASE WHEN m.action_type = 'blackhole'
-          THEN m.action_params_json::jsonb -> 'blackhole' ->> 'owner'
-          ELSE m.action_params_json::jsonb ->> 'injection_owner' END, '') <> ''),
-      'unleased', count(*) FILTER (WHERE
-        coalesce(CASE WHEN m.action_type = 'blackhole'
-          THEN m.action_params_json::jsonb -> 'blackhole' ->> 'owner'
-          ELSE m.action_params_json::jsonb ->> 'injection_owner' END, '') = '')
+      'leased', count(owner),
+      'last_end_seconds', floor(extract(epoch FROM (
+          max(expires_at) FILTER (WHERE owner IS NOT NULL) - statement_timestamp()
+      )))::bigint,
+      'unleased', count(*) - count(owner)
     )
-    FROM public.mitigations m
-    WHERE m.status IN ('active', 'escalated')
-      AND m.origin_mode IS DISTINCT FROM 'dry-run'
+    FROM (
+      SELECT expires_at, nullif(CASE WHEN action_type = 'blackhole'
+        THEN action_params_json::jsonb -> 'blackhole' ->> 'owner'
+        ELSE action_params_json::jsonb ->> 'injection_owner' END, '') AS owner
+      FROM public.mitigations
+      WHERE status IN ('active', 'escalated') AND origin_mode IS DISTINCT FROM 'dry-run'
+    ) active
   ),
   'database_bytes', pg_database_size(current_database()),
   'data_directory', current_setting('data_directory')
@@ -131,6 +128,8 @@ const PRIVILEGE: &str = "The prefixd database has non-default privileges, so res
 const LIMIT: &str = "The prefixd database has a non-default connection limit, so reset its connection limit before upgrading.";
 const SESSION: &str = "A database session that is not the running controller is connected, so stop every other session before upgrading.";
 const SESSION_UNREADABLE: &str = "The database session list could not be read, so check database access for the calling user by hand before upgrading.";
+const LEASE_ENDING: &str =
+    "The active leased rules end within about a minute; wait until they have ended or extend them.";
 const PENDING_WITHDRAWAL: &str =
     "A withdrawal is still pending, so wait for it to complete before upgrading.";
 const ENFORCED_DIVERSION: &str = "An enforced scrubber diversion has not ended, so withdraw it and wait until it is gone before upgrading.";
@@ -141,90 +140,47 @@ const ROUTES_UNREADABLE: &str = "The pending routes could not be read from the d
 const SCHEMA_UNREADABLE: &str = "The database schema version could not be read, so check the schema_migrations table before upgrading.";
 const SIZE_UNREADABLE: &str = "The database size could not be read, so check the database connection and permissions before upgrading.";
 const VOLUME_UNREADABLE: &str = "Free space on the database volume could not be read, so check the PostgreSQL data directory and container by hand before upgrading.";
-const BACKUP_UNREADABLE: &str = "The backup folder could not be read, so check that the home directory is readable before upgrading.";
+const BACKUP_INVALID: &str = "The backup location is unusable; set HOME to an existing directory and make prefixd-backup or its parent writable.";
+const BACKUP_UNREADABLE: &str =
+    "Free space in the backup folder is unknown; check its filesystem before upgrading.";
 const VOLUME_SPACE: &str = "The database volume has too little free space for the database copy, the rehearsal WAL and the reserve, so free space on it by hand before upgrading.";
 const BACKUP_SPACE: &str = "The backup folder has too little free space for the database dump, so free space there by hand before upgrading.";
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
-#[derive(Default)]
-struct Extras {
-    settings: bool,
-    alter_system: bool,
-    extras: bool,
-    comment: bool,
-    owner: bool,
-    privilege: bool,
-    limit: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, serde::Deserialize)]
 struct Session {
     user: String,
-    db: String,
+    // A local socket reports null. A missing column is not a session observation.
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     addr: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Deserialize)]
 struct Routes {
     pending_withdrawal: bool,
     enforced_diversion: bool,
     leased: u64,
     unleased: u64,
+    last_end_seconds: Option<i64>,
 }
 
-fn apply_extras(lines: &[String], plan: &mut Plan) {
-    let mut found = Extras::default();
-    for line in lines {
-        if line.starts_with("database connection limit ") {
-            found.limit = true;
-        } else if line.starts_with("database comment ") {
-            found.comment = true;
-        } else if line.starts_with("database owner ") {
-            found.owner = true;
-        } else if line.starts_with("database privilege ") {
-            found.privilege = true;
-        } else if line.starts_with("setting ") {
-            found.settings = true;
-        } else if line.starts_with("ALTER SYSTEM ") {
-            found.alter_system = true;
-        } else {
-            found.extras = true;
+fn apply_extras(extras: &Value, plan: &mut Plan) {
+    let Some(reasons) = extras.as_array() else {
+        return plan.unknown(DB_UNREADABLE);
+    };
+    for reason in reasons {
+        match reason.as_str() {
+            Some("setting") => plan.refuse(SETTINGS),
+            Some("alter_system") => plan.refuse(ALTER_SYSTEM),
+            Some("extra") => plan.refuse(EXTRAS),
+            Some("comment") => plan.refuse(COMMENT),
+            Some("owner") => plan.refuse(OWNER),
+            Some("privilege") => plan.refuse(PRIVILEGE),
+            Some("limit") => plan.refuse(LIMIT),
+            _ => plan.unknown(DB_UNREADABLE),
         }
     }
-    for (present, reason) in [
-        (found.settings, SETTINGS),
-        (found.alter_system, ALTER_SYSTEM),
-        (found.extras, EXTRAS),
-        (found.comment, COMMENT),
-        (found.owner, OWNER),
-        (found.privilege, PRIVILEGE),
-        (found.limit, LIMIT),
-    ] {
-        if present {
-            plan.refuse(reason);
-        }
-    }
-}
-
-fn parse_strings(value: Option<&Value>) -> Option<Vec<String>> {
-    value?
-        .as_array()?
-        .iter()
-        .map(|value| value.as_str().map(str::to_owned))
-        .collect()
-}
-
-fn parse_bindings(value: Option<&Value>) -> Option<Vec<(String, Uuid)>> {
-    value?
-        .as_array()?
-        .iter()
-        .map(|row| {
-            let pop = row.get("pop")?.as_str()?.to_owned();
-            let target = Uuid::parse_str(row.get("target_id")?.as_str()?).ok()?;
-            Some((pop, target))
-        })
-        .collect()
 }
 
 fn apply_bindings(bindings: &[(String, Uuid)], plan: &mut Plan) {
@@ -238,57 +194,33 @@ fn apply_bindings(bindings: &[(String, Uuid)], plan: &mut Plan) {
     }
 }
 
-fn parse_sessions(value: Option<&Value>) -> Option<Vec<Session>> {
-    value?
-        .as_array()?
-        .iter()
-        .map(|row| {
-            let user = row.get("user")?.as_str()?.to_owned();
-            let db = row.get("db")?.as_str()?.to_owned();
-            let addr = match row.get("addr")? {
-                Value::Null => None,
-                Value::String(addr) => Some(addr.clone()),
-                _ => return None,
-            };
-            Some(Session { user, db, addr })
-        })
-        .collect()
-}
-
 fn apply_sessions(sessions: &[Session], controller_ip: &str, plan: &mut Plan) {
+    // The active controller keeps a dedicated fence connection open.
     if sessions.is_empty() {
-        return;
+        return plan.unknown(SESSION_UNREADABLE);
     }
     let Ok(expected) = controller_ip.parse::<IpAddr>() else {
         plan.unknown(SESSION_UNREADABLE);
         return;
     };
-    let unexpected = sessions.iter().any(|session| {
-        if session.user != "prefixd" || session.db != "prefixd" {
-            return true;
-        }
-        match session.addr.as_deref() {
-            Some(addr) => addr.parse::<IpAddr>().ok() != Some(expected),
-            None => true,
-        }
-    });
-    if unexpected {
+    if sessions.iter().any(|session| {
+        session.user != "prefixd"
+            || session.addr.as_deref().and_then(|addr| addr.parse().ok()) != Some(expected)
+    }) {
         plan.refuse(SESSION);
     }
-}
-
-fn parse_routes(value: Option<&Value>) -> Option<Routes> {
-    Some(Routes {
-        pending_withdrawal: value?.get("pending_withdrawal")?.as_bool()?,
-        enforced_diversion: value?.get("enforced_diversion")?.as_bool()?,
-        leased: value?.get("leased")?.as_u64()?,
-        unleased: value?.get("unleased")?.as_u64()?,
-    })
 }
 
 fn apply_routes(routes: Routes, plan: &mut Plan) {
     plan.leased = Some(routes.leased);
     plan.unleased = Some(routes.unleased);
+    if routes.leased > 0 {
+        match routes.last_end_seconds {
+            Some(remaining) if remaining < 65 => plan.refuse(LEASE_ENDING),
+            Some(_) => {}
+            None => plan.unknown(ROUTES_UNREADABLE),
+        }
+    }
     if routes.pending_withdrawal {
         plan.refuse(PENDING_WITHDRAWAL);
     }
@@ -308,17 +240,6 @@ fn apply_schema(value: Option<&Value>, plan: &mut Plan) {
     }
 }
 
-fn parse_size(value: Option<&Value>) -> Option<u64> {
-    value?.as_u64()
-}
-
-fn parse_data_directory(value: Option<&Value>) -> Option<String> {
-    value?
-        .as_str()
-        .filter(|directory| !directory.is_empty())
-        .map(str::to_owned)
-}
-
 fn parse_df(output: &str) -> Option<u64> {
     let mut lines = output.lines().filter(|line| !line.trim().is_empty());
     lines.next()?;
@@ -331,15 +252,21 @@ fn parse_df(output: &str) -> Option<u64> {
 }
 
 fn resolve_backup_parent(home: &Path) -> Option<PathBuf> {
-    let candidate = home.join("prefixd-backup");
-    if candidate.is_dir() {
-        return Some(candidate);
+    if !home.is_dir() {
+        return None;
     }
-    candidate
-        .ancestors()
-        .skip(1)
-        .find(|path| path.is_dir())
-        .map(Path::to_path_buf)
+    let candidate = home.join("prefixd-backup");
+    let parent = match candidate.symlink_metadata() {
+        Ok(_) if candidate.is_dir() => candidate,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => home.to_owned(),
+        _ => return None,
+    };
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Access, access};
+        access(&parent, Access::WRITE_OK | Access::EXEC_OK).ok()?;
+    }
+    Some(parent)
 }
 
 #[cfg(unix)]
@@ -369,26 +296,11 @@ fn host_device(_path: &Path) -> Option<u64> {
     None
 }
 
-// The rehearsal writes WAL when it restores the scratch database, and the
-// dump is estimated at least as large as the database; the plan labels both
-// as estimates and the rehearsal measures the real values.
-fn estimated_wal(database_bytes: u64) -> u64 {
-    database_bytes
-}
-
-fn estimated_dump(database_bytes: u64) -> u64 {
-    database_bytes
-}
-
+// Until rehearsal measures them, budget one database each for WAL and dump.
 fn required_volume(database_bytes: u64, same_disk: bool) -> Option<u64> {
-    let mut required = database_bytes
-        .checked_mul(2)?
-        .checked_add(estimated_wal(database_bytes))?
-        .checked_add(2 * GIB)?;
-    if same_disk {
-        required = required.checked_add(estimated_dump(database_bytes))?;
-    }
-    Some(required)
+    database_bytes
+        .checked_mul(if same_disk { 4 } else { 3 })?
+        .checked_add(2 * GIB)
 }
 
 fn apply_space(
@@ -405,13 +317,13 @@ fn apply_space(
         }
     }
     if let Some(backup_free) = backup_free
-        && backup_free < estimated_dump(database_bytes)
+        && backup_free < database_bytes
     {
         plan.refuse(BACKUP_SPACE);
     }
 }
 
-async fn psql(postgres_id: &str) -> Result<String, ()> {
+async fn psql(postgres_id: &str) -> Option<Value> {
     let mut cmd = compose::docker();
     cmd.args([
         "exec",
@@ -432,8 +344,7 @@ async fn psql(postgres_id: &str) -> Result<String, ()> {
         "-c",
         READ,
     ]);
-    let bytes = capture(cmd).await.map_err(|_| ())?;
-    String::from_utf8(bytes).map_err(|_| ())
+    serde_json::from_slice(&capture(cmd).await.ok()?).ok()
 }
 
 async fn container_free(postgres_id: &str, data_directory: &str) -> Option<u64> {
@@ -474,81 +385,64 @@ pub(super) async fn inspect(deployment: &Deployment, plan: &mut Plan) {
     let backup_free = backup_parent.as_deref().and_then(free_bytes);
     match backup_free {
         Some(bytes) => plan.backup_free_bytes = Some(bytes),
+        None if backup_parent.is_none() => plan.refuse(BACKUP_INVALID),
         None => plan.unknown(BACKUP_UNREADABLE),
     }
 
-    let Ok(text) = psql(&deployment.postgres_id).await else {
+    let Some(Value::Object(mut object)) = psql(&deployment.postgres_id).await else {
         plan.unknown(DB_UNREADABLE);
         return;
     };
-    let Ok(value) = serde_json::from_str::<Value>(text.trim()) else {
-        plan.unknown(DB_UNREADABLE);
-        return;
-    };
-    let Some(object) = value.as_object() else {
-        plan.unknown(DB_UNREADABLE);
-        return;
-    };
-
-    match parse_strings(object.get("extras")) {
-        Some(lines) => apply_extras(&lines, plan),
-        None => plan.unknown(DB_UNREADABLE),
-    }
-    apply_schema(object.get("schema"), plan);
-    match parse_bindings(object.get("bindings")) {
-        Some(bindings) => apply_bindings(&bindings, plan),
-        None => plan.unknown(BINDING_UNREADABLE),
-    }
-    match parse_sessions(object.get("sessions")) {
-        Some(sessions) => apply_sessions(&sessions, &deployment.controller_ip, plan),
-        None => plan.unknown(SESSION_UNREADABLE),
-    }
-    match parse_routes(object.get("routes")) {
-        Some(routes) => apply_routes(routes, plan),
-        None => plan.unknown(ROUTES_UNREADABLE),
-    }
-
-    let database_bytes = parse_size(object.get("database_bytes"));
-    if database_bytes.is_none() {
-        plan.unknown(SIZE_UNREADABLE);
-    }
-    let data_directory = parse_data_directory(object.get("data_directory"));
+    apply_state(&mut object, &deployment.controller_ip, plan);
+    let directory = object
+        .get("data_directory")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
     plan.postgres_major = object.get("major").and_then(Value::as_u64);
-    check_server(plan, data_directory.as_deref());
-    let volume_free = match data_directory.as_deref() {
-        Some(directory) => match container_free(&deployment.postgres_id, directory).await {
-            Some(bytes) => {
-                plan.volume_free_bytes = Some(bytes);
-                Some(bytes)
-            }
-            None => {
-                plan.unknown(VOLUME_UNREADABLE);
-                None
-            }
-        },
-        None => {
-            plan.unknown(VOLUME_UNREADABLE);
-            None
-        }
+    check_server(plan, directory);
+    if let (Some(volume), Some(server)) = (deployment.postgres_volume_major, plan.postgres_major)
+        && volume != server
+    {
+        plan.refuse("The PostgreSQL volume does not match the running server major; restore its named data volume.");
+    }
+    plan.volume_free_bytes = match directory {
+        Some(path) => container_free(&deployment.postgres_id, path).await,
+        None => None,
     };
-    plan.database_bytes = database_bytes;
-
-    let Some(database_bytes) = database_bytes else {
-        return;
+    if plan.volume_free_bytes.is_none() {
+        plan.unknown(VOLUME_UNREADABLE);
+    }
+    plan.database_bytes = object.get("database_bytes").and_then(Value::as_u64);
+    let Some(bytes) = plan.database_bytes else {
+        return plan.unknown(SIZE_UNREADABLE);
     };
-    let same_disk = match (data_directory.as_deref(), backup_parent.as_deref()) {
-        (Some(directory), Some(parent)) => {
-            match (
-                container_device(&deployment.postgres_id, directory).await,
-                host_device(parent),
-            ) {
-                (Some(container), Some(host)) => container == host,
-                _ => true,
-            }
-        }
+    // Budget the dump on the volume unless we can prove the devices differ.
+    let same_disk = match (directory, backup_parent.as_deref().and_then(host_device)) {
+        (Some(path), Some(host)) => container_device(&deployment.postgres_id, path)
+            .await
+            .is_none_or(|dev| dev == host),
         _ => true,
     };
-    apply_space(database_bytes, volume_free, backup_free, same_disk, plan);
+    apply_space(bytes, plan.volume_free_bytes, backup_free, same_disk, plan);
+}
+
+fn apply_state(object: &mut serde_json::Map<String, Value>, controller_ip: &str, plan: &mut Plan) {
+    apply_extras(object.get("extras").unwrap_or(&Value::Null), plan);
+    apply_schema(object.get("schema"), plan);
+    match serde_json::from_value::<Vec<(String, Uuid)>>(
+        object.remove("bindings").unwrap_or_default(),
+    ) {
+        Ok(bindings) => apply_bindings(&bindings, plan),
+        Err(_) => plan.unknown(BINDING_UNREADABLE),
+    }
+    match serde_json::from_value::<Vec<Session>>(object.remove("sessions").unwrap_or_default()) {
+        Ok(sessions) => apply_sessions(&sessions, controller_ip, plan),
+        Err(_) => plan.unknown(SESSION_UNREADABLE),
+    }
+    match serde_json::from_value(object.remove("routes").unwrap_or_default()) {
+        Ok(routes) => apply_routes(routes, plan),
+        Err(_) => plan.unknown(ROUTES_UNREADABLE),
+    }
 }
 
 #[cfg(test)]
@@ -584,45 +478,38 @@ mod tests {
     #[test]
     fn clean_extras_add_nothing() {
         let mut plan = Plan::default();
-        apply_extras(&[], &mut plan);
+        apply_extras(&json!([]), &mut plan);
         assert!(refusals(&plan).is_empty());
     }
 
     #[test]
     fn each_database_extra_has_its_own_refusal() {
-        let cases = [
-            ("setting database prefixd = work_mem", SETTINGS),
-            ("ALTER SYSTEM SET max_connections = 100", ALTER_SYSTEM),
-            ("database prefixd_old", EXTRAS),
-            ("role app_reader", EXTRAS),
-            ("extension pg_stat_statements", EXTRAS),
-            ("schema reporting", EXTRAS),
-            ("tablespace fast", EXTRAS),
-            ("replication slot standby", EXTRAS),
-            ("database comment prefixd: copy", COMMENT),
-            ("database owner prefixd = postgres", OWNER),
-            ("database privilege prefixd = {owner=postgres}", PRIVILEGE),
-            ("database connection limit prefixd = 50", LIMIT),
-        ];
-        for (line, expected) in cases {
+        for (line, expected) in [
+            ("setting", SETTINGS),
+            ("alter_system", ALTER_SYSTEM),
+            ("extra", EXTRAS),
+            ("comment", COMMENT),
+            ("owner", OWNER),
+            ("privilege", PRIVILEGE),
+            ("limit", LIMIT),
+        ] {
             let mut plan = Plan::default();
-            apply_extras(&[line.to_owned()], &mut plan);
+            apply_extras(&json!([line]), &mut plan);
             assert_eq!(refusals(&plan), vec![expected], "{line}");
         }
     }
 
     #[test]
     fn all_database_extras_are_reported_together() {
-        let lines = [
-            "setting database prefixd = work_mem",
-            "ALTER SYSTEM SET max_connections = 100",
-            "database prefixd_old",
-            "database comment prefixd: copy",
-            "database owner prefixd = postgres",
-            "database privilege prefixd = {owner=postgres}",
-            "database connection limit prefixd = 50",
-        ]
-        .map(str::to_owned);
+        let lines = json!([
+            "setting",
+            "alter_system",
+            "extra",
+            "comment",
+            "owner",
+            "privilege",
+            "limit"
+        ]);
         let mut plan = Plan::default();
         apply_extras(&lines, &mut plan);
         assert_eq!(
@@ -674,22 +561,14 @@ mod tests {
         let cases = [
             Session {
                 user: "prefixd".into(),
-                db: "prefixd".into(),
                 addr: Some("10.0.0.3".into()),
             },
             Session {
-                user: "prefixd".into(),
-                db: "postgres".into(),
-                addr: Some("10.0.0.2".into()),
-            },
-            Session {
                 user: "postgres".into(),
-                db: "prefixd".into(),
                 addr: Some("10.0.0.2".into()),
             },
             Session {
                 user: "prefixd".into(),
-                db: "prefixd".into(),
                 addr: None,
             },
         ];
@@ -701,10 +580,9 @@ mod tests {
     }
 
     #[test]
-    fn controller_sessions_and_no_sessions_do_not_refuse() {
+    fn only_controller_sessions_confirm_database_connectivity() {
         let session = Session {
             user: "prefixd".into(),
-            db: "prefixd".into(),
             addr: Some("10.0.0.2".into()),
         };
         let mut plan = Plan::default();
@@ -712,15 +590,14 @@ mod tests {
         assert!(refusals(&plan).is_empty());
 
         let mut empty = Plan::default();
-        apply_sessions(&[], "not-an-address", &mut empty);
-        assert!(refusals(&empty).is_empty());
+        apply_sessions(&[], "10.0.0.2", &mut empty);
+        assert_eq!(empty.unverified, [SESSION_UNREADABLE]);
     }
 
     #[test]
     fn unparseable_controller_address_with_sessions_is_unknown() {
         let session = Session {
             user: "prefixd".into(),
-            db: "prefixd".into(),
             addr: Some("10.0.0.2".into()),
         };
         let mut plan = Plan::default();
@@ -738,6 +615,7 @@ mod tests {
                 enforced_diversion: true,
                 leased: 3,
                 unleased: 1,
+                last_end_seconds: Some(65),
             },
             &mut plan,
         );
@@ -750,6 +628,24 @@ mod tests {
     }
 
     #[test]
+    fn last_leased_expiry_must_cover_the_stop() {
+        for (seconds, refuse) in [(-1, true), (0, true), (64, true), (65, false), (66, false)] {
+            let mut plan = Plan::default();
+            apply_routes(
+                Routes {
+                    pending_withdrawal: false,
+                    enforced_diversion: false,
+                    leased: 2,
+                    unleased: 1,
+                    last_end_seconds: Some(seconds),
+                },
+                &mut plan,
+            );
+            assert_eq!(plan.refusals.contains(&LEASE_ENDING), refuse, "{seconds}");
+            assert!(plan.unverified.is_empty());
+        }
+    }
+    #[test]
     fn routes_negative_controls_set_counts_without_refusals() {
         let mut plan = Plan::default();
         apply_routes(
@@ -758,6 +654,7 @@ mod tests {
                 enforced_diversion: false,
                 leased: 0,
                 unleased: 2,
+                last_end_seconds: None,
             },
             &mut plan,
         );
@@ -784,7 +681,7 @@ mod tests {
     #[test]
     fn space_refuses_each_shortfall_and_accepts_exact_limits() {
         let database = 10 * GIB;
-        let required = 2 * database + estimated_wal(database) + 2 * GIB;
+        let required = 3 * database + 2 * GIB;
 
         let mut plan = Plan::default();
         apply_space(database, Some(required), Some(database), false, &mut plan);
@@ -824,8 +721,8 @@ mod tests {
     #[test]
     fn same_disk_adds_the_estimated_dump_to_the_volume_requirement() {
         let database = 10 * GIB;
-        let separate = 2 * database + estimated_wal(database) + 2 * GIB;
-        let together = separate + estimated_dump(database);
+        let separate = 3 * database + 2 * GIB;
+        let together = separate + database;
 
         let mut plan = Plan::default();
         apply_space(database, Some(separate), Some(database), true, &mut plan);
@@ -864,32 +761,47 @@ mod tests {
     }
 
     #[test]
-    fn backup_parent_uses_existing_folder_or_nearest_ancestor() {
+    fn backup_parent_never_falls_back_past_home_or_creates_a_folder() {
         let home = tempfile::tempdir().unwrap();
         assert_eq!(
             resolve_backup_parent(home.path()),
             Some(home.path().to_path_buf())
         );
         let folder = home.path().join("prefixd-backup");
+        assert!(!folder.exists());
+        assert_eq!(resolve_backup_parent(&folder), None);
+        std::fs::write(&folder, b"not a directory").unwrap();
+        assert_eq!(resolve_backup_parent(home.path()), None);
+        std::fs::remove_file(&folder).unwrap();
         std::fs::create_dir(&folder).unwrap();
-        assert_eq!(resolve_backup_parent(home.path()), Some(folder));
+        assert_eq!(resolve_backup_parent(home.path()).as_ref(), Some(&folder));
+        #[cfg(unix)]
+        if !rustix::process::getuid().is_root() {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+            assert_eq!(resolve_backup_parent(home.path()), None);
+        }
     }
 
     #[test]
     fn output_parsers_reject_malformed_values() {
-        assert!(parse_bindings(Some(&json!([{"pop": 1, "target_id": ""}]))).is_none());
-        assert!(parse_sessions(Some(&json!([{"user": "prefixd"}]))).is_none());
-        assert!(parse_routes(Some(&json!({"pending_withdrawal": true}))).is_none());
-        assert_eq!(parse_size(Some(&json!(123))), Some(123));
-        assert_eq!(parse_size(Some(&json!(null))), None);
+        let mut state = json!({
+            "extras": ["comment", "unexpected"], "schema": 39,
+            "bindings": [["pop", "not-a-uuid"]], "sessions": [{"user":"prefixd"}],
+            "routes": {"pending_withdrawal":true}
+        });
+        let mut plan = Plan::default();
+        apply_state(state.as_object_mut().unwrap(), "10.0.0.2", &mut plan);
+        assert_eq!(plan.schema, Some(39));
+        assert_eq!(plan.refusals, [COMMENT]);
         assert_eq!(
-            parse_data_directory(Some(&json!("/var/lib/postgresql/data"))),
-            Some("/var/lib/postgresql/data".into())
-        );
-        assert_eq!(parse_data_directory(Some(&json!(""))), None);
-        assert_eq!(
-            parse_strings(Some(&json!(["one", "two"]))),
-            Some(vec!["one".into(), "two".into()])
+            plan.unverified,
+            [
+                DB_UNREADABLE,
+                BINDING_UNREADABLE,
+                SESSION_UNREADABLE,
+                ROUTES_UNREADABLE
+            ]
         );
     }
 }

@@ -43,7 +43,10 @@ pub(super) struct Deployment {
     pub(super) controller: String,
     pub(super) dashboard: String,
     pub(super) postgres_id: String,
+    pub(super) postgres_volume_major: Option<u64>,
     pub(super) controller_id: String,
+    pub(super) controller_user: String,
+    pub(super) controller_env: Option<Vec<String>>,
     pub(super) controller_ip: String,
 }
 
@@ -89,7 +92,6 @@ enum ProjectError {
 fn parse_project(text: &str) -> Result<Project<'_>, ProjectError> {
     let mut profile = None;
     let mut files = None;
-    let mut name = None;
     for line in text
         .lines()
         .map(str::trim)
@@ -98,9 +100,36 @@ fn parse_project(text: &str) -> Result<Project<'_>, ProjectError> {
         let (key, value) = line
             .strip_prefix("export ")
             .unwrap_or(line)
-            .split_once('=')
+            .split_once(['=', ':'])
             .ok_or(ProjectError::Format)?;
         let raw = value.trim();
+        let slot = match key.trim() {
+            "COMPOSE_PROFILES" => &mut profile,
+            "COMPOSE_FILE" => &mut files,
+            key if key != "COMPOSE_PROJECT_NAME"
+                && (key.starts_with("COMPOSE_") || key.starts_with("DOCKER_")) =>
+            {
+                return Err(ProjectError::Format);
+            }
+            _ => {
+                // Leave credentials and unrelated values to Compose. An open
+                // quote could hide a selection key on the next line.
+                if let Some(q @ ('\'' | '"')) = raw.chars().next() {
+                    let mut chars = raw[1..].chars();
+                    loop {
+                        match chars.next() {
+                            Some(c) if c == q => break,
+                            Some('\\') => {
+                                chars.next();
+                            }
+                            Some(_) => (),
+                            None => return Err(ProjectError::Format),
+                        }
+                    }
+                }
+                continue;
+            }
+        };
         let value = match raw.chars().next() {
             Some(q @ ('\'' | '"')) => {
                 let (value, rest) = raw[1..].split_once(q).ok_or(ProjectError::Format)?;
@@ -111,15 +140,6 @@ fn parse_project(text: &str) -> Result<Project<'_>, ProjectError> {
                 value
             }
             _ => raw.split_once(" #").map_or(raw, |(v, _)| v.trim_end()),
-        };
-        let slot = match key.trim() {
-            "COMPOSE_PROFILES" => &mut profile,
-            "COMPOSE_FILE" => &mut files,
-            "COMPOSE_PROJECT_NAME" => &mut name,
-            key if key.starts_with("COMPOSE_") || key.starts_with("DOCKER_") => {
-                return Err(ProjectError::Format);
-            }
-            _ => continue,
         };
         if slot.replace(value).is_some() {
             return Err(ProjectError::Format);
@@ -362,14 +382,14 @@ fn observed_mounts(value: &Value) -> Result<MountSet, &'static str> {
 fn expected_network(
     config: &Value,
     wanted: &Value,
-    containers: &std::collections::BTreeMap<String, String>,
+    containers: &std::collections::BTreeMap<String, preview::Container>,
     allow_named: bool,
 ) -> Result<String, &'static str> {
     match &wanted["network_mode"] {
         Value::String(mode) if !mode.is_empty() => {
             if let Some(service) = mode.strip_prefix("service:") {
                 // Compose records `service:<name>` as the target's container ID.
-                let id = containers.get(service).ok_or(UNKNOWN)?;
+                let id = &containers.get(service).ok_or(UNKNOWN)?.container;
                 Ok(format!("container:{id}"))
             } else {
                 Ok(mode.clone())
@@ -404,14 +424,60 @@ fn expected_network(
 }
 
 fn mounted(service: &Value, source: &str, target: &str) -> bool {
-    service["volumes"].as_array().is_some_and(|volumes| {
-        volumes.iter().any(|v| {
-            v["target"] == target
-                && v["source"] == source
-                && v["type"] == "volume"
-                && v["volume"]["nocopy"] == true
+    service["volumes"].as_array().is_some_and(|entries| {
+        entries.iter().any(|entry| {
+            entry["type"] == "volume"
+                && entry["source"] == source
+                && entry["target"] == target
+                && entry["volume"]["nocopy"] == true
         })
     })
+}
+
+fn application_mounts(service: &Value) -> bool {
+    mounted(service, "prefixd-config", "/etc/prefixd") && mounted(service, "prefixd-data", "/data")
+}
+
+fn runtime_mount(service: &Value) -> bool {
+    mounted(service, "rustbgpd-runtime", "/run/rustbgpd")
+}
+
+fn base_services<'a>(ctrl: &'a str, profile: &'a str) -> [&'a str; 8] {
+    [
+        ctrl,
+        profile,
+        "init",
+        "dashboard",
+        "nginx",
+        "postgres",
+        "prometheus",
+        "grafana",
+    ]
+}
+
+fn unsafe_service(svc: &Value) -> bool {
+    svc["privileged"] == true
+        || svc["volumes"].as_array().is_some_and(|volumes| {
+            volumes.iter().any(|v| {
+                ["source", "target"]
+                    .iter()
+                    .any(|key| v[key].as_str().is_some_and(|s| s.contains("docker.sock")))
+            })
+        })
+}
+
+fn extra_compose_file(cwd: &Path) -> bool {
+    [
+        "compose.yaml",
+        "compose.yml",
+        "docker-compose.yaml",
+        "compose.override.yaml",
+        "compose.override.yml",
+        "docker-compose.override.yaml",
+        "docker-compose.override.yml",
+    ]
+    .iter()
+    .any(|name| !matches!(cwd.join(name).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
 }
 
 fn validate(config: &Value, p: &Project<'_>, from: &str) -> Result<(), &'static str> {
@@ -424,69 +490,32 @@ fn validate(config: &Value, p: &Project<'_>, from: &str) -> Result<(), &'static 
     } else {
         p.profile
     };
-    let mut expected = vec![
-        ctrl.as_str(),
-        p.profile,
-        "init",
-        "dashboard",
-        "nginx",
-        "postgres",
-        "prometheus",
-        "grafana",
-    ];
-    if owner != p.profile {
-        expected.push(owner);
-    }
+    let expected = base_services(&ctrl, p.profile);
     project_name(config)?;
-    if services.len() != expected.len() || expected.iter().any(|s| !services.contains_key(*s)) {
+    if services.len() != expected.len() + usize::from(owner != p.profile)
+        || expected.iter().any(|s| !services.contains_key(*s))
+    {
         return Err(LAYOUT);
     }
     let controller = &services[&ctrl];
     let init = &services["init"];
     let speaker = &services[p.profile];
-    // The plan's preflight relies on `run <service> --check` reaching prefixd:
-    // the image entrypoint (no override) or exactly `prefixd`.
-    if controller["user"] != "999:999"
-        || !(controller["entrypoint"].is_null()
-            || controller["entrypoint"] == serde_json::json!(["prefixd"]))
-        || !matches!(
-            controller["stop_grace_period"].as_str(),
-            Some("1m5s" | "65s")
-        )
+    if preview::controller_checks(controller, from)
+        .iter()
+        .any(|(valid, _)| !valid)
         || init["user"] != "0:0"
         || init["entrypoint"][0] != "/usr/local/bin/prefixd-init"
         || init["image"] != controller["image"]
     {
         return Err(LAYOUT);
     }
-    if from != "0.29.1"
-        && !controller["healthcheck"]["test"][1]
-            .as_str()
-            .is_some_and(|v| v.contains("GET /v1/ready "))
+    if services
+        .values()
+        .any(|svc| unsafe_service(svc) || svc["network_mode"] == "host")
     {
         return Err(LAYOUT);
     }
-    for svc in services.values() {
-        if svc["privileged"] == true
-            || svc["network_mode"] == "host"
-            || svc["volumes"].as_array().is_some_and(|volumes| {
-                volumes.iter().any(|v| {
-                    ["source", "target"]
-                        .iter()
-                        .any(|key| v[key].as_str().is_some_and(|s| s.contains("docker.sock")))
-                })
-            })
-        {
-            return Err(LAYOUT);
-        }
-    }
-    for svc in [controller, init] {
-        if !mounted(svc, "prefixd-config", "/etc/prefixd") || !mounted(svc, "prefixd-data", "/data")
-        {
-            return Err(LAYOUT);
-        }
-    }
-    if !mounted(init, "rustbgpd-runtime", "/run/rustbgpd") {
+    if !application_mounts(controller) || !application_mounts(init) || !runtime_mount(init) {
         return Err(LAYOUT);
     }
     if p.profile == "gobgp" {
@@ -509,9 +538,8 @@ fn validate(config: &Value, p: &Project<'_>, from: &str) -> Result<(), &'static 
         }
     } else if !controller["network_mode"].is_null()
         || controller["networks"]["default"]["aliases"][0] != "prefixd"
-        || ![controller, speaker]
-            .iter()
-            .all(|s| mounted(s, "rustbgpd-runtime", "/run/rustbgpd"))
+        || !runtime_mount(controller)
+        || !runtime_mount(speaker)
     {
         return Err(LAYOUT);
     }
@@ -542,19 +570,8 @@ pub(super) async fn inspect(from: &str, platform: &str) -> Result<Deployment, &'
         return Err("drift: shell override affects Compose or Docker context");
     }
     let cwd = env::current_dir().map_err(|_| "unknown: project directory unavailable")?;
-    for name in [
-        "compose.yaml",
-        "compose.yml",
-        "docker-compose.yaml",
-        "compose.override.yaml",
-        "compose.override.yml",
-        "docker-compose.override.yaml",
-        "docker-compose.override.yml",
-    ] {
-        if !matches!(cwd.join(name).symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
-        {
-            return Err(LAYOUT);
-        }
+    if extra_compose_file(&cwd) {
+        return Err(LAYOUT);
     }
     let bytes = local(&cwd.join(".env")).ok_or("unknown: no readable deployment .env")?;
     let p = project(std::str::from_utf8(&bytes).map_err(|_| LAYOUT)?)?;
@@ -567,7 +584,10 @@ pub(super) async fn inspect(from: &str, platform: &str) -> Result<Deployment, &'
         controller,
         dashboard,
         postgres_id: String::new(),
+        postgres_volume_major: None,
         controller_id: String::new(),
+        controller_user: String::new(),
+        controller_env: None,
         controller_ip: String::new(),
     })
 }
@@ -579,6 +599,8 @@ mod tests {
     fn ambiguous_profiles_and_override_files_are_not_deployment_evidence() {
         for text in [
             "COMPOSE_PROFILES='rustbgpd' # selected speaker",
+            "POSTGRES_PASSWORD=\"abc\\\"def\"\nCOMPOSE_PROFILES: rustbgpd",
+            "POSTGRES_PASSWORD: 'a=b#c'\nCOMPOSE_PROFILES=rustbgpd",
             "COMPOSE_PROFILES=\"rustbgpd\"#comment",
             "COMPOSE_PROFILES='rustbgpd'",
         ] {
@@ -586,6 +608,8 @@ mod tests {
         }
         for text in [
             "COMPOSE_PROFILES='rustbgpd' extra # not a comment",
+            "POSTGRES_PASSWORD=\"abc\\\"\nCOMPOSE_PROFILES=rustbgpd",
+            "OTHER='multiline\nCOMPOSE_PROFILES=rustbgpd",
             "COMPOSE_PROFILES=\"gobgp\"suffix",
             "COMPOSE_PROFILES=both",
             "COMPOSE_PROFILES=gobgp\nCOMPOSE_PROFILES=rustbgpd",
@@ -715,7 +739,10 @@ mod tests {
                     true,
                     user,
                     network,
-                    mounts
+                    mounts,
+                    {},
+                    [],
+                    {}
                 ])
                 .to_string(),
             );
@@ -1032,7 +1059,10 @@ mod tests {
                 true,
                 user,
                 network,
-                []
+                [],
+                {},
+                [],
+                {}
             ])
             .to_string()
         };

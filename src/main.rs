@@ -205,15 +205,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         tracing::info!(owner = %owner, "controller fence acquired");
     }
-    let blackhole = &config.settings.blackhole;
-    let leased_flowspec = config
-        .settings
-        .bgp
-        .rustbgpd
-        .as_ref()
-        .is_some_and(|rustbgpd| rustbgpd.leased_flowspec);
-    let lease_seconds = ((blackhole.enabled && blackhole.leased) || leased_flowspec)
-        .then_some(blackhole.lease_seconds);
+    let lease_seconds = config.settings.injection_lease_seconds();
     let announcer: Arc<dyn prefixd::bgp::FlowSpecAnnouncer> =
         Arc::new(fence::FencedAnnouncer::new(
             speaker_factory(&config.settings.bgp, lease_seconds).await?,

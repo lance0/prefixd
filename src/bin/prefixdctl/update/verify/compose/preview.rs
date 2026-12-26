@@ -1,7 +1,7 @@
 //! Plan preflight for Compose files, rendered services and running containers.
 use super::super::{capture, plan::Plan, policy::valid_digest};
 use super::{
-    BASE, Deployment, INVENTORY, Project, ProjectError, RUNNING, UNKNOWN, any_shadows, docker,
+    BASE, Deployment, INVENTORY, OVERRIDES, Project, ProjectError, RUNNING, UNKNOWN, docker,
     expected_mounts, expected_network, observed_mounts, parse_project, source_ref,
 };
 use serde_json::Value;
@@ -15,9 +15,8 @@ const CURRENT_HTTPS: &str = include_str!("../../../../../../docker-compose.https
 const CURRENT_LAB: &str = include_str!("../../../../../../docker-compose.lab.yml");
 const CURRENT_FASTNETMON: &str = include_str!("../../../../../../docker-compose.fastnetmon.yml");
 // sha256sum of the unmodified files in the two published source tags.
-const OLD_BASE_0310: &str = "f96e297d720ddfc59498ae13a9823d5e50a1b442c8c00399bf0feede5144454f";
-const OLD_BASE_0311: &str = "bfd23f7b88de944c6ee637a60faafd6c8776f18f6540abc7df0dd4255b96e4ba";
-const OLD_LAB_0311: &str = "dbfc24b401750ec021634555f5e456a2e5d6adab33691b1c1631a6bfd1c13050";
+// v0.31.0 and v0.31.1 shipped the same template. v0.30.0 had none.
+const POSTGRES_031: &str = "e53c5e5a2f7b5a6b71d82e210803c567d0b8c8b27deb9161b1d2027238dcbe9e";
 fn digest_of(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(bytes))
@@ -28,18 +27,6 @@ const ROUTER: &str = "docker-compose.router.yml";
 const HTTPS: &str = "docker-compose.https.yml";
 const LAB: &str = "docker-compose.lab.yml";
 const FASTNETMON: &str = "docker-compose.fastnetmon.yml";
-
-const FORBIDDEN_FILES: &[&str] = &[
-    "compose.yaml",
-    "compose.yml",
-    "docker-compose.yaml",
-    "compose.override.yaml",
-    "compose.override.yml",
-    "docker-compose.override.yaml",
-    "docker-compose.override.yml",
-];
-
-use super::OVERRIDES;
 
 const GOBGP: &str = "GoBGP installs cannot be upgraded with this command yet; follow the Compose upgrade guide instead.";
 const SHELL_OVERRIDE: &str = "Shell environment variables override Compose or Docker settings; unset them and run the command again.";
@@ -53,11 +40,8 @@ const POSTGRES_FILE_LAYOUT: &str = "The PostgreSQL Compose template does not mat
 const OVERLAY_LAYOUT: &str = "A selected Compose overlay does not match a known release layout; restore the shipped overlay file.";
 const PROJECT_NAME: &str = "The Compose project name is missing or invalid; set COMPOSE_PROJECT_NAME to lowercase letters, digits, dashes, or underscores.";
 const DATABASE_ADDRESS: &str = "The controller points at a database address other than the bundled PostgreSQL service; restore the shipped DATABASE_URL.";
-const DATABASE_PASSWORD: &str = "The controller database URL does not match the PostgreSQL service password; restore the shipped Compose files.";
 const POSTGRES_PORT: &str = "The PostgreSQL service publishes a host port; remove the port mapping so the database stays private to the Compose network.";
-const POSTGRES_LAYOUT: &str =
-    "The PostgreSQL service does not match a shipped layout; restore the shipped Compose files.";
-const POSTGRES_MOUNTS: &str = "The PostgreSQL service mounts differ from the shipped layout; restore the shipped Compose files.";
+const POSTGRES_MOUNTS: &str = "PostgreSQL is not using the expected named data volume; restore the volume for the running server major.";
 const CONTROLLER_USER: &str = "The controller service user differs from the shipped layout; restore the shipped Compose files.";
 const CONTROLLER_ENTRYPOINT: &str = "The controller service entrypoint differs from the shipped layout; restore the shipped Compose files.";
 const CONTROLLER_GRACE: &str = "The controller stop grace period differs from the shipped layout; restore the shipped Compose files.";
@@ -73,11 +57,7 @@ const INIT_MOUNTS: &str =
 const DASHBOARD_LAYOUT: &str =
     "The dashboard service does not match the shipped layout; restore the shipped Compose files.";
 const IMAGE_SELECTION: &str = "Compose selects an image other than the source release; restore the shipped image settings in .env and the Compose files.";
-const SPEAKER_LAYOUT: &str =
-    "The speaker service does not match a shipped layout; restore the shipped Compose files.";
-const SPEAKER_MOUNTS: &str =
-    "The speaker service mounts differ from the shipped layout; restore the shipped Compose files.";
-const EXTRA_SERVICE: &str = "The Compose project includes a service that no shipped file defines; remove custom services and use only the shipped Compose files.";
+const SOCKET: &str = "The speaker and controller do not share the rustbgpd socket volume; restore the shared runtime mount.";
 const UNSAFE_SERVICE: &str = "A Compose service requests privileged access or mounts the Docker socket; remove it and use the shipped Compose files.";
 const OVERLAY_CONFLICT: &str = "The selected Compose overlays conflict with each other; use the shipped overlay files as documented.";
 const DUPLICATE_SERVICE: &str =
@@ -109,6 +89,8 @@ enum DriftField {
     Mounts,
     Network,
     Stopped,
+    Missing,
+    NotRunning,
 }
 
 fn drift_reason(service: &str, field: DriftField) -> &'static str {
@@ -118,29 +100,31 @@ fn drift_reason(service: &str, field: DriftField) -> &'static str {
         ($name:literal) => {
             match field {
                 Image => concat!(
-                    "The ",
                     $name,
                     " image differs from Compose; restore the shipped image."
                 ),
                 User => concat!(
-                    "The ",
                     $name,
                     " user differs from Compose; restore the shipped user."
                 ),
                 Mounts => concat!(
-                    "The ",
                     $name,
                     " mounts differ from Compose; restore the shipped mounts."
                 ),
                 Network => concat!(
-                    "The ",
                     $name,
                     " network differs from Compose; restore the shipped network."
                 ),
-                Stopped => concat!(
-                    "The ",
+                Stopped => concat!($name, " container stopped; check its logs and restart it."),
+                Missing => concat!(
+                    "The Compose project is missing the ",
                     $name,
-                    " container stopped; check its logs and restart it."
+                    " service; restore the shipped Compose files."
+                ),
+                NotRunning => concat!(
+                    "The running Compose project is missing the ",
+                    $name,
+                    " container; start the stack from the current Compose files before upgrading."
                 ),
             }
         };
@@ -150,83 +134,15 @@ fn drift_reason(service: &str, field: DriftField) -> &'static str {
         "rustbgpd" => reason!("speaker"),
         "postgres" => reason!("PostgreSQL"),
         "dashboard" => reason!("dashboard"),
+        "init" => reason!("init"),
         _ => reason!("auxiliary service"),
     }
 }
 
-fn service_reason(service: &str, running: bool) -> &'static str {
-    match (service, running) {
-        ("prefixd-rustbgpd", true) => {
-            "The running Compose project is missing the controller container; start the stack from the current Compose files before upgrading."
-        }
-        ("rustbgpd", true) => {
-            "The running Compose project is missing the speaker container; start the stack from the current Compose files before upgrading."
-        }
-        ("postgres", true) => {
-            "The running Compose project is missing the PostgreSQL container; start the stack from the current Compose files before upgrading."
-        }
-        ("dashboard", true) => {
-            "The running Compose project is missing the dashboard container; start the stack from the current Compose files before upgrading."
-        }
-        (_, true) => {
-            "The running Compose project is missing a container for a rendered service; start the stack from the current Compose files before upgrading."
-        }
-        ("prefixd-rustbgpd", false) => {
-            "The Compose project is missing the controller service; restore the shipped Compose files."
-        }
-        ("rustbgpd", false) => {
-            "The Compose project is missing the speaker service; restore the shipped Compose files."
-        }
-        ("postgres", false) => {
-            "The Compose project is missing the PostgreSQL service; restore the shipped Compose files."
-        }
-        ("dashboard", false) => {
-            "The Compose project is missing the dashboard service; restore the shipped Compose files."
-        }
-        ("init", false) => {
-            "The Compose project is missing the init service; restore the shipped Compose files."
-        }
-        ("nginx", false) => {
-            "The Compose project is missing the nginx service; restore the shipped Compose files."
-        }
-        ("prometheus", false) => {
-            "The Compose project is missing the Prometheus service; restore the shipped Compose files."
-        }
-        ("grafana", false) => {
-            "The Compose project is missing the Grafana service; restore the shipped Compose files."
-        }
-        ("frr", false) => {
-            "The Compose project is missing the lab router service; restore the shipped Compose files."
-        }
-        ("fastnetmon", false) => {
-            "The Compose project is missing the FastNetMon service; restore the shipped Compose files."
-        }
-        (_, false) => "A required Compose service is missing; restore the shipped Compose files.",
-    }
-}
-
-// Reuse the same static sentences for both missing checks and test controls.
-fn missing_service_reason(service: &str) -> &'static str {
-    service_reason(service, false)
-}
-
-fn missing_running_reason(service: &str) -> &'static str {
-    service_reason(service, true)
-}
-
-pub(super) struct RunningIdentity {
-    pub(super) controller_image: String,
-    pub(super) dashboard_image: String,
-    pub(super) postgres_id: String,
-    pub(super) controller_id: String,
-    pub(super) controller_ip: String,
-}
-
 pub(super) async fn run(from: &str, platform: &str, plan: &mut Plan) -> Option<Deployment> {
-    let mut identity_safe = true;
-    if OVERRIDES.iter().any(|key| env::var_os(key).is_some()) {
+    let overridden = OVERRIDES.iter().any(|key| env::var_os(key).is_some());
+    if overridden {
         plan.refuse(SHELL_OVERRIDE);
-        identity_safe = false;
     }
     let cwd = match env::current_dir() {
         Ok(cwd) => cwd,
@@ -235,16 +151,7 @@ pub(super) async fn run(from: &str, platform: &str, plan: &mut Plan) -> Option<D
             return None;
         }
     };
-    let mut extra_file = false;
-    for name in FORBIDDEN_FILES {
-        if !matches!(
-            cwd.join(name).symlink_metadata(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound
-        ) {
-            extra_file = true;
-        }
-    }
-    if extra_file {
+    if super::extra_compose_file(&cwd) {
         plan.refuse(EXTRA_COMPOSE_FILE);
     }
     let env_bytes = match super::local(&cwd.join(".env")) {
@@ -268,9 +175,7 @@ pub(super) async fn run(from: &str, platform: &str, plan: &mut Plan) -> Option<D
             return None;
         }
     };
-    if refuse_unsupported(project.profile, plan) {
-        identity_safe = false;
-    }
+    let unsupported = refuse_unsupported(project.profile, plan);
     for file in [BASE, POSTGRES]
         .into_iter()
         .chain(project.overlays.iter().copied())
@@ -280,7 +185,7 @@ pub(super) async fn run(from: &str, platform: &str, plan: &mut Plan) -> Option<D
             continue;
         };
         match file {
-            BASE if !known_base_file(&bytes) => plan.refuse(BASE_LAYOUT),
+            BASE if !known_applications(&bytes, CURRENT_BASE) => plan.refuse(BASE_LAYOUT),
             POSTGRES if !known_postgres_file(&bytes) => plan.refuse(POSTGRES_FILE_LAYOUT),
             BASE | POSTGRES => (),
             name if !known_overlay_file(name, &bytes) => plan.refuse(OVERLAY_LAYOUT),
@@ -295,13 +200,12 @@ pub(super) async fn run(from: &str, platform: &str, plan: &mut Plan) -> Option<D
         plan.refuse(PROJECT_NAME);
         return None;
     }
-    if project.profile == "rustbgpd" {
-        review_layout(&config, &project, from, plan);
-    } else {
+    if unsupported {
         review_common(&config, plan);
         return None;
     }
-    let (data, expected) = match running_data(&config, &project).await {
+    review_layout(&config, &project, from, plan);
+    let (data, expected) = match running_data(&config).await {
         Ok(running) => running,
         Err(LookupError::NoProject) => {
             plan.unknown(NO_PROJECT);
@@ -312,19 +216,8 @@ pub(super) async fn run(from: &str, platform: &str, plan: &mut Plan) -> Option<D
             return None;
         }
     };
-    let identity = review_running(&config, &project, &data, expected, plan)?;
-    if !identity_safe {
-        return None;
-    }
-    Some(Deployment {
-        profile: project.profile.to_owned(),
-        platform: platform.to_owned(),
-        controller: identity.controller_image,
-        dashboard: identity.dashboard_image,
-        postgres_id: identity.postgres_id,
-        controller_id: identity.controller_id,
-        controller_ip: identity.controller_ip,
-    })
+    let deployment = review_running(&config, &data, expected, platform, plan)?;
+    (!overridden).then_some(deployment)
 }
 
 fn preview_project(text: &str) -> Result<Project<'_>, &'static str> {
@@ -344,268 +237,152 @@ fn refuse_unsupported(profile: &str, plan: &mut Plan) -> bool {
     }
 }
 
-fn known_base_file(bytes: &[u8]) -> bool {
-    CURRENT_BASE.as_bytes() == bytes
-        || matches!(digest_of(bytes).as_str(), OLD_BASE_0310 | OLD_BASE_0311)
+// Compare only the definitions used to create the replacement containers.
+// The rendered image is checked against the signed source separately.
+fn known_applications(bytes: &[u8], template: &str) -> bool {
+    if bytes == template.as_bytes() {
+        return true;
+    }
+    let Some(mut actual) = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| serde_saphyr::from_str::<Value>(text).ok())
+    else {
+        return false;
+    };
+    let Ok(shipped) = serde_saphyr::from_str::<Value>(template) else {
+        return false;
+    };
+    for path in [
+        "/x-controller",
+        "/services/prefixd-rustbgpd",
+        "/services/init",
+        "/services/dashboard",
+    ] {
+        let expected = shipped.pointer(path);
+        // Older application templates differ only in the default release tag.
+        if let Some(service) = actual.pointer_mut(path)
+            && let Some(image) = service.get_mut("image")
+            && let Some(default) = expected.and_then(|e| e.get("image"))
+            && let Some((repo, _)) = default.as_str().and_then(|s| s.rsplit_once(':'))
+            && matches!(
+                image.as_str().and_then(|s| s.strip_prefix(repo)),
+                Some(":0.31.0}" | ":0.31.1}")
+            )
+        {
+            *image = default.clone();
+        }
+        if actual.pointer(path) != expected {
+            return false;
+        }
+    }
+    true
 }
 
 fn known_postgres_file(bytes: &[u8]) -> bool {
-    CURRENT_POSTGRES.as_bytes() == bytes
+    CURRENT_POSTGRES.as_bytes() == bytes || digest_of(bytes) == POSTGRES_031
 }
 
 fn known_overlay_file(name: &str, bytes: &[u8]) -> bool {
-    match name {
-        INVENTORY => CURRENT_INVENTORY.as_bytes() == bytes,
-        ROUTER => CURRENT_ROUTER.as_bytes() == bytes,
-        HTTPS => CURRENT_HTTPS.as_bytes() == bytes,
-        LAB => CURRENT_LAB.as_bytes() == bytes || digest_of(bytes) == OLD_LAB_0311,
-        FASTNETMON => CURRENT_FASTNETMON.as_bytes() == bytes,
-        _ => false,
-    }
+    let template = match name {
+        INVENTORY => CURRENT_INVENTORY,
+        ROUTER => CURRENT_ROUTER,
+        HTTPS => CURRENT_HTTPS,
+        LAB => CURRENT_LAB,
+        FASTNETMON => CURRENT_FASTNETMON,
+        _ => return false,
+    };
+    known_applications(bytes, template)
 }
 
-fn known_postgres_images() -> [&'static str; 2] {
-    let mut images = [None, None];
-    for line in CURRENT_POSTGRES.lines() {
-        let Some(image) = line.trim().strip_prefix("image: ") else {
-            continue;
-        };
-        let image = image.trim();
-        if image.starts_with("postgres:16.") {
-            images[0] = Some(image);
-        } else if image.starts_with("postgres:18.") {
-            images[1] = Some(image);
-        }
-    }
-    [images[0].unwrap_or(""), images[1].unwrap_or("")]
-}
-
-fn volume_mount(entry: &Value, target: &str, source: &str, read_only: bool, nocopy: bool) -> bool {
-    entry["type"] == "volume"
-        && entry["source"].as_str() == Some(source)
-        && entry["target"].as_str() == Some(target)
-        && entry["read_only"].as_bool().unwrap_or(false) == read_only
-        && entry["volume"]["nocopy"].as_bool().unwrap_or(false) == nocopy
-}
-
-fn bind_mount(entry: &Value, target: &str, suffix: &str, read_only: bool) -> bool {
-    entry["type"] == "bind"
-        && entry["target"].as_str() == Some(target)
-        && entry["read_only"].as_bool().unwrap_or(false) == read_only
-        && entry["source"].as_str().is_some_and(|source| {
-            let source = super::normalize_path(source);
-            source == suffix || source.ends_with(&format!("/{suffix}"))
-        })
-}
-
-fn postgres_mounts_ok(postgres: &Value, major: u16) -> bool {
-    let Some(entries) = postgres["volumes"].as_array() else {
-        return false;
-    };
-    if entries.len() != 4 || any_shadows(entries, "target") {
-        return false;
-    }
-    let data = if major == 16 {
-        entries.iter().any(|entry| {
-            volume_mount(
-                entry,
-                "/var/lib/postgresql/data",
-                "postgres-data",
-                false,
-                true,
-            )
-        })
-    } else {
-        entries
-            .iter()
-            .any(|entry| volume_mount(entry, "/var/lib/postgresql", "postgres18-data", false, true))
-    };
-    data && entries.iter().any(|entry| {
-        bind_mount(
-            entry,
-            "/postgres-guard.sh",
-            "scripts/postgres-guard.sh",
-            true,
-        )
-    }) && entries
-        .iter()
-        .any(|entry| volume_mount(entry, "/pg16", "postgres-data", true, true))
-        && entries
-            .iter()
-            .any(|entry| volume_mount(entry, "/pg18", "postgres18-data", true, true))
-}
-
-fn review_postgres(postgres: &Value, plan: &mut Plan) {
-    let published_port = match &postgres["ports"] {
-        Value::Null => false,
-        Value::Array(ports) => !ports.is_empty(),
-        _ => true,
-    };
-    if published_port {
-        plan.refuse(POSTGRES_PORT);
-    }
-    let environment = &postgres["environment"];
-    let env_ok = environment["POSTGRES_USER"].as_str() == Some("prefixd")
-        && environment["POSTGRES_DB"].as_str() == Some("prefixd")
-        && environment["POSTGRES_PASSWORD"]
-            .as_str()
-            .is_some_and(|password| !password.is_empty());
-    let entrypoint_ok =
-        postgres["entrypoint"] == serde_json::json!(["/bin/bash", "/postgres-guard.sh"]);
-    let health_ok = postgres["healthcheck"]["test"]
-        .as_array()
-        .is_some_and(|test| {
-            test.first().and_then(Value::as_str) == Some("CMD-SHELL")
-                && test
-                    .get(1)
-                    .and_then(Value::as_str)
-                    .is_some_and(|command| command.contains("pg_isready"))
-        });
-    let networks_ok = postgres["network_mode"].is_null()
-        && match postgres["networks"].as_object() {
-            Some(networks) => {
-                networks.is_empty() || (networks.len() == 1 && networks.contains_key("default"))
-            }
-            None => postgres["networks"].is_null(),
-        }
-        && postgres["user"].is_null();
-    if !env_ok || !entrypoint_ok || !health_ok || !networks_ok {
-        plan.refuse(POSTGRES_LAYOUT);
-    }
-    let [pg16, pg18] = known_postgres_images();
-    let major = match postgres["image"].as_str() {
-        Some(image) if image == pg16 => Some(16),
-        Some(image) if image == pg18 => Some(18),
-        _ => None,
-    };
-    match major {
-        Some(major) => {
-            if !postgres_mounts_ok(postgres, major) {
-                plan.refuse(POSTGRES_MOUNTS);
-            }
-        }
-        None => plan.refuse(POSTGRES_LAYOUT),
-    }
-}
-
-fn review_database(controller: &Value, postgres: Option<&Value>, plan: &mut Plan) {
-    let url = controller["environment"]["DATABASE_URL"].as_str();
-    let Some(url) = url else {
-        plan.refuse(DATABASE_ADDRESS);
-        return;
-    };
-    let Some(rest) = url.strip_prefix("postgres://prefixd:") else {
-        plan.refuse(DATABASE_ADDRESS);
-        return;
-    };
-    let Some((password, host)) = rest.rsplit_once('@') else {
-        plan.refuse(DATABASE_ADDRESS);
-        return;
-    };
-    if password.is_empty() || host != "postgres:5432/prefixd" {
-        plan.refuse(DATABASE_ADDRESS);
-        return;
-    }
-    if let Some(expected) = postgres
-        .map(|service| &service["environment"]["POSTGRES_PASSWORD"])
-        .and_then(Value::as_str)
-        && expected != password
-    {
-        plan.refuse(DATABASE_PASSWORD);
-    }
+fn bind_mount(entries: &[Value], target: &str, suffix: &str) -> bool {
+    entries.iter().any(|entry| {
+        entry["type"] == "bind"
+            && entry["target"] == target
+            && entry["read_only"] == true
+            && entry["source"].as_str().is_some_and(|source| {
+                std::path::Path::new(super::normalize_path(source)).ends_with(suffix)
+            })
+    })
 }
 
 fn review_common(config: &Value, plan: &mut Plan) {
-    let Some(services) = config["services"].as_object() else {
-        plan.refuse(BASE_LAYOUT);
-        return;
-    };
-    let postgres = services.get("postgres");
-    if let Some(postgres) = postgres {
-        review_postgres(postgres, plan);
+    let services = &config["services"];
+    let ports = &services["postgres"]["ports"];
+    if !ports.is_null() && !ports.as_array().is_some_and(Vec::is_empty) {
+        plan.refuse(POSTGRES_PORT);
     }
-    let controller_name = if services.contains_key("prefixd-gobgp") {
-        "prefixd-gobgp"
-    } else {
-        "prefixd-rustbgpd"
-    };
-    if let Some(controller) = services.get(controller_name) {
-        review_database(controller, postgres, plan);
+    for name in ["prefixd-rustbgpd", "prefixd-gobgp"] {
+        if let Some(controller) = services.get(name) {
+            let url = controller["environment"]["DATABASE_URL"]
+                .as_str()
+                .and_then(|s| reqwest::Url::parse(s).ok());
+            if !url.is_some_and(|url| {
+                url.scheme() == "postgres"
+                    && url.username() == "prefixd"
+                    && url.host_str() == Some("postgres")
+                    && url.port() == Some(5432)
+                    && url.path() == "/prefixd"
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            }) {
+                plan.refuse(DATABASE_ADDRESS);
+            }
+        }
     }
 }
 
+// Exact counts plus distinct required targets exclude duplicate and shadow mounts.
 fn controller_mounts_ok(controller: &Value, overlays: &[&str]) -> bool {
     let Some(entries) = controller["volumes"].as_array() else {
         return false;
     };
-    if any_shadows(entries, "target") {
-        return false;
-    }
-    let fastnetmon = overlays.contains(&FASTNETMON);
     let inventory = overlays.contains(&INVENTORY);
-    let mut seen = std::collections::BTreeSet::new();
-    for entry in entries {
-        let Some(target) = entry["target"].as_str() else {
-            return false;
-        };
-        if !seen.insert(target) {
-            return false;
-        }
-        let ok = match target {
-            "/etc/prefixd" => volume_mount(entry, target, "prefixd-config", false, true),
-            "/data" => volume_mount(entry, target, "prefixd-data", false, true),
-            "/run/rustbgpd" => volume_mount(entry, target, "rustbgpd-runtime", false, true),
-            "/etc/prefixd/prefixd.yaml" => bind_mount(
-                entry,
-                target,
-                if fastnetmon {
-                    "lab/compose/prefixd-dry-run.yaml"
-                } else {
-                    "configs/prefixd.yaml"
-                },
-                true,
-            ),
-            "/etc/prefixd/inventory.yaml" => {
-                inventory && bind_mount(entry, target, "configs/inventory.yaml", true)
-            }
-            _ => false,
-        };
-        if !ok {
-            return false;
-        }
-    }
+    let config = if overlays.contains(&FASTNETMON) {
+        "lab/compose/prefixd-dry-run.yaml"
+    } else {
+        "configs/prefixd.yaml"
+    };
+    entries.len() == 4 + usize::from(inventory)
+        && writable_mounts(controller, entries)
+        && bind_mount(entries, "/etc/prefixd/prefixd.yaml", config)
+        && (!inventory
+            || bind_mount(
+                entries,
+                "/etc/prefixd/inventory.yaml",
+                "configs/inventory.yaml",
+            ))
+}
+
+pub(super) fn controller_checks(controller: &Value, from: &str) -> [(bool, &'static str); 4] {
     [
-        "/etc/prefixd",
-        "/etc/prefixd/prefixd.yaml",
-        "/data",
-        "/run/rustbgpd",
+        (controller["user"] == "999:999", CONTROLLER_USER),
+        (
+            controller["entrypoint"].is_null()
+                || controller["entrypoint"] == serde_json::json!(["prefixd"]),
+            CONTROLLER_ENTRYPOINT,
+        ),
+        (
+            matches!(
+                controller["stop_grace_period"].as_str(),
+                Some("1m5s" | "65s")
+            ) || controller["stop_grace_period"].as_u64() == Some(65_000_000_000),
+            CONTROLLER_GRACE,
+        ),
+        (
+            from == "0.29.1"
+                || controller["healthcheck"]["test"][1]
+                    .as_str()
+                    .is_some_and(|value| value.contains("GET /v1/ready ")),
+            CONTROLLER_HEALTH,
+        ),
     ]
-    .iter()
-    .all(|target| seen.contains(target))
-        && (!inventory || seen.contains("/etc/prefixd/inventory.yaml"))
 }
 
 fn controller_review(controller: &Value, project: &Project<'_>, from: &str, plan: &mut Plan) {
-    if controller["user"] != "999:999" {
-        plan.refuse(CONTROLLER_USER);
-    }
-    let entrypoint_ok = controller["entrypoint"].is_null()
-        || controller["entrypoint"] == serde_json::json!(["prefixd"]);
-    if !entrypoint_ok {
-        plan.refuse(CONTROLLER_ENTRYPOINT);
-    }
-    if !matches!(
-        controller["stop_grace_period"].as_str(),
-        Some("1m5s" | "65s")
-    ) {
-        plan.refuse(CONTROLLER_GRACE);
-    }
-    if from != "0.29.1"
-        && !controller["healthcheck"]["test"][1]
-            .as_str()
-            .is_some_and(|value| value.contains("GET /v1/ready "))
-    {
-        plan.refuse(CONTROLLER_HEALTH);
+    for (valid, reason) in controller_checks(controller, from) {
+        if !valid {
+            plan.refuse(reason);
+        }
     }
     if controller["environment"]["PREFIXD_API"].as_str() != Some("http://127.0.0.1:8080") {
         plan.refuse(CONTROLLER_ENV);
@@ -632,33 +409,26 @@ fn controller_review(controller: &Value, project: &Project<'_>, from: &str, plan
     }
 }
 
-fn init_mounts_ok(init: &Value) -> bool {
-    let Some(entries) = init["volumes"].as_array() else {
-        return false;
-    };
-    if entries.len() != 3 || any_shadows(entries, "target") {
-        return false;
-    }
-    entries
-        .iter()
-        .any(|entry| volume_mount(entry, "/etc/prefixd", "prefixd-config", false, true))
+fn writable_mounts(service: &Value, entries: &[Value]) -> bool {
+    super::application_mounts(service)
+        && super::runtime_mount(service)
         && entries
             .iter()
-            .any(|entry| volume_mount(entry, "/data", "prefixd-data", false, true))
-        && entries
-            .iter()
-            .any(|entry| volume_mount(entry, "/run/rustbgpd", "rustbgpd-runtime", false, true))
+            .all(|entry| entry["type"] != "volume" || entry["read_only"] != true)
 }
 
 fn init_review(init: &Value, controller: Option<&Value>, plan: &mut Plan) {
     let shape_ok = init["user"] == "0:0"
         && init["entrypoint"] == serde_json::json!(["/usr/local/bin/prefixd-init"])
-        && init["command"] == serde_json::json!([])
+        && (init["command"].is_null() || init["command"].as_array().is_some_and(Vec::is_empty))
         && controller.is_none_or(|controller| init["image"] == controller["image"]);
     if !shape_ok {
         plan.refuse(INIT_LAYOUT);
     }
-    if !init_mounts_ok(init) {
+    if !init["volumes"]
+        .as_array()
+        .is_some_and(|entries| entries.len() == 3 && writable_mounts(init, entries))
+    {
         plan.refuse(INIT_MOUNTS);
     }
 }
@@ -684,132 +454,6 @@ fn dashboard_review(dashboard: &Value, from: &str, plan: &mut Plan) {
     }
 }
 
-fn valid_image_ref(image: &str, repo: &str) -> bool {
-    let Some(rest) = image.strip_prefix(repo) else {
-        return false;
-    };
-    if let Some((tag, digest)) = rest.split_once('@') {
-        valid_digest(digest)
-            && (tag.is_empty() || tag.strip_prefix(':').is_some_and(|tag| !tag.is_empty()))
-    } else {
-        rest.strip_prefix(':').is_some_and(|tag| !tag.is_empty())
-    }
-}
-
-fn speaker_ports_ok(ports: &Value, cleared: bool) -> bool {
-    if cleared {
-        return ports.is_null() || ports.as_array().is_some_and(Vec::is_empty);
-    }
-    ports.as_array().is_some_and(|ports| {
-        ports.len() == 1
-            && ports[0]["target"].as_u64() == Some(179)
-            && (ports[0]["published"].as_str() == Some("179")
-                || ports[0]["published"].as_u64() == Some(179))
-    })
-}
-
-fn speaker_mounts_ok(speaker: &Value) -> bool {
-    let Some(entries) = speaker["volumes"].as_array() else {
-        return false;
-    };
-    entries.len() == 2
-        && !any_shadows(entries, "target")
-        && entries.iter().any(|entry| {
-            bind_mount(
-                entry,
-                "/etc/rustbgpd/config.toml",
-                "configs/rustbgpd.toml",
-                true,
-            )
-        })
-        && entries
-            .iter()
-            .any(|entry| volume_mount(entry, "/run/rustbgpd", "rustbgpd-runtime", false, true))
-}
-
-fn speaker_review(speaker: &Value, project: &Project<'_>, plan: &mut Plan) {
-    if !speaker["image"]
-        .as_str()
-        .is_some_and(|image| valid_image_ref(image, "ghcr.io/lance0/rustbgpd"))
-    {
-        plan.refuse(SPEAKER_LAYOUT);
-    }
-    let router = project.overlays.contains(&ROUTER);
-    let lab = project.overlays.contains(&LAB);
-    let fastnetmon = project.overlays.contains(&FASTNETMON);
-    let command_ok =
-        speaker["command"] == serde_json::json!(["rustbgpd", "/etc/rustbgpd/config.toml"]);
-    let health_ok = speaker["healthcheck"]["test"]
-        .as_array()
-        .is_some_and(|test| {
-            test.first().and_then(Value::as_str) == Some("CMD")
-                && test.get(1).and_then(Value::as_str) == Some("rbgp")
-                && test
-                    .iter()
-                    .any(|value| value.as_str() == Some("unix:///run/rustbgpd/grpc.sock"))
-        });
-    let empty_ports =
-        |ports: &Value| ports.is_null() || ports.as_array().is_some_and(Vec::is_empty);
-    let shape_ok = if router && lab {
-        false
-    } else if router {
-        speaker["network_mode"] == "host"
-            && speaker["networks"].is_null()
-            && empty_ports(&speaker["ports"])
-            && speaker["user"] == "0:0"
-            && speaker["entrypoint"]
-                == serde_json::json!([
-                    "setpriv",
-                    "--reuid=999",
-                    "--regid=999",
-                    "--clear-groups",
-                    "--inh-caps=-all,+net_bind_service",
-                    "--ambient-caps=-all,+net_bind_service",
-                    "--bounding-set=-all,+net_bind_service",
-                    "--no-new-privs",
-                    "--"
-                ])
-            && speaker["cap_drop"] == serde_json::json!(["ALL"])
-            && speaker["cap_add"]
-                == serde_json::json!([
-                    "NET_BIND_SERVICE",
-                    "SETUID",
-                    "SETGID",
-                    "SETPCAP",
-                    "DAC_OVERRIDE"
-                ])
-            && command_ok
-            && health_ok
-    } else if lab {
-        speaker["network_mode"].is_null()
-            && speaker["networks"] == serde_json::json!({"lab": {"ipv4_address": "192.0.2.2"}})
-            && empty_ports(&speaker["ports"])
-            && speaker["user"] == "999:999"
-            && speaker["entrypoint"].is_null()
-            && command_ok
-            && health_ok
-    } else {
-        speaker["network_mode"].is_null()
-            && match speaker["networks"].as_object() {
-                Some(networks) => {
-                    networks.is_empty() || (networks.len() == 1 && networks.contains_key("default"))
-                }
-                None => speaker["networks"].is_null(),
-            }
-            && speaker_ports_ok(&speaker["ports"], fastnetmon)
-            && speaker["user"] == "999:999"
-            && speaker["entrypoint"].is_null()
-            && command_ok
-            && health_ok
-    };
-    if !shape_ok {
-        plan.refuse(SPEAKER_LAYOUT);
-    }
-    if !speaker_mounts_ok(speaker) {
-        plan.refuse(SPEAKER_MOUNTS);
-    }
-}
-
 fn review_layout(config: &Value, project: &Project<'_>, from: &str, plan: &mut Plan) {
     review_common(config, plan);
     let Some(services) = config["services"].as_object() else {
@@ -819,60 +463,21 @@ fn review_layout(config: &Value, project: &Project<'_>, from: &str, plan: &mut P
     if project.overlays.contains(&ROUTER) && project.overlays.contains(&LAB) {
         plan.refuse(OVERLAY_CONFLICT);
     }
-    let base = [
+    for service in [
         "prefixd-rustbgpd",
-        "rustbgpd",
         "init",
         "dashboard",
-        "nginx",
         "postgres",
-        "prometheus",
-        "grafana",
-    ];
-    for service in base {
-        if !services.contains_key(service) {
-            plan.refuse(missing_service_reason(service));
+        "rustbgpd",
+    ] {
+        match services.get(service) {
+            None => plan.refuse(drift_reason(service, DriftField::Missing)),
+            Some(_) if matches!(service, "postgres" | "rustbgpd") => (),
+            Some(value) if super::unsafe_service(value) || value["network_mode"] == "host" => {
+                plan.refuse(UNSAFE_SERVICE)
+            }
+            Some(_) => (),
         }
-    }
-    if project.overlays.contains(&LAB) && !services.contains_key("frr") {
-        plan.refuse(missing_service_reason("frr"));
-    }
-    if project.overlays.contains(&FASTNETMON) && !services.contains_key("fastnetmon") {
-        plan.refuse(missing_service_reason("fastnetmon"));
-    }
-    let mut extra = false;
-    for service in services.keys() {
-        let allowed_extra = (project.overlays.contains(&LAB) && service == "frr")
-            || (project.overlays.contains(&FASTNETMON) && service == "fastnetmon");
-        if !base.contains(&service.as_str()) && !allowed_extra {
-            extra = true;
-        }
-    }
-    if extra {
-        plan.refuse(EXTRA_SERVICE);
-    }
-    let mut unsafe_service = false;
-    for (service, value) in services {
-        let socket = value["volumes"].as_array().is_some_and(|volumes| {
-            volumes.iter().any(|volume| {
-                ["source", "target"].iter().any(|key| {
-                    volume[*key]
-                        .as_str()
-                        .is_some_and(|path| path.contains("docker.sock"))
-                })
-            })
-        });
-        let host_unmanaged = value["network_mode"] == "host"
-            && !matches!(
-                service.as_str(),
-                "prefixd-rustbgpd" | "postgres" | "dashboard" | "rustbgpd"
-            );
-        if value["privileged"] == true || socket || host_unmanaged {
-            unsafe_service = true;
-        }
-    }
-    if unsafe_service {
-        plan.refuse(UNSAFE_SERVICE);
     }
     if let Some(controller) = services.get("prefixd-rustbgpd") {
         controller_review(controller, project, from, plan);
@@ -883,14 +488,14 @@ fn review_layout(config: &Value, project: &Project<'_>, from: &str, plan: &mut P
     if let Some(dashboard) = services.get("dashboard") {
         dashboard_review(dashboard, from, plan);
     }
-    if let Some(speaker) = services.get("rustbgpd") {
-        speaker_review(speaker, project, plan);
-    }
 }
 
-struct Container {
+// Field order matches the docker inspect projection in running_data.
+#[derive(serde::Deserialize)]
+pub(super) struct Container {
+    service: String,
     image_ref: String,
-    container: String,
+    pub(super) container: String,
     image_id: String,
     running: bool,
     user: String,
@@ -898,63 +503,20 @@ struct Container {
     mounts: Value,
     networks: Value,
     environment: Option<Vec<String>>,
-    published: bool,
+    ports: Option<BTreeMap<String, Value>>,
 }
 
 #[derive(Default)]
 struct Examined {
     lines: BTreeMap<String, Container>,
-    images: BTreeMap<String, String>,
-    image_ids: BTreeMap<String, String>,
-    container_ids: BTreeMap<String, String>,
-    usable: BTreeMap<String, String>,
     drift: Vec<&'static str>,
     unknown: Vec<&'static str>,
-    old_drift: bool,
     unreadable: usize,
+    ignored: usize,
     identity_unsafe: bool,
 }
 
-fn parse_container_line(line: &[u8]) -> Option<(String, Container)> {
-    let parts: Vec<Value> = serde_json::from_slice(line).ok()?;
-    if !matches!(parts.len(), 8 | 9 | 11) {
-        return None;
-    }
-    let service = parts[0].as_str()?.to_owned();
-    let image_ref = parts[1].as_str()?.to_owned();
-    let container = parts[2].as_str()?.to_owned();
-    let image_id = parts[3].as_str()?.to_owned();
-    let running = parts[4].as_bool()?;
-    let user = parts[5].as_str()?.to_owned();
-    let network_mode = match &parts[6] {
-        Value::Null => None,
-        Value::String(mode) => Some(mode.clone()),
-        _ => return None,
-    };
-    Some((
-        service,
-        Container {
-            image_ref,
-            container,
-            image_id,
-            running,
-            user,
-            network_mode,
-            mounts: parts[7].clone(),
-            networks: parts.get(8).cloned().unwrap_or(Value::Null),
-            environment: match parts.get(9) {
-                Some(entries) => Some(serde_json::from_value(entries.clone()).ok()?),
-                None => None,
-            },
-            published: parts
-                .get(10)
-                .and_then(Value::as_object)
-                .is_some_and(|ports| !ports.is_empty()),
-        },
-    ))
-}
-
-fn examine_running(config: &Value, data: &[u8], allow_named_network: bool) -> Examined {
+fn examine_running(config: &Value, data: &[u8], preview: bool) -> Examined {
     let mut examined = Examined::default();
     let Some(services) = config["services"].as_object() else {
         examined.identity_unsafe = true;
@@ -964,18 +526,26 @@ fn examine_running(config: &Value, data: &[u8], allow_named_network: bool) -> Ex
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty())
     {
-        let Some((service, line)) = parse_container_line(raw) else {
+        let Ok(mut line) = serde_json::from_slice::<Container>(raw) else {
             examined.unreadable += 1;
             continue;
         };
+        let service = std::mem::take(&mut line.service);
+        if preview
+            && matches!(
+                service.as_str(),
+                "nginx" | "prometheus" | "grafana" | "frr" | "fastnetmon" | "fastnetmon-heartbeat"
+            )
+        {
+            examined.ignored += 1;
+            continue;
+        }
         let Some(wanted) = services.get(&service) else {
-            examined.old_drift = true;
             examined.identity_unsafe = true;
             examined.drift.push(UNEXPECTED_SERVICE);
             continue;
         };
         if examined.lines.contains_key(&service) {
-            examined.old_drift = true;
             examined.identity_unsafe = true;
             examined.drift.push(DUPLICATE_SERVICE);
             continue;
@@ -984,12 +554,10 @@ fn examine_running(config: &Value, data: &[u8], allow_named_network: bool) -> Ex
             && line.container.bytes().all(|byte| byte.is_ascii_hexdigit());
         let valid_image = valid_digest(&line.image_id);
         if !valid_container || !valid_image {
-            examined.old_drift = true;
             examined.identity_unsafe = true;
             examined.unknown.push(IDENTITY_UNKNOWN);
         }
         if !line.running {
-            examined.old_drift = true;
             examined
                 .drift
                 .push(drift_reason(&service, DriftField::Stopped));
@@ -1000,8 +568,12 @@ fn examine_running(config: &Value, data: &[u8], allow_named_network: bool) -> Ex
                 examined.identity_unsafe = true;
             }
         }
+        // A staged application upgrade leaves the database and speaker running.
+        if preview && matches!(service.as_str(), "postgres" | "rustbgpd") {
+            examined.lines.insert(service, line);
+            continue;
+        }
         if wanted["image"] != line.image_ref {
-            examined.old_drift = true;
             examined
                 .drift
                 .push(drift_reason(&service, DriftField::Image));
@@ -1010,117 +582,39 @@ fn examine_running(config: &Value, data: &[u8], allow_named_network: bool) -> Ex
             .as_str()
             .is_some_and(|user| user != line.user)
         {
-            examined.old_drift = true;
             examined
                 .drift
                 .push(drift_reason(&service, DriftField::User));
         }
-        let local_ok = line.running
-            && valid_container
-            && valid_image
-            && wanted["image"] == line.image_ref
-            && !wanted["user"]
-                .as_str()
-                .is_some_and(|user| user != line.user);
-        if local_ok {
-            examined
-                .images
-                .insert(service.clone(), line.image_id.clone());
-        }
-        if valid_image {
-            examined
-                .image_ids
-                .entry(service.clone())
-                .or_insert_with(|| line.image_id.clone());
-        }
-        if valid_container {
-            examined
-                .container_ids
-                .insert(service.clone(), line.container.clone());
-        }
-        if line.running && valid_container && valid_image {
-            examined
-                .usable
-                .insert(service.clone(), line.container.clone());
-        }
         examined.lines.insert(service, line);
     }
-    let mut drift = Vec::new();
-    let mut unknown = Vec::new();
+    let drift = &mut examined.drift;
+    let unknown = &mut examined.unknown;
     for (service, line) in &examined.lines {
+        if preview && matches!(service.as_str(), "postgres" | "rustbgpd") {
+            continue;
+        }
         let wanted = &config["services"][service];
         match (
             expected_mounts(config, wanted),
             observed_mounts(&line.mounts),
         ) {
             (Ok(expected), Ok(observed)) if expected == observed => {}
-            (Ok(_), Ok(_)) => drift.push(drift_reason(service, DriftField::Mounts)),
-            (Err(RUNNING), _) | (_, Err(RUNNING)) => {
+            (Ok(_), Ok(_)) | (Err(RUNNING), _) | (_, Err(RUNNING)) => {
                 drift.push(drift_reason(service, DriftField::Mounts))
             }
             (Err(_), _) | (_, Err(_)) => unknown.push(MOUNT_UNKNOWN),
         }
-        let network = match &line.network_mode {
-            None => Err(None),
-            Some(mode) => {
-                match expected_network(config, wanted, &examined.container_ids, allow_named_network)
-                {
-                    Ok(expected) if expected == *mode => Ok(()),
-                    Ok(_) => Err(Some(true)),
-                    Err(_) => Err(None),
-                }
-            }
-        };
-        match network {
-            Ok(()) => {}
-            Err(Some(_)) => drift.push(drift_reason(service, DriftField::Network)),
-            Err(None) => unknown.push(NETWORK_UNKNOWN),
+        match (
+            line.network_mode.as_deref(),
+            expected_network(config, wanted, &examined.lines, preview),
+        ) {
+            (Some(actual), Ok(expected)) if actual == expected => {}
+            (Some(_), Ok(_)) => drift.push(drift_reason(service, DriftField::Network)),
+            _ => unknown.push(NETWORK_UNKNOWN),
         }
     }
-    examined.drift.extend(drift);
-    examined.unknown.extend(unknown);
     examined
-}
-
-fn old_missing_required(
-    config: &Value,
-    project: &Project<'_>,
-    images: &BTreeMap<String, String>,
-) -> bool {
-    let network_owner = config["services"]
-        .get("gobgp-net")
-        .map_or(project.profile, |_| "gobgp-net");
-    [project.profile, network_owner, "postgres"]
-        .iter()
-        .any(|service| !images.contains_key(*service))
-}
-
-fn old_outcome(
-    config: &Value,
-    project: &Project<'_>,
-    examined: &Examined,
-    expected: usize,
-) -> Result<(String, String), &'static str> {
-    if examined.old_drift {
-        return Err(RUNNING);
-    }
-    if examined.images.len() + examined.unreadable != expected {
-        return Err(RUNNING);
-    }
-    if examined.unreadable == 0 && old_missing_required(config, project, &examined.images) {
-        return Err(RUNNING);
-    }
-    if !examined.drift.is_empty() {
-        return Err(RUNNING);
-    }
-    if examined.unreadable > 0 || !examined.unknown.is_empty() {
-        return Err(UNKNOWN);
-    }
-    let controller = format!("prefixd-{}", project.profile);
-    Ok((
-        examined.images.get(&controller).cloned().ok_or(RUNNING)?,
-        examined.images.get("dashboard").cloned().ok_or(RUNNING)?,
-    ))
 }
 
 enum AddressError {
@@ -1131,7 +625,7 @@ enum AddressError {
 fn controller_address(
     config: &Value,
     line: &Container,
-    containers: &BTreeMap<String, String>,
+    containers: &BTreeMap<String, Container>,
 ) -> Result<String, AddressError> {
     let wanted = &config["services"]["prefixd-rustbgpd"];
     let expected = expected_network(config, wanted, containers, true)
@@ -1139,10 +633,7 @@ fn controller_address(
     let Some(networks) = line.networks.as_object() else {
         return Err(AddressError::Unknown(CONTROLLER_IP_UNKNOWN));
     };
-    if networks.is_empty() {
-        return Err(AddressError::Unknown(CONTROLLER_IP_UNKNOWN));
-    }
-    if networks.len() != 1 {
+    if networks.len() > 1 {
         return Err(AddressError::Refuse(CONTROLLER_MULTI_NETWORK));
     }
     let (name, settings) = networks
@@ -1161,93 +652,162 @@ fn controller_address(
     Ok(ip.to_owned())
 }
 
+// Only the volume covering the live data or socket path matters. A deeper
+// mount can hide that directory even when the expected volume is present.
+fn running_volume(
+    config: &Value,
+    line: &Container,
+    source: &str,
+    target: &str,
+    path: &str,
+) -> bool {
+    let Some(name) = config["volumes"][source]["name"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+    else {
+        return false;
+    };
+    let Some(mounts) = line.mounts.as_array() else {
+        return false;
+    };
+    mounts
+        .iter()
+        .filter(|mount| {
+            mount["Destination"]
+                .as_str()
+                .is_some_and(|dest| std::path::Path::new(path).starts_with(dest))
+        })
+        .max_by_key(|mount| mount["Destination"].as_str().map(str::len))
+        .is_some_and(|mount| {
+            mount["Type"] == "volume"
+                && mount["Name"] == name
+                && mount["Destination"] == target
+                && mount["RW"] == true
+        })
+}
+
 fn review_running(
     config: &Value,
-    _project: &Project<'_>,
     data: &[u8],
     expected: usize,
+    platform: &str,
     plan: &mut Plan,
-) -> Option<RunningIdentity> {
-    let examined = examine_running(config, data, true);
-    if examined.lines.len() + examined.unreadable < expected && !examined.identity_unsafe {
-        plan.unknown(UNREADABLE_CONTAINER);
-        return None;
-    }
+) -> Option<Deployment> {
+    let mut examined = examine_running(config, data, true);
+    let incomplete = examined.unreadable > 0
+        || (!examined.identity_unsafe && examined.lines.len() + examined.ignored != expected);
     for reason in &examined.drift {
         plan.refuse(reason);
     }
     for reason in &examined.unknown {
         plan.unknown(reason);
     }
-    if examined.unreadable > 0 {
+    if incomplete {
         plan.unknown(UNREADABLE_CONTAINER);
     }
     // init exits successfully; monitoring and proxy services are not upgrade targets.
-    let mut identity_ok = !examined.identity_unsafe && examined.unreadable == 0;
+    let mut identity_ok = !examined.identity_unsafe && !incomplete;
+    let mut postgres_volume_major = None;
     for required in ["prefixd-rustbgpd", "rustbgpd", "postgres", "dashboard"] {
-        if !examined.lines.contains_key(required) && examined.unreadable == 0 {
-            plan.refuse(missing_running_reason(required));
-        }
-        if !examined.usable.contains_key(required) {
+        let Some(line) = examined.lines.get(required) else {
+            if !incomplete {
+                plan.refuse(drift_reason(required, DriftField::NotRunning));
+            }
             identity_ok = false;
-        }
-        if let Some(line) = examined.lines.get(required) {
-            if required == "postgres" && line.published {
+            continue;
+        };
+        if required == "postgres" {
+            if line.ports.as_ref().is_some_and(|ports| !ports.is_empty())
+                || line.network_mode.as_deref() == Some("host")
+            {
                 plan.refuse(POSTGRES_PORT);
             }
-            if let Some(expected) = config["services"][required]["environment"].as_object() {
-                let Some(env) = &line.environment else {
-                    plan.unknown(UNREADABLE_CONTAINER);
-                    continue;
-                };
-                for (key, value) in expected {
-                    let found = env
-                        .iter()
-                        .filter_map(|s| s.split_once('='))
-                        .find(|(k, _)| *k == key)
-                        .map(|(_, v)| v);
-                    if found != value.as_str() {
-                        plan.refuse(match key.as_str(){
+            let network = config["networks"]["default"]["name"].as_str();
+            if !network.is_some_and(|name| line.networks.get(name).is_some()) {
+                plan.refuse(DATABASE_ADDRESS);
+            }
+            let pg16 = running_volume(
+                config,
+                line,
+                "postgres-data",
+                "/var/lib/postgresql/data",
+                "/var/lib/postgresql/data",
+            );
+            let pg18 = running_volume(
+                config,
+                line,
+                "postgres18-data",
+                "/var/lib/postgresql",
+                "/var/lib/postgresql/18/docker",
+            );
+            postgres_volume_major = match (pg16, pg18) {
+                (true, false) => Some(16),
+                (false, true) => Some(18),
+                _ => {
+                    plan.refuse(POSTGRES_MOUNTS);
+                    None
+                }
+            };
+            continue;
+        }
+        if required == "rustbgpd" {
+            if !running_volume(
+                config,
+                line,
+                "rustbgpd-runtime",
+                "/run/rustbgpd",
+                "/run/rustbgpd/grpc.sock",
+            ) {
+                plan.refuse(SOCKET);
+            }
+            continue;
+        }
+        if let Some(expected) = config["services"][required]["environment"].as_object() {
+            let Some(env) = &line.environment else {
+                plan.unknown(UNREADABLE_CONTAINER);
+                continue;
+            };
+            for (key, value) in expected {
+                let found = env
+                    .iter()
+                    .filter_map(|s| s.split_once('='))
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v);
+                if found != value.as_str() {
+                    plan.refuse(match key.as_str(){
                             "DATABASE_URL" => DATABASE_ADDRESS,
-                            "POSTGRES_PASSWORD" => DATABASE_PASSWORD,
                             _ => "The running service environment differs from Compose; reconcile the deployment settings before upgrading.",
                         });
-                    }
                 }
             }
         }
     }
-    let mut controller_ip = String::new();
-    if let Some(line) = examined.lines.get("prefixd-rustbgpd") {
-        match controller_address(config, line, &examined.container_ids) {
-            Ok(ip) => controller_ip = ip,
-            Err(AddressError::Refuse(reason)) => {
-                plan.refuse(reason);
-                identity_ok = false;
-            }
-            Err(AddressError::Unknown(reason)) => {
-                plan.unknown(reason);
-                identity_ok = false;
-            }
+    let controller = examined.lines.get("prefixd-rustbgpd")?;
+    let controller_ip = match controller_address(config, controller, &examined.lines) {
+        Ok(ip) => ip,
+        Err(AddressError::Refuse(reason)) => {
+            plan.refuse(reason);
+            return None;
         }
-    } else {
-        identity_ok = false;
-    }
-    let controller_image = examined.image_ids.get("prefixd-rustbgpd")?.clone();
-    let dashboard_image = examined.image_ids.get("dashboard")?.clone();
+        Err(AddressError::Unknown(reason)) => {
+            plan.unknown(reason);
+            return None;
+        }
+    };
     if !identity_ok {
         return None;
     }
-    let require = |service: &str| examined.usable.get(service).cloned();
-    let controller_id = require("prefixd-rustbgpd")?;
-    let postgres_id = require("postgres")?;
-    require("rustbgpd")?;
-    require("dashboard")?;
-    Some(RunningIdentity {
-        controller_image,
-        dashboard_image,
-        postgres_id,
-        controller_id,
+    let controller = examined.lines.remove("prefixd-rustbgpd")?;
+    Some(Deployment {
+        profile: "rustbgpd".to_owned(),
+        platform: platform.to_owned(),
+        controller: controller.image_id,
+        dashboard: examined.lines.remove("dashboard")?.image_id,
+        postgres_id: examined.lines.remove("postgres")?.container,
+        postgres_volume_major,
+        controller_id: controller.container,
+        controller_user: controller.user,
+        controller_env: controller.environment,
         controller_ip,
     })
 }
@@ -1257,10 +817,7 @@ enum LookupError {
     Other,
 }
 
-async fn running_data(
-    config: &Value,
-    _project: &Project<'_>,
-) -> Result<(Vec<u8>, usize), LookupError> {
+async fn running_data(config: &Value) -> Result<(Vec<u8>, usize), LookupError> {
     let project_name = super::project_name(config).map_err(|_| LookupError::Other)?;
     let mut ps = docker();
     let filter = format!("label=com.docker.compose.project={project_name}");
@@ -1301,7 +858,7 @@ pub(super) async fn inspect_running(
     config: &Value,
     project: &Project<'_>,
 ) -> Result<(String, String), &'static str> {
-    let (data, expected) = match running_data(config, project).await {
+    let (data, expected) = match running_data(config).await {
         Ok(running) => running,
         Err(LookupError::NoProject) => {
             return Err("unknown: no running Compose project found");
@@ -1317,12 +874,29 @@ pub(super) fn observed(
     data: &[u8],
     expected: usize,
 ) -> Result<(String, String), &'static str> {
-    old_outcome(
-        config,
-        project,
-        &examine_running(config, data, false),
-        expected,
-    )
+    let examined = examine_running(config, data, false);
+    let mut lines = examined.lines;
+    if examined.identity_unsafe
+        || !examined.drift.is_empty()
+        || lines.len() + examined.unreadable != expected
+    {
+        return Err(RUNNING);
+    }
+    if examined.unreadable == 0
+        && (!lines.contains_key(project.profile)
+            || !lines.contains_key("postgres")
+            || (config["services"].get("gobgp-net").is_some() && !lines.contains_key("gobgp-net")))
+    {
+        return Err(RUNNING);
+    }
+    if examined.unreadable > 0 || !examined.unknown.is_empty() {
+        return Err(UNKNOWN);
+    }
+    let ctrl = format!("prefixd-{}", project.profile);
+    Ok((
+        lines.remove(&ctrl).ok_or(RUNNING)?.image_id,
+        lines.remove("dashboard").ok_or(RUNNING)?.image_id,
+    ))
 }
 
 #[cfg(test)]
@@ -1340,7 +914,6 @@ mod tests {
     }
 
     fn preview_config() -> Value {
-        let [pg16, _] = known_postgres_images();
         serde_json::json!({
             "name": "prefixd",
             "networks": {"default": {"name": "prefixd_default"}},
@@ -1386,7 +959,7 @@ mod tests {
                     "environment": {"PREFIXD_API": "http://prefixd:8080"}
                 },
                 "postgres": {
-                    "image": pg16,
+                    "image": "postgres:16.16-alpine",
                     "entrypoint": ["/bin/bash", "/postgres-guard.sh"],
                     "environment": {
                         "POSTGRES_USER": "prefixd",
@@ -1524,19 +1097,24 @@ mod tests {
 
     #[test]
     fn preview_accepts_known_compose_files_only() {
-        assert!(known_base_file(CURRENT_BASE.as_bytes()));
-        let edited = CURRENT_BASE.replacen("179:179", "1179:1179", 1);
-        assert!(!known_base_file(edited.as_bytes()));
+        assert!(known_applications(CURRENT_BASE.as_bytes(), CURRENT_BASE));
+        let edited = CURRENT_BASE.replace(
+            "container_name: prefixd-grafana",
+            "container_name: custom-grafana",
+        );
+        assert_ne!(edited, CURRENT_BASE);
+        assert!(known_applications(edited.as_bytes(), CURRENT_BASE));
         let edited = CURRENT_BASE.replace("postgres:5432/prefixd", "db.example:5432/prefixd");
-        assert!(!known_base_file(edited.as_bytes()));
+        assert!(!known_applications(edited.as_bytes(), CURRENT_BASE));
         assert!(known_postgres_file(CURRENT_POSTGRES.as_bytes()));
         assert!(known_overlay_file(INVENTORY, CURRENT_INVENTORY.as_bytes()));
         assert!(known_overlay_file(LAB, CURRENT_LAB.as_bytes()));
         assert!(!known_overlay_file(INVENTORY, CURRENT_LAB.as_bytes()));
-        assert!(!known_overlay_file(ROUTER, b"services: {}"));
-        let [pg16, pg18] = known_postgres_images();
-        assert!(pg16.starts_with("postgres:16."));
-        assert!(pg18.starts_with("postgres:18."));
+        assert!(!known_overlay_file(
+            ROUTER,
+            b"services: {dashboard: {user: root}}"
+        ));
+        assert!(!known_postgres_file(b"services: {}"));
     }
 
     #[test]
@@ -1550,10 +1128,9 @@ mod tests {
             plan.refusals
         );
 
-        let cases: [(&str, &str); 9] = [
+        let cases = [
             ("published PostgreSQL port", POSTGRES_PORT),
             ("another database address", DATABASE_ADDRESS),
-            ("database password mismatch", DATABASE_PASSWORD),
             ("controller mount", CONTROLLER_MOUNTS),
             ("controller user", CONTROLLER_USER),
             ("controller image", IMAGE_SELECTION),
@@ -1562,7 +1139,6 @@ mod tests {
                 "missing init service",
                 "The Compose project is missing the init service; restore the shipped Compose files.",
             ),
-            ("extra service", EXTRA_SERVICE),
         ];
         let mutate = |name: &str, config: &mut Value| match name {
             "published PostgreSQL port" => {
@@ -1572,10 +1148,6 @@ mod tests {
             "another database address" => {
                 config["services"]["prefixd-rustbgpd"]["environment"]["DATABASE_URL"] =
                     format!("postgres://prefixd:{SECRET}@db.example:5432/prefixd").into();
-            }
-            "database password mismatch" => {
-                config["services"]["prefixd-rustbgpd"]["environment"]["DATABASE_URL"] =
-                    "postgres://prefixd:other-secret@postgres:5432/prefixd".into();
             }
             "controller mount" => {
                 config["services"]["prefixd-rustbgpd"]["volumes"][0]["target"] =
@@ -1594,9 +1166,6 @@ mod tests {
             }
             "missing init service" => {
                 config["services"].as_object_mut().unwrap().remove("init");
-            }
-            "extra service" => {
-                config["services"]["custom"] = serde_json::json!({"image": "custom"});
             }
             _ => unreachable!(),
         };
@@ -1617,6 +1186,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn compose_command_and_duration_encodings_preserve_the_same_limits() {
+        use serde_json::json;
+        let mut config = preview_config();
+        for (command, grace, accepted) in [
+            (Value::Null, json!("65s"), true),
+            (json!([]), json!(65_000_000_000_u64), true),
+            (json!(["other"]), json!("1m5s"), false),
+            (Value::Null, json!(65), false),
+        ] {
+            config["services"]["init"]["command"] = command;
+            config["services"]["prefixd-rustbgpd"]["stop_grace_period"] = grace;
+            let mut plan = Plan::default();
+            review_layout(&config, &project(), "0.31.1", &mut plan);
+            assert_eq!(plan.refusals.is_empty(), accepted, "{:?}", plan.refusals);
+        }
+    }
     #[test]
     fn preview_layout_accepts_shipped_overlay_shapes() {
         let mut inventory = preview_config();
@@ -1644,46 +1230,6 @@ mod tests {
         let mut plan = Plan::default();
         review_layout(&inventory, &project(), "0.31.1", &mut plan);
         assert!(plan.refusals.contains(&CONTROLLER_MOUNTS));
-
-        let mut router = preview_config();
-        let speaker = &mut router["services"]["rustbgpd"];
-        speaker["network_mode"] = "host".into();
-        speaker["networks"] = Value::Null;
-        speaker["ports"] = Value::Null;
-        speaker["user"] = "0:0".into();
-        speaker["cap_drop"] = serde_json::json!(["ALL"]);
-        speaker["cap_add"] = serde_json::json!([
-            "NET_BIND_SERVICE",
-            "SETUID",
-            "SETGID",
-            "SETPCAP",
-            "DAC_OVERRIDE"
-        ]);
-        speaker["entrypoint"] = serde_json::json!([
-            "setpriv",
-            "--reuid=999",
-            "--regid=999",
-            "--clear-groups",
-            "--inh-caps=-all,+net_bind_service",
-            "--ambient-caps=-all,+net_bind_service",
-            "--bounding-set=-all,+net_bind_service",
-            "--no-new-privs",
-            "--"
-        ]);
-        let mut plan = Plan::default();
-        review_layout(
-            &router,
-            &Project {
-                profile: "rustbgpd",
-                overlays: vec![ROUTER],
-            },
-            "0.31.1",
-            &mut plan,
-        );
-        assert!(plan.refusals.is_empty(), "{:?}", plan.refusals);
-        let mut plan = Plan::default();
-        review_layout(&router, &project(), "0.31.1", &mut plan);
-        assert!(plan.refusals.contains(&SPEAKER_LAYOUT));
 
         let mut lab = preview_config();
         lab["services"].as_object_mut().unwrap().insert(
@@ -1719,11 +1265,32 @@ mod tests {
     }
 
     #[test]
+    fn staged_upgrade_leaves_old_database_and_speaker_running() {
+        let mut staged = preview_config();
+        let mut running = staged.clone();
+        let db = &mut running["services"]["postgres"];
+        db["volumes"].as_array_mut().unwrap().truncate(1);
+        db["environment"]["POSTGRES_PASSWORD"] = "initial-password".into();
+        running["services"]["rustbgpd"]["image"] = "ghcr.io/lance0/rustbgpd:0.88.0".into();
+        staged["services"]["grafana"]["environment"]["GF_AUTH_ANONYMOUS_ENABLED"] = "false".into();
+        staged["services"]["grafana"]["image"] = "grafana:custom".into();
+        let data = running_data(&running, |_, _, _| {});
+        let mut plan = Plan::default();
+        review_layout(&staged, &project(), "0.31.1", &mut plan);
+        let deployment =
+            review_running(&staged, data.as_bytes(), 8, "linux/amd64", &mut plan).unwrap();
+        assert_eq!(deployment.postgres_volume_major, Some(16));
+        assert!(
+            plan.refusals.is_empty() && plan.unverified.is_empty(),
+            "{plan:?}"
+        );
+    }
+    #[test]
     fn preview_running_names_all_differences_without_values() {
         let config = preview_config();
         let clean = running_data(&config, |_, _, _| {});
         let mut plan = Plan::default();
-        let identity = review_running(&config, &project(), clean.as_bytes(), 8, &mut plan)
+        let identity = review_running(&config, clean.as_bytes(), 8, "linux/amd64", &mut plan)
             .expect("clean identity");
         assert!(plan.refusals.is_empty() && plan.unverified.is_empty());
         let controller = service_index(&config, "prefixd-rustbgpd");
@@ -1735,8 +1302,8 @@ mod tests {
         );
         assert_eq!(identity.postgres_id, container_id(postgres));
         assert_eq!(identity.controller_id, container_id(controller));
-        assert_eq!(identity.controller_image, digest(controller));
-        assert_eq!(identity.dashboard_image, digest(dashboard));
+        assert_eq!(identity.controller, digest(controller));
+        assert_eq!(identity.dashboard, digest(dashboard));
 
         let wrong = running_data(&config, |service, mounts, networks| match service {
             "prefixd-rustbgpd" => {
@@ -1746,22 +1313,18 @@ mod tests {
                     "extra": {"IPAddress": "172.19.0.9"}
                 });
             }
-            "postgres" => mounts.push(serde_json::json!({
-                "Type": "bind", "Source": "/tmp/extra", "Destination": "/srv/extra", "RW": true
-            })),
-            "rustbgpd" => {}
+            "postgres" => mounts[0]["Name"] = "wrong-volume".into(),
+            "rustbgpd" => mounts.clear(),
             _ => {}
         });
         let mut plan = Plan::default();
-        assert!(review_running(&config, &project(), wrong.as_bytes(), 8, &mut plan).is_none());
+        assert!(review_running(&config, wrong.as_bytes(), 8, "linux/amd64", &mut plan).is_none());
         assert!(
             plan.refusals
                 .contains(&drift_reason("prefixd-rustbgpd", DriftField::Mounts))
         );
-        assert!(
-            plan.refusals
-                .contains(&drift_reason("postgres", DriftField::Mounts))
-        );
+        assert!(plan.refusals.contains(&POSTGRES_MOUNTS));
+        assert!(plan.refusals.contains(&SOCKET));
         assert!(plan.refusals.contains(&CONTROLLER_MULTI_NETWORK));
 
         let user = running_data(&config, |_, _, _| {});
@@ -1782,7 +1345,7 @@ mod tests {
             .map(|line| format!("{line}\n"))
             .collect::<String>();
         let mut plan = Plan::default();
-        assert!(review_running(&config, &project(), data.as_bytes(), 8, &mut plan).is_some());
+        assert!(review_running(&config, data.as_bytes(), 8, "linux/amd64", &mut plan).is_some());
         assert!(plan.refusals.contains(&DATABASE_ADDRESS));
         assert!(plan.refusals.contains(&POSTGRES_PORT));
         assert!(!serde_json::to_string(&plan).unwrap().contains(SECRET));
@@ -1791,9 +1354,17 @@ mod tests {
                 .contains(&drift_reason("prefixd-rustbgpd", DriftField::User))
         );
 
+        // A partial inspect must not mask independent drift on a readable line.
+        let mut partial = Plan::default();
+        assert!(review_running(&config, data.as_bytes(), 9, "linux/amd64", &mut partial).is_none());
+        assert!(partial.unverified.contains(&UNREADABLE_CONTAINER));
+        assert!(partial.refusals.contains(&POSTGRES_PORT));
+
         let unreadable = format!("not-json\n{clean}");
         let mut plan = Plan::default();
-        assert!(review_running(&config, &project(), unreadable.as_bytes(), 8, &mut plan).is_none());
+        assert!(
+            review_running(&config, unreadable.as_bytes(), 8, "linux/amd64", &mut plan).is_none()
+        );
         assert!(plan.unverified.contains(&UNREADABLE_CONTAINER));
 
         let missing = running_data(&config, |_, _, _| {})
@@ -1802,16 +1373,19 @@ mod tests {
             .map(|line| format!("{line}\n"))
             .collect::<String>();
         let mut plan = Plan::default();
-        assert!(review_running(&config, &project(), missing.as_bytes(), 7, &mut plan).is_none());
-        assert!(plan.refusals.contains(&missing_running_reason("dashboard")));
+        assert!(review_running(&config, missing.as_bytes(), 7, "linux/amd64", &mut plan).is_none());
+        assert!(
+            plan.refusals
+                .contains(&drift_reason("dashboard", DriftField::NotRunning))
+        );
 
         let duplicate = format!("{clean}{}\n", clean.lines().next().unwrap());
         let mut plan = Plan::default();
-        assert!(review_running(&config, &project(), duplicate.as_bytes(), 9, &mut plan).is_none());
+        assert!(
+            review_running(&config, duplicate.as_bytes(), 9, "linux/amd64", &mut plan).is_none()
+        );
         assert!(plan.refusals.contains(&DUPLICATE_SERVICE));
 
-        // The extra line is a valid typed line for an unknown service only when
-        // it has all eight fields; build one explicitly.
         let unknown_line = serde_json::json!([
             "custom",
             "custom",
@@ -1821,12 +1395,14 @@ mod tests {
             "",
             "prefixd_default",
             [],
-            {"prefixd_default": {"IPAddress": "172.18.0.99"}}
+            {"prefixd_default": {"IPAddress": "172.18.0.99"}}, [], {}
         ])
         .to_string();
         let with_extra = format!("{clean}{unknown_line}\n");
         let mut plan = Plan::default();
-        assert!(review_running(&config, &project(), with_extra.as_bytes(), 9, &mut plan).is_none());
+        assert!(
+            review_running(&config, with_extra.as_bytes(), 9, "linux/amd64", &mut plan).is_none()
+        );
         assert!(plan.refusals.contains(&UNEXPECTED_SERVICE));
     }
 
@@ -1841,7 +1417,7 @@ mod tests {
             }
         });
         let mut plan = Plan::default();
-        assert!(review_running(&config, &project(), data.as_bytes(), 8, &mut plan).is_none());
+        assert!(review_running(&config, data.as_bytes(), 8, "linux/amd64", &mut plan).is_none());
         assert!(plan.unverified.contains(&CONTROLLER_IP_UNKNOWN));
     }
 }

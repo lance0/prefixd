@@ -258,11 +258,7 @@ fn operational(error: CommandError) -> Failure {
     }
 }
 
-async fn check_version(
-    home: &Path,
-    offline: bool,
-    allow_container: bool,
-) -> Result<Verifier, Failure> {
+async fn check_version(home: &Path, offline: bool) -> Result<Verifier, Failure> {
     // ENOENT at exec time can mean a missing interpreter, not a missing
     // cosign. Resolve once and keep the selected path through the source check.
     let path = std::env::var_os("PATH").and_then(|paths| {
@@ -275,8 +271,7 @@ async fn check_version(
             eprintln!("cosign: PATH (requires {VERSION})");
             Verifier::Path(path)
         }
-        None if allow_container => Verifier::Image,
-        None => return Err(REQUIRED),
+        None => Verifier::Image,
     };
     let mut cmd = cosign(home, &verifier);
     cmd.args(["version", "--json"]);
@@ -306,12 +301,8 @@ fn initialize_failure(error: CommandError) -> Failure {
 // signature or claims refusal, never unreachable trust. Keep the returned
 // directory alive until the last verification.
 pub(super) async fn initialize() -> Result<Trust, Failure> {
-    initialize_online(true).await
-}
-
-pub(super) async fn initialize_online(allow_container: bool) -> Result<Trust, Failure> {
     let home = private_dir()?;
-    let verifier = check_version(home.path(), false, allow_container).await?;
+    let verifier = check_version(home.path(), false).await?;
     let mut cmd = cosign(home.path(), &verifier);
     cmd.arg("initialize");
     verifier
@@ -336,7 +327,7 @@ pub(super) async fn verify(evidence: &Evidence, tag: &str, commit: &str) -> Resu
         .trust
         .get_or_try_init(|| async {
             let home = private_dir()?;
-            let verifier = check_version(home.path(), true, true).await?;
+            let verifier = check_version(home.path(), true).await?;
             Ok::<_, Failure>(Trust { home, verifier })
         })
         .await?;
