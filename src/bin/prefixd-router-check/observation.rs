@@ -242,10 +242,12 @@ fn route(rt: Tag<'_>, peer: IpAddr, peer_id: Ipv4Addr) -> Check<Route> {
         tsi.clone()
             .all(|n| n.children().count() <= 1 && n.children().all(|c| c.is_text())),
     )?;
+    // A route that is advertised again carries another block about that. Only
+    // the block about the kernel table says what is programmed.
     let mut programming = tsi
         .filter_map(|n| n.text())
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty() && !s.starts_with("Page "));
     let krt = programming.next();
     require(programming.next().is_none())?;
     let active = path

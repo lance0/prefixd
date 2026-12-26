@@ -533,6 +533,25 @@ fn reject_partial_foreign_and_mismatched_evidence() {
 }
 
 #[test]
+fn a_second_programming_block_is_only_about_advertising() {
+    let first = "Action(s): discard,count</tsi>\n        <tsi/>";
+    for (block, state) in [
+        (
+            "Page 0 idx 1, (group EXAMPLE type External)",
+            State::Installed,
+        ),
+        ("KRT in dfwd;\nAction(s): discard,count", State::Unknown),
+        ("Something else", State::Unknown),
+    ] {
+        let mut data = pair();
+        let both = format!("Action(s): discard,count</tsi>\n        <tsi>{block}</tsi>");
+        assert!(data[2].bytes.contains(first));
+        data[2].bytes = data[2].bytes.replace(first, &both);
+        assert_eq!(get("peer", &data).lookup(hit()).0, state, "{block}");
+    }
+}
+
+#[test]
 fn session_build_and_grant_are_required() {
     assert!(epoch(&fixture("uptime"), &fixture("down"), &config()).is_err());
     let mut peer = fixture("peer");
