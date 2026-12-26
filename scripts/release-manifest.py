@@ -451,6 +451,9 @@ def note_coverage(root: Path, policy: dict, version: str, *, pending: bool):
         for hop in hops:
             source = hop["from"]
             where = f"release/upgrades.json {source} -> {target}"
+            path, anchor = parse_guide(hop["guide"], f"{where}.guide")
+            heading, _ = guide_heading(root, path, anchor, f"{where}.guide")
+            check_guide_target(heading, source, target, f"{where}.guide")
             expected = current.copy()
             for name, section in sections.items():
                 if VERSION_RE.fullmatch(name) and version_key(source) < version_key(

@@ -5563,19 +5563,21 @@ lease() { printf 'Authorization: Bearer %s\n' "$(<.prefixd/cli.token)" | curl -f
 - **Step 5:** skip the dashboard (already recreated); run only `dc up -d --no-deps --no-build --force-recreate prometheus`.
 - **Step 7:** keep the new Compose file and `gobgp-net` (recommended: no BGP session or rule loss). In the step 7 `docker-compose.restore.yml`, replace `prefixd-rustbgpd` with `prefixd-gobgp`, put `DATABASE_URL` on `prefixd-gobgp`, pin `init` and `prefixd-gobgp` to `ghcr.io/lance0/prefixd:0.31.1`, and keep `dashboard` at `ghcr.io/lance0/prefixd-dashboard:0.31.1`; start `prefixd-gobgp` and `dashboard` with `--no-deps`. To revert the old Compose layout too, see [GoBGP network service](#gobgp-network-service).
 
-1. **Save the old state and run the new checks.** Keep the old controller running. Verify the release and export the new image references to `PREFIXD_IMAGE` and `PREFIXD_DASHBOARD_IMAGE` ([Verify before upgrading](#verify-before-upgrading), [Verify a signed release](#verify-a-signed-release), [Stage the images](#stage-the-images)). Save the configuration:
+1. **Save the old state and run the new checks.** Keep the old controller running. With standbys, finish steps 1 and 2 on every standby host too before step 3, which stops them all. Verify the release and export the new image references to `PREFIXD_IMAGE` and `PREFIXD_DASHBOARD_IMAGE` ([Verify before upgrading](#verify-before-upgrading), [Verify a signed release](#verify-a-signed-release), [Stage the images](#stage-the-images)). Save the configuration:
 
 ```bash
 cp -a configs configs.pre-0.32.0 && cp -p .env .env.pre-0.32.0 &&
 chmod go-rwx configs.pre-0.32.0 .env.pre-0.32.0 && mkdir -p configs.pre-0.32.0/volume
+files=$(dc exec -T "prefixd-$profile" ls /etc/prefixd) &&
 for f in playbooks.yaml inventory.yaml correlation.yaml alerting.yaml; do
-  dc exec -T "prefixd-$profile" cat "/etc/prefixd/$f" > "configs.pre-0.32.0/volume/$f" 2>/dev/null || rm -f "configs.pre-0.32.0/volume/$f"
+  grep -qx "$f" <<< "$files" || continue
+  dc exec -T "prefixd-$profile" cat "/etc/prefixd/$f" > "configs.pre-0.32.0/volume/$f" || { echo "STOP: $f was not saved"; break; }
 done
 dc run --rm --no-deps -T "prefixd-$profile" --check --config /etc/prefixd
 ctl status && ctl speaker list-routes && rules && lease
 ```
 
-Require `configuration OK` from `--check`; fix each refusal named and repeat. The `icmp_flood_discard` warning is expected. The speaker is still running; record the rules and lease. With rustbgpd, leased rules stay while the lease lasts and unleased rules can outlive their TTL while no controller runs.
+Stop if a file was not saved: step 7 deletes files that have no saved copy. Require `configuration OK` from `--check`; fix each refusal named and repeat. The `icmp_flood_discard` warning is expected. The speaker is still running; record the rules and lease. With rustbgpd, leased rules stay while the lease lasts and unleased rules can outlive their TTL while no controller runs.
 
 2. **Stage the four Compose files and `.env`.** Copy the four files from `$new` without replacing `configs/`, set the new images in `.env`, keep `COMPOSE_PROFILES`, `POSTGRES_PASSWORD` and `PREFIXD_POSTGRES_MAJOR`, and remove `PREFIXD_RUSTBGPD_IMAGE`:
 
@@ -5631,7 +5633,7 @@ dc exec -T postgres psql -X -U prefixd -d prefixd -At -c 'SELECT max(version) FR
 ctl status && ctl speaker list-routes && rules && lease
 ```
 
-Expect schema **46/46**, the same eligible mitigation IDs, deadlines and speaker routes, and pending withdrawals from the backup finished on the first pass. With rustbgpd, expect a live lease with no overdue renewal; while no router peer is Established, active rules make health `degraded`: expect `flowspec_export_unexported` or `blackhole_export_unexported` and `router_session_down` (and `upstream_blackhole_not_sent` for provider blackholes). Wait for one successful reconciliation pass; expect zero failed passes and zero repairs. In the rustbgpd test, leased FlowSpec routes and an unleased blackhole route stayed on the speaker through the controller stop and start (0 s gap in every answered sample), with the same lease generation. An older binary refuses schema 46 with `database schema is newer than this binary: it records migration 46, this binary knows up to 39`. On each standby host, prepare its files as in steps 1 and 2, then start the upgraded standby without `--wait` (`dc up -d --no-deps --no-build "prefixd-$profile"`; on GoBGP `dc up -d --no-build`, which creates `gobgp-net`) and check `standby` in `/v1/health/detail`.
+Expect schema **46/46**, the same eligible mitigation IDs, deadlines and speaker routes, and pending withdrawals from the backup finished on the first pass. With rustbgpd, expect a live lease with no overdue renewal; while no router peer is Established, active rules make health `degraded`: expect `flowspec_export_unexported` or `blackhole_export_unexported` and `router_session_down` (and `upstream_blackhole_not_sent` for provider blackholes). Wait for one successful reconciliation pass; expect zero failed passes and zero repairs. In the rustbgpd test, leased FlowSpec routes and an unleased blackhole route stayed on the speaker through the controller stop and start (0 s gap in every answered sample), with the same lease generation. An older binary refuses schema 46 with `database schema is newer than this binary: it records migration 46, this binary knows up to 39`. On each standby host, with its files staged in steps 1 and 2, start the upgraded standby without `--wait` (`dc up -d --no-deps --no-build "prefixd-$profile"`; on GoBGP `dc up -d --no-build`, which creates `gobgp-net`) and check `standby` in `/v1/health/detail`.
 
 5. **Replace the dashboard and Prometheus.** Reload open dashboard tabs afterward. The staged alert rules load when Prometheus is recreated.
 
@@ -5668,7 +5670,7 @@ dc exec -T postgres psql -Xq -v ON_ERROR_STOP=1 -U prefixd -d prefixd_restored <
 dc exec -T postgres psql -X -U prefixd -d prefixd_restored -At -c 'SELECT max(version) FROM schema_migrations'
 ```
 
-Expect **39**. Put back `configs.pre-0.32.0/prefixd.yaml` as `configs/prefixd.yaml` (GoBGP: `prefixd-gobgp.yaml`), then restore `/etc/prefixd` while the controller is stopped:
+Expect **39**. Put back `configs.pre-0.32.0/prefixd.yaml` as `configs/prefixd.yaml` (GoBGP: `prefixd-gobgp.yaml`). With `docker-compose.inventory.yml`, also put back `configs.pre-0.32.0/inventory.yaml` as `configs/inventory.yaml`. Then restore `/etc/prefixd` while the controller is stopped:
 
 ```bash
 dc run --rm --no-deps -T --entrypoint sh -v "$PWD/configs.pre-0.32.0/volume:/saved:ro" init -ec '
