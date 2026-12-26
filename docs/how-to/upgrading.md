@@ -5559,7 +5559,7 @@ cp "$new/docker-compose.yml" "$new/docker-compose.postgres.yml" . &&
 cp "$new/scripts/postgres-guard.sh" scripts/ &&
 cp "$new/grafana/prometheus-alerts.yml" grafana/
 sed -i '/^PREFIXD_RUSTBGPD_IMAGE=/d; /^PREFIXD_IMAGE=/d; /^PREFIXD_DASHBOARD_IMAGE=/d' .env
-printf 'PREFIXD_IMAGE=%s\nPREFIXD_DASHBOARD_IMAGE=%s\n' "$PREFIXD_IMAGE" "$PREFIXD_DASHBOARD_IMAGE" >> .env
+printf '\nPREFIXD_IMAGE=%s\nPREFIXD_DASHBOARD_IMAGE=%s\n' "$PREFIXD_IMAGE" "$PREFIXD_DASHBOARD_IMAGE" >> .env
 ```
 
 Do not run a plain `docker compose up -d`: it can recreate the speaker (and on older stacks PostgreSQL). The commands below use `--no-deps`.
