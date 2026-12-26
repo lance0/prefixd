@@ -91,6 +91,23 @@ describe("a blackhole at transit providers", () => {
     return view
   }
 
+  it.each([false, true])("shows the current scope warning before confirmation without another checkbox (provider: %s)", async (provider) => {
+    const warning = "The global table is separate from the VRF."
+    renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    await screen.findByRole("group", { name: "Transit providers" })
+    type(/^Address/, HOST)
+    if (provider) click("checkbox", /^transit-a/)
+    click("radio", "30 minutes")
+    type(/^Reason/, "attack")
+    configure({ enabled: true, leased: true, max_ttl_seconds: 7200, upstreams: PROVIDERS, warning })
+    click("button", "Continue")
+    expect(await screen.findByText(warning)).toBeVisible()
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument()
+    expect(bodies(CREATE)).toEqual([])
+    type(/to confirm/, HOST)
+    expect(screen.getByRole("button", { name: "Blackhole it" })).toBeEnabled()
+  })
+
   it("chooses nothing by itself and gives a provider at most an hour", async () => {
     renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
     const group = await screen.findByRole("group", { name: "Transit providers" })

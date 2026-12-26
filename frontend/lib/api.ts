@@ -432,6 +432,7 @@ export interface TransitProvider {
 }
 
 export interface BlackholeSettings {
+  warning?: string
   enabled: boolean
   leased: boolean
   max_ttl_seconds: number
@@ -446,6 +447,7 @@ export function readBlackholeSettings(settings: { [key: string]: JsonValue } | u
   const day = (date: JsonValue | undefined) => (isText(date) && date !== "" ? date : null)
 
   return {
+    ...(isText(value.warning) ? { warning: value.warning } : null),
     enabled: value.enabled === true,
     leased: value.leased === true,
     max_ttl_seconds: value.max_ttl_seconds,
@@ -670,6 +672,7 @@ export type AnnouncementOutcome = "unconfirmed"
 
 /** Next hop and communities frozen into a blackhole at admission: saved intent, not router state. */
 export interface BlackholeRoute {
+  warning?: string
   next_hop: string
   /** `ASN:value`, always including BLACKHOLE `65535:666`. */
   communities: string[]

@@ -663,8 +663,13 @@ docker compose --profile gobgp restart gobgp
 `gobgp-net` only holds the network. Set ports, addresses and extra networks for
 GoBGP on that service. Restart it through Compose, which then restarts GoBGP and
 the controller too; a plain `docker restart prefixd-gobgp-net` leaves both
-without a network. Restart it only when needed: each time, about ten PostgreSQL
-sessions of the old controller stay open for up to two hours.
+without a network. Restart it only when needed. On a direct Linux TCP
+connection, PostgreSQL normally detects a lost controller in about 25 seconds
+on idle pool sessions (10 seconds idle, then three probes 5 seconds apart).
+The controller also sets a 25-second TCP user timeout for unacknowledged
+server data and a 25-second ceiling for idle transactions. Shorter limits
+still apply. None of these cancels a running query after 25 seconds. A proxy
+that keeps acknowledging traffic needs its own client disconnect policy.
 
 The published port suits iBGP and IPv4 eBGP routers several hops away. For eBGP
 across hops, set multihop on both sides. In `configs/gobgp.conf`, inside that
