@@ -3359,13 +3359,13 @@ async fn cmd_withdraw_mitigation(
             (reqwest::StatusCode::OK, Some("withdrawn" | "expired"), None) => {
                 match format {
                     OutputFormat::Json => {
-                        println!("{}", serde_json::to_string_pretty(&answer).unwrap());
+                        println_redacted(&serde_json::to_string_pretty(&answer).unwrap());
                     }
                     OutputFormat::Table => {
-                        println!("Withdrawn mitigation {}", human_text(id));
+                        println_redacted(&format!("Withdrawn mitigation {}", human_text(id)));
                         let upstreams = answer["upstreams"].as_array();
                         for line in upstream_lines(upstreams.map_or(&[], Vec::as_slice)) {
-                            println!("{line}");
+                            println_redacted(&line);
                         }
                     }
                 }
@@ -3377,7 +3377,7 @@ async fn cmd_withdraw_mitigation(
                 Some(operation),
             ) if answer["withdrawal"] == "pending" && uuid::Uuid::parse_str(operation).is_ok() => {
                 if matches!(format, OutputFormat::Json) {
-                    println!("{}", serde_json::to_string_pretty(&answer).unwrap());
+                    println_redacted(&serde_json::to_string_pretty(&answer).unwrap());
                 }
                 return Err(CliError::failure(format!(
                     "withdrawal pending for {} (operation_id {operation}). Saved; prefixd retries until completion. Don't create the rule again. Last known status: {last}.",

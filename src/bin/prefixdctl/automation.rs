@@ -190,7 +190,8 @@ fn print_review(value: &Value) {
         "Active mitigations:  {}\nExpiring within 15m: {}",
         counts.active_mitigations, counts.expiring_soon
     ));
-    for rule in array_field(value, "expiring_soon").iter().take(10) {
+    let expiring = array_field(value, "expiring_soon");
+    for rule in expiring.iter().take(10) {
         let mitigation_id = text_field(rule, "mitigation_id");
         let victim_ip = text_field(rule, "victim_ip");
         let expires_at = text_field(rule, "expires_at");
@@ -198,11 +199,32 @@ fn print_review(value: &Value) {
             "  {mitigation_id}  {victim_ip}  expires {expires_at}"
         ));
     }
+    if expiring.len() > 10 {
+        let remaining = expiring.len() - 10;
+        println_redacted(&format!(
+            "  ... and {remaining} more expiring mitigation(s)"
+        ));
+    }
+    println_redacted(&format!("Deferred unbans:     {}", counts.deferred_unbans));
+    let deferred = array_field(value, "deferred_unbans");
+    for rule in deferred.iter().take(10) {
+        let mitigation_id = text_field(rule, "mitigation_id");
+        let victim_ip = text_field(rule, "victim_ip");
+        let expires_at = text_field(rule, "expires_at");
+        println_redacted(&format!(
+            "  {mitigation_id}  {victim_ip}  expires {expires_at}"
+        ));
+    }
+    if deferred.len() > 10 {
+        let remaining = deferred.len() - 10;
+        println_redacted(&format!("  ... and {remaining} more deferred unban(s)"));
+    }
     println_redacted(&format!(
-        "Deferred unbans:     {}\nUnprotected attacks: {}",
-        counts.deferred_unbans, counts.unprotected_attacks
+        "Unprotected attacks: {}",
+        counts.unprotected_attacks
     ));
-    for attack in array_field(value, "unprotected_attacks").iter().take(10) {
+    let attacks = array_field(value, "unprotected_attacks");
+    for attack in attacks.iter().take(10) {
         let victim_ip = text_field(attack, "victim_ip");
         let vector = text_field(attack, "vector");
         let action_type = text_field(attack, "action_type");
@@ -211,6 +233,12 @@ fn print_review(value: &Value) {
         println_redacted(&format!(
             "  {victim_ip}  {vector}  {action_type}  (ended {ended_at}, rule {mitigation_id})"
         ));
+    }
+    let shown_attacks = attacks.len().min(10) as u64;
+    let total_attacks = counts.unprotected_attacks.max(attacks.len() as u64);
+    if total_attacks > shown_attacks {
+        let remaining = total_attacks - shown_attacks;
+        println_redacted(&format!("  ... and {remaining} more unprotected attack(s)"));
     }
     if let Some(notice) = value["notice"].as_str().filter(|text| !text.is_empty()) {
         println_redacted(&format!("Notice: {}", human_text(notice)));
@@ -300,11 +328,23 @@ async fn send_mutation(
                 "Admin",
             ));
         }
-        let detail = error_body["error"].as_str().map(human_text);
+        let detail = error_body["error"]
+            .as_str()
+            .map(human_text)
+            .filter(|text| !text.trim().is_empty());
         let detail = detail.as_deref().unwrap_or("the change was not confirmed");
-        return Err(CliError::failure(format!(
-            "{status}: {detail}. {STATUS_CHECK_HINT}"
-        )));
+        let server_directed = matches!(
+            error_body["code"].as_str(),
+            Some("standby" | "fence_lost" | "shutting_down")
+        );
+        let message = if server_directed {
+            format!("{status}: {detail}")
+        } else if detail.ends_with('.') {
+            format!("{status}: {detail} {STATUS_CHECK_HINT}")
+        } else {
+            format!("{status}: {detail}. {STATUS_CHECK_HINT}")
+        };
+        return Err(CliError::failure(message));
     }
     let bytes = response_body(response)
         .await

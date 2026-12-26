@@ -47,6 +47,13 @@ fn list_error(category: ExitCategory, cause: impl std::fmt::Display) -> CliError
     )
 }
 
+fn pop_error(category: ExitCategory, cause: impl std::fmt::Display) -> CliError {
+    CliError::new(
+        category,
+        format!("controller POP could not be read ({cause}); nothing was withdrawn"),
+    )
+}
+
 fn format_bulk_error(
     status: StatusCode,
     body: &Value,
@@ -63,18 +70,40 @@ fn format_bulk_error(
         );
         return (err, true);
     }
-    let detail = body["error"].as_str().map(human_text);
+    let detail = body["error"]
+        .as_str()
+        .map(human_text)
+        .filter(|text| !text.trim().is_empty());
     if failure.auth_refusal() || matches!(status.as_u16(), 400 | 404 | 422) {
         return (format_http_error(failure, detail, credential), true);
     }
     let not_saved = body["withdrawal"] == "not_saved" && failure.confirms_refusal();
-    let detail_text = detail.as_deref().unwrap_or_default();
-    let message = if not_saved {
-        format!(
-            "withdrawal not saved: {detail_text} This attempt saved nothing and sent no delete."
-        )
-    } else {
-        format!("withdrawal outcome unknown: {detail_text} {UNKNOWN_CHECK_HINT}")
+    let retry_after = (status == StatusCode::TOO_MANY_REQUESTS)
+        .then(|| body["retry_after_seconds"].as_u64())
+        .flatten()
+        .map(|seconds| format!(" Retry after {seconds}s."));
+    let retry = retry_after.as_deref().unwrap_or("");
+    let message = match (not_saved, detail.as_deref()) {
+        (true, Some(text)) if text.ends_with('.') => {
+            format!(
+                "withdrawal not saved: {text}{retry} This attempt saved nothing and sent no delete."
+            )
+        }
+        (true, Some(text)) => {
+            format!(
+                "withdrawal not saved: {text}.{retry} This attempt saved nothing and sent no delete."
+            )
+        }
+        (true, None) => {
+            format!("withdrawal not saved.{retry} This attempt saved nothing and sent no delete.")
+        }
+        (false, Some(text)) if text.ends_with('.') => {
+            format!("withdrawal outcome unknown: {text} {UNKNOWN_CHECK_HINT}")
+        }
+        (false, Some(text)) => {
+            format!("withdrawal outcome unknown: {text}. {UNKNOWN_CHECK_HINT}")
+        }
+        (false, None) => format!("withdrawal outcome unknown. {UNKNOWN_CHECK_HINT}"),
     };
     (
         format_http_error(failure, Some(message), credential),
@@ -82,8 +111,56 @@ fn format_bulk_error(
     )
 }
 
-async fn fetch_all_active(client: &Client) -> Result<Vec<MitigationResponse>, CliError> {
-    let base = format!("/v1/mitigations?status=active,escalated&limit={ACTIVE_PAGE_LIMIT}");
+async fn fetch_controller_pop(client: &Client) -> Result<String, CliError> {
+    let response = client
+        .request(reqwest::Method::GET, "/v1/config/settings")
+        .timeout(PAGE_TIMEOUT)
+        .send()
+        .await
+        .map_err(|err| {
+            if err.is_timeout() {
+                pop_error(
+                    ExitCategory::Connection,
+                    format!("timed out after {}s", PAGE_TIMEOUT.as_secs()),
+                )
+            } else {
+                let failed = client.request_failed(err);
+                pop_error(failed.category, failed)
+            }
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.json::<Value>().await.unwrap_or_default();
+        let detail = body["error"]
+            .as_str()
+            .map(human_text)
+            .filter(|text| !text.trim().is_empty());
+        if matches!(status.as_u16(), 400 | 401 | 403 | 404 | 422) {
+            let err =
+                format_http_error(HttpFailure::new(status, &body), detail, client.credential());
+            return Err(pop_error(err.category, err));
+        }
+        let cause = format!("{status}: {}", detail.as_deref().unwrap_or("server error"));
+        return Err(pop_error(ExitCategory::Failure, cause));
+    }
+    let bytes = response_body(response)
+        .await
+        .map_err(|err| pop_error(err.category, err))?;
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|err| pop_error(ExitCategory::Failure, format!("parse error: {err}")))?;
+    value["settings"]["pop"]
+        .as_str()
+        .map(str::trim)
+        .filter(|pop| !pop.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| pop_error(ExitCategory::Failure, "missing settings.pop"))
+}
+
+async fn fetch_all_active(client: &Client, pop: &str) -> Result<Vec<MitigationResponse>, CliError> {
+    let base = format!(
+        "/v1/mitigations?pop={}&status=active,escalated&limit={ACTIVE_PAGE_LIMIT}",
+        urlencoding::encode(pop)
+    );
     let mut cursor: Option<String> = None;
     let mut seen_cursors = HashSet::new();
     let mut all_active = Vec::new();
@@ -98,17 +175,23 @@ async fn fetch_all_active(client: &Client) -> Result<Vec<MitigationResponse>, Cl
             .send()
             .await
             .map_err(|err| {
-                let message = if err.is_timeout() {
-                    format!("timed out after {}s", PAGE_TIMEOUT.as_secs())
+                if err.is_timeout() {
+                    list_error(
+                        ExitCategory::Connection,
+                        format!("timed out after {}s", PAGE_TIMEOUT.as_secs()),
+                    )
                 } else {
-                    client.request_failed(err).to_string()
-                };
-                list_error(ExitCategory::Connection, message)
+                    let failed = client.request_failed(err);
+                    list_error(failed.category, failed)
+                }
             })?;
         let status = response.status();
         if !status.is_success() {
             let body = response.json::<Value>().await.unwrap_or_default();
-            let detail = body["error"].as_str().map(human_text);
+            let detail = body["error"]
+                .as_str()
+                .map(human_text)
+                .filter(|text| !text.trim().is_empty());
             if matches!(status.as_u16(), 400 | 401 | 403 | 404 | 422) {
                 return Err(format_http_error(
                     HttpFailure::new(status, &body),
@@ -164,12 +247,16 @@ pub(super) async fn cmd_withdraw_all_active(
     yes: bool,
     format: OutputFormat,
 ) -> Result<(), CliError> {
-    let active = fetch_all_active(client).await?;
+    let pop = fetch_controller_pop(client).await?;
+    let active = fetch_all_active(client, &pop).await?;
     if active.is_empty() {
         if matches!(format, OutputFormat::Json) {
             print_bulk_json(&BulkSummary::default());
         } else {
-            println_redacted("No active mitigations to withdraw.");
+            println_redacted(&format!(
+                "No active mitigations to withdraw at {}.",
+                human_text(&pop)
+            ));
         }
         warn_if_automation_active(client).await;
         return Ok(());
@@ -190,6 +277,10 @@ pub(super) async fn cmd_withdraw_all_active(
             for row in &active {
                 println_redacted(&mitigation_row(row));
             }
+            println_redacted(&format!(
+                "Covers active FlowSpec rules and blackholes at {} when the list was read; not scrubber diversions (`prefixdctl diversions withdraw`), not rules added later.",
+                human_text(&pop)
+            ));
         }
         OutputFormat::Json => {
             if !yes {
@@ -267,32 +358,48 @@ fn fail_chunks(
     }
 }
 
+enum ChunkError {
+    BeforeSend(CliError),
+    Failed {
+        error: CliError,
+        not_saved: bool,
+        code: Option<String>,
+    },
+}
+
 async fn send_chunk(
     client: &Client,
     chunk: &[String],
     reason: &str,
-) -> Result<Vec<Value>, (CliError, bool, Option<String>)> {
-    let unknown_error = |category, context| {
-        let err = CliError::new(
+) -> Result<Vec<Value>, ChunkError> {
+    let unknown_error = |category, context| ChunkError::Failed {
+        error: CliError::new(
             category,
             format!("withdrawal outcome unknown{context}. {UNKNOWN_CHECK_HINT}"),
-        );
-        (err, false, None)
+        ),
+        not_saved: false,
+        code: None,
     };
     let body = json!({ "mitigation_ids": chunk, "reason": reason });
     let response = client
         .post_response("/v1/mitigations/withdraw", &body)
         .await
-        .map_err(|err| unknown_error(err.category, format!(": {err}")))?;
+        .map_err(|err| {
+            if err.category == ExitCategory::Connection {
+                unknown_error(err.category, format!(": {err}"))
+            } else {
+                ChunkError::BeforeSend(err)
+            }
+        })?;
     let status = response.status();
     if !status.is_success() {
         let error_body = response.json::<Value>().await.unwrap_or_default();
-        let (err, not_saved) = format_bulk_error(status, &error_body, client.credential());
-        return Err((
-            err,
+        let (error, not_saved) = format_bulk_error(status, &error_body, client.credential());
+        return Err(ChunkError::Failed {
+            error,
             not_saved,
-            error_body["code"].as_str().map(str::to_owned),
-        ));
+            code: error_body["code"].as_str().map(str::to_owned),
+        });
     }
     let bytes = response_body(response)
         .await
@@ -430,20 +537,45 @@ pub(super) async fn cmd_withdraw_bulk(
                     print_table_items(&summary.results[batch_start..]);
                 }
             }
-            Err((err, not_saved, code)) => {
+            Err(ChunkError::BeforeSend(err)) => {
+                if index == 0 {
+                    return Err(err);
+                }
+                fail_chunks(
+                    &mut summary,
+                    &chunks[index..],
+                    "not_saved",
+                    None,
+                    &err.to_string(),
+                );
+                if matches!(format, OutputFormat::Table) {
+                    print_table_items(&summary.results[batch_start..]);
+                }
+                fatal = Some(err);
+                break;
+            }
+            Err(ChunkError::Failed {
+                error,
+                not_saved,
+                code,
+            }) => {
                 let status = if not_saved { "not_saved" } else { "unknown" };
                 fail_chunks(
                     &mut summary,
                     &chunks[index..],
                     status,
                     code.as_deref(),
-                    &err.to_string(),
+                    &error.to_string(),
                 );
                 if matches!(format, OutputFormat::Table) {
                     print_table_items(&summary.results[batch_start..]);
                 }
-                if err.category == ExitCategory::Connection || (index == 0 && not_saved) {
-                    fatal = Some(err);
+                if matches!(
+                    error.category,
+                    ExitCategory::Connection | ExitCategory::Auth
+                ) || (index == 0 && not_saved)
+                {
+                    fatal = Some(error);
                 }
                 break;
             }

@@ -1112,27 +1112,39 @@ original immutable actor and reason.
 Two or more IDs, or `--all-active`, call `POST /v1/mitigations/withdraw` in
 chunks of at most 20 IDs. Duplicate IDs (including case variants) are sent
 once. In table format each batch's results print as soon as that batch returns;
-`-f json` prints one aggregated document at the end. `--all-active` reads every
-page of active and escalated mitigations, lists what it will withdraw and asks
-for confirmation; without a terminal it refuses with exit 2 unless `--yes` is
-given, and with `-f json` without `--yes` it prints `{"targets": [...]}` and
-exits 2 without prompting (even on a terminal). If reading the list fails,
-nothing is withdrawn. After `--all-active`, if `/v1/automation` reports
-`active`, stderr prints a one-line reminder that new detector reports can add
-rules again; a failed check says nothing and never blocks withdrawal. Exit
-codes:
+`-f json` prints one aggregated document at the end. After a failed batch
+request, no further batch is sent and the remaining IDs are reported as
+`not_sent` (`Not sent`).
 
-- `0`: every requested mitigation was withdrawn.
-- `9`: partial success (at least one withdrawn, others pending, refused or not
-  sent, and no unknown outcome).
+`--all-active` reads this controller's POP from `GET /v1/config/settings`, then
+reads every page of active and escalated mitigations for that POP only. It
+covers active FlowSpec rules and blackholes at that POP when the list was read;
+it does not cover scrubber diversions (use `prefixdctl diversions withdraw`) or
+rules added after the list was read. If reading the POP or the list fails,
+nothing is withdrawn. When no active mitigations exist at this POP, `--all-active`
+prints an empty summary and exits 0 (including with `-f json` and without
+`--yes`). Otherwise it lists what it will withdraw and asks for confirmation;
+without a terminal it refuses with exit 2 unless `--yes` is given, and with
+`-f json` without `--yes` it prints `{"targets": [...]}` and exits 2 without
+prompting (even on a terminal). After `--all-active`, if `/v1/automation`
+reports `active`, stderr prints a one-line reminder that new detector reports
+can add rules again; a failed check says nothing and never blocks withdrawal.
+Exit codes:
+
+- `0`: every requested mitigation was withdrawn (or `--all-active` found none).
+- `9`: partial success (at least one withdrawn, others pending, refused,
+  rate-limited (`429`) on a later batch, or not sent, and no unknown outcome).
 - `1`: at least one mitigation had an unknown outcome (lost commit reply,
-  omitted item, malformed response or `500`/`503`), or all were pending. A lost
-  answer is never reported as success.
+  omitted item, malformed response or `500`/`503`), all were pending,
+  rate-limited (`429`) or standby/unavailable (`503`) on the first batch, or a
+  local request/URL error occurred before sending. A lost answer is never
+  reported as success.
 - `3`: controller unreachable or response cut off in transport.
-- `4`: `401` or `403` (wrong role; Operator or Admin required).
-- `6`: `400`/`422` or every requested mitigation was refused (`not_saved`).
-- `2`: invalid arguments, or `--all-active` without `--yes` in `-f json` or
-  without a terminal.
+- `4`: `401` or `403` on any request (wrong role; Operator or Admin required).
+- `6`: `400`/`422` or every requested mitigation was refused (`not_saved` on
+  `200`/`400`/`422`).
+- `2`: invalid arguments, or `--all-active` with targets and without `--yes` in
+  `-f json` or without a terminal.
 
 See the [withdrawal API](api.md#withdraw-mitigation) and
 [bulk withdrawal API](api.md#bulk-withdraw-mitigations).
