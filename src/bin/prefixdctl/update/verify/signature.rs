@@ -511,7 +511,20 @@ mod tests {
         let dir = tmp.path();
         // No installed cosign, network, or Docker daemon. Record the actual
         // arguments and refuse both signatures, even on a host with cosign.
-        for name in ["env", "id", "jq", "mktemp", "rm", "uname", "cp"] {
+        for name in [
+            "chmod",
+            "cp",
+            "env",
+            "id",
+            "jq",
+            "ln",
+            "mktemp",
+            "rm",
+            "sha256sum",
+            "tar",
+            "timeout",
+            "uname",
+        ] {
             symlink(format!("/usr/bin/{name}"), dir.join(name)).unwrap();
         }
         let fixture = root.join("tests/fixtures/update");
@@ -529,9 +542,10 @@ case $2 in *.json) cp "$FIXTURE/${2##*/}" "$2";; *) : > "$2";; esac"#
             (
                 "docker",
                 format!(
-                    r#"while [ "$#" -gt 1 ] && [ "$2" != version ] && [ "$2" != verify-blob ]; do shift; done
+                    r#"while [ "$#" -gt 1 ] && [ "$2" != version ] && [ "$2" != initialize ] && [ "$2" != verify-blob ]; do shift; done
 printf '%s\n' "$1" >> calls
 if [ "$2" = version ]; then echo '{{"gitVersion":"{VERSION}"}}'; exit 0; fi
+if [ "$2" = initialize ]; then exit 0; fi
 shift 4
 while [ "$#" -gt 1 ]; do printf '%s\n' "$1" >> calls; shift; done
 exit 1"#
@@ -554,7 +568,7 @@ exit 1"#
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("not verified: release signature"));
         assert!(!dir.join("prefixdctl").exists());
-        let mut expected = vec![IMAGE.to_owned()];
+        let mut expected = vec![IMAGE.to_owned(), IMAGE.to_owned()];
         for (event, reference) in [
             ("workflow_run", "refs/heads/main"),
             ("push", &format!("refs/tags/{tag}")),

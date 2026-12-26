@@ -3348,10 +3348,14 @@ rules could lapse while the controller is down.
 The first download still trusts this guide and the
 [download script](../../scripts/first-download.sh) it links to. Save that
 script from the same trusted checkout, not from the unverified release.
-On Linux x86_64 or arm64, use a directory only you can write to. Install
-`curl`, `jq`, GNU coreutils and `tar` with gzip. The script uses cosign
-3.1.6 on `PATH` or, if absent, its pinned image through local Docker.
-A different cosign version stops the check.
+On Linux x86_64 or arm64, use a directory only you can write to whose path
+has no colon or newline. Install `curl`, `jq`, GNU coreutils and `tar` with
+gzip. The script uses cosign 3.1.6 on `PATH` or, if absent, its pinned image
+through local Docker. A different cosign version stops the check. It needs
+direct HTTPS access to GitHub, GHCR and Sigstore; proxy variables are ignored.
+The Docker verifier uses the default local socket; for rootless Docker,
+another context or SELinux enforcing mode, install cosign 3.1.6 on the host.
+See [Verify an upgrade](../reference/cli.md#verify-an-upgrade).
 
 ```sh
 sh /path/to/first-download.sh v0.31.1
@@ -3370,11 +3374,12 @@ pinned image. For the full release check, see
 [Verify a signed release](#verify-a-signed-release).
 
 From your Compose checkout, run the check before editing `.env`, pulling
-images, staging replacement Compose files or stopping services. For example,
-to check the first signed release:
+images, staging replacement Compose files or stopping services. Run the newly
+downloaded file by its full path, because a bare `prefixdctl` may be an older
+copy on `PATH`. For example, to check the first signed release:
 
 ```bash
-prefixdctl --token-file .prefixd/cli.token update verify \
+/path/to/prefixdctl --token-file .prefixd/cli.token update verify \
   --to v0.30.0 --from-version 0.29.1
 ```
 
