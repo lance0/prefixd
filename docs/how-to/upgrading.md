@@ -3,28 +3,30 @@
 ## Upgrade the bundled Compose installation
 
 Use the **target release's** `prefixdctl` on the Linux host that runs Compose.
-For 0.31.1 to 0.32.0 this path requires one controller, rustbgpd and the bundled
+Release 0.32.0 supports only the preview (`--plan`), not `apply` or `back`.
+For releases that support both commands, use one controller, rustbgpd and the bundled
 PostgreSQL 16 or 18 on the same host. For GoBGP, separate hosts, custom overrides
 or older versions, follow the [manual checklist](#upgrade-checklist).
 
 From the deployment directory, with Docker access and a token that can read health:
 
 ```bash
-prefixdctl --token-file .prefixd/cli.token update apply 0.32.0 --plan
-prefixdctl --token-file .prefixd/cli.token update apply 0.32.0
+prefixdctl --token-file .prefixd/cli.token update apply X.Y.Z --plan
+prefixdctl --token-file .prefixd/cli.token update apply X.Y.Z
 ```
 
 The first command checks the installation. The second verifies both releases,
 downloads the images, tests a private backup under `$HOME/prefixd-backup` and
 times the database copy and migrations. Keep the backup and `.prefixd/update.json`
-private. Read the manual steps before typing `0.32.0`. Press Enter to cancel.
+private. Read the manual steps before typing the target version. Press Enter to cancel.
 Do not change `.env`, the configuration or the Compose project during the upgrade.
 
 **During the stop nobody can withdraw a rule or protect a new attack.** Allow
 about a minute, up to four minutes for both starts with leased rules. The speaker
-stays up. A rule can stay past its own end. With the default lease, if neither
-version starts, expect leased rules to end about four to five minutes after
-the stop. A late renewal or a stalled Docker stop can delay that. Rely on the
+stays up. A rule can stay past its own end. A failed start can shorten
+protection to one lease (60 seconds by default). The planned latest end is
+four minutes plus one lease after the stop, not a guaranteed minimum.
+A late renewal or a stalled Docker stop can delay that end. Rely on the
 reported speaker observation, not a countdown. Unleased rules can stay longer.
 Without leased rules each start can wait ten minutes, plus three times the
 measured migration time for the new version. A minute without progress ends
@@ -33,13 +35,15 @@ the wait. A lease with no rules does not prevent a quiet upgrade.
 If the new controller never became ready, the command tries the old version once
 when safe. It keeps the live database if the old version can read it. Otherwise
 it checks the copy against live data before swapping them and keeps the failed
-database. It never restores the dump. After readiness use the
+database. A swap can discard a corroborating signal accepted after the copy,
+even if the sender received HTTP 200. Neither command restores the dump.
+After readiness use the
 [manual rollback procedure](#rollback), even if the controller immediately dies.
 
 ### Resume an interrupted upgrade
 
 Use the same binary and directory. Follow the last command printed. If killed
-during the forward upgrade, repeat `update apply 0.32.0` with the same token.
+during the forward upgrade, repeat `update apply X.Y.Z` with the same token.
 If interrupted while going back, run `prefixdctl update back`. A recorded return
 also continues on `apply`. If the command could not save that decision, fix disk
 space or permissions and use `back`. If the state file cannot be read, keep both
@@ -48,6 +52,9 @@ follow the [one-way restore drill](#one-way-restore-drill). Do not run
 `docker compose down`: it stops the speaker and drops the routes. If the command
 is killed while the new controller keeps restarting, nothing enforces the hold
 limit. Resume promptly, even if the lease has already expired.
+If `down` already ran, resume directly. The command restores PostgreSQL,
+the speaker and the previously running nginx proxy. It checks the API
+through that proxy before clearing the upgrade record.
 
 A failed comparison leaves both databases in place. Do not replace newer work
 with the copy. Fix the new version and resume forward, or follow the
@@ -5565,11 +5572,6 @@ prefixdctl migrations
 ## Version-Specific Notes
 
 ### v0.31.1 → 0.32.0
-
-Run `prefixdctl --token-file .prefixd/cli.token update apply 0.32.0` for
-[the bundled rustbgpd installation](#upgrade-the-bundled-compose-installation).
-
-**Manual path:**
 
 Follow the [upgrade checklist](#upgrade-checklist) before stopping services.
 Back up schema 39 and upgrade all controllers sharing the database together.

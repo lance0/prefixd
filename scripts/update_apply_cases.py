@@ -11,115 +11,38 @@ import time
 import uuid
 
 
-def _slow_rollback_wrapper(ctx):
+def _docker_fault(ctx, mode):
     real = shutil.which("docker")
     if not real:
         raise AssertionError("docker executable not found")
-    bin_dir = ctx.work_root / f"slow-rollback-{uuid.uuid4().hex[:8]}"
-    bin_dir.mkdir(mode=0o700, parents=True)
-    flag = bin_dir / "slow.on"
-    wrapper = bin_dir / "docker"
-    wrapper.write_text(
-        f"""#!{sys.executable}
-import os
-import subprocess
-import sys
-import time
-
-REAL = {real!r}
-FLAG = {str(flag)!r}
+    folder = ctx.work_root / f"{mode}-{uuid.uuid4().hex[:8]}"
+    folder.mkdir(mode=0o700, parents=True)
+    flag = folder / "active"
+    wrapper = folder / "docker"
+    wrapper.write_text(f"""#!{sys.executable}
+import os, subprocess, sys, time
+real, mode, flag = {real!r}, {mode!r}, {str(flag)!r}
 args = sys.argv[1:]
-if os.path.exists(FLAG):
-    if "compose" in args and "config" in args:
-        time.sleep(4.2)
-    elif "image" in args and "inspect" in args:
-        time.sleep(4.2)
-    elif "run" in args and "compose" not in args:
-        time.sleep(4.2)
-sys.exit(subprocess.call([REAL] + args))
-"""
-    )
-    wrapper.chmod(0o700)
-    return bin_dir, flag
-
-
-def _dashboard_failure_wrapper(ctx):
-    real = shutil.which("docker")
-    if not real:
-        raise AssertionError("docker executable not found")
-    bin_dir = ctx.work_root / f"dashboard-fail-{uuid.uuid4().hex[:8]}"
-    bin_dir.mkdir(mode=0o700, parents=True)
-    flag = bin_dir / "fail-dashboard.on"
-    wrapper = bin_dir / "docker"
-    wrapper.write_text(
-        f"""#!{sys.executable}
-import os
-import subprocess
-import sys
-
-REAL = {real!r}
-FLAG = {str(flag)!r}
-args = sys.argv[1:]
-if (
-    os.path.exists(FLAG)
-    and "compose" in args
-    and "up" in args
-    and "dashboard" in args
-    and "--no-deps" in args
-):
-    sys.stderr.write("simulated dashboard replace failure\\n")
-    sys.exit(1)
-sys.exit(subprocess.call([REAL] + args))
-"""
-    )
-    wrapper.chmod(0o700)
-    return bin_dir, flag
-
-
-def _helper_cleanup_wrapper(ctx):
-    real = shutil.which("docker")
-    if not real:
-        raise AssertionError("docker executable not found")
-    bin_dir = ctx.work_root / f"helper-cleanup-{uuid.uuid4().hex[:8]}"
-    bin_dir.mkdir(mode=0o700, parents=True)
-    marker = bin_dir / "timed-out-once"
-    wrapper = bin_dir / "docker"
-    wrapper.write_text(
-        f"""#!{sys.executable}
-import os
-import subprocess
-import sys
-import time
-
-REAL = {real!r}
-MARKER = {str(marker)!r}
-args = sys.argv[1:]
-if (
-    "rm" in args
-    and "-f" in args
-    and not any(arg in ("-v", "-fv", "--volumes") for arg in args)
-):
-    index = args.index("rm")
-    targets = [arg for arg in args[index + 1 :] if not arg.startswith("-")]
-    helper = False
-    for target in targets:
-        result = subprocess.run(
-            [REAL, "inspect", "--format", "{{{{.Name}}}}", target],
-            capture_output=True,
-            text=True,
-        )
+if mode == "cleanup" and "rm" in args and "-f" in args and not os.path.exists(flag):
+    for target in args[args.index("rm") + 1:]:
+        if target.startswith("-"):
+            continue
+        result = subprocess.run([real, "inspect", "--format", "{{{{.Name}}}}", target],
+                                capture_output=True, text=True, timeout=10)
         if result.returncode == 0 and "prefixd-upgrade-helper-" in result.stdout:
-            helper = True
+            open(flag, "x").close()
+            time.sleep(35)
             break
-    if helper and not os.path.exists(MARKER):
-        with open(MARKER, "w") as handle:
-            handle.write("1\\n")
-        time.sleep(35)
-sys.exit(subprocess.call([REAL] + args))
-"""
-    )
+elif os.path.exists(flag):
+    if mode == "slow" and (("compose" in args and "config" in args) or
+        ("image" in args and "inspect" in args) or ("run" in args and "compose" not in args)):
+        time.sleep(4.2)
+    if mode == "dashboard" and {{"compose", "up", "dashboard", "--no-deps"}}.issubset(args):
+        sys.exit("simulated dashboard replace failure")
+os.execv(real, [real, *args])
+""")
     wrapper.chmod(0o700)
-    return bin_dir, marker
+    return folder, flag
 
 
 def _assert_unreadable_journal(h, stack, out, code, label):
@@ -209,113 +132,67 @@ def _large_db_rollback(h, ctx, major):
             and "old configuration check timed out" not in out.lower(),
             f"large database rollback reported a timeout or swap failure\n{out}",
         )
-        h.wait_old_running(stack, timeout=150)
-        h.require(stack.schema() == 39, "large database rollback did not restore schema 39")
-        h.require(h.pins_kind(stack, before) == "old", "large database pins are not old")
-        oids = stack.db_oids()
-        failed = [name for name in oids if name.startswith("prefixd_failed_")]
-        h.require(
-            len(failed) == 1 and oids[failed[0]] == before["oids"]["prefixd"],
-            "large database rollback did not keep the failed database",
-        )
-        h.require("Speaker:" in out, "large database output misses the speaker report")
-        h.assert_no_secrets(stack, out, "large database output")
-        h.assert_active_rules_survive(stack, before, seed)
+        _assert_restored(h, stack, before, seed, out)
+
+
+def _assert_restored(h, stack, before, seed, out):
+    h.wait_old_running(stack)
+    h.require(h.pins_kind(stack, before) == "old", "rollback left new pins")
+    oids = stack.db_oids()
+    failed = [name for name in oids if name.startswith("prefixd_failed_")]
+    h.require(
+        len(failed) == 1 and oids[failed[0]] == before["oids"]["prefixd"],
+        f"failed database missing: {oids}",
+    )
+    h.require("Speaker:" in out and "prefixd 0.31.1 is running again with your data" in out, out)
+    h.assert_no_secrets(stack, out, "rollback")
+    h.assert_active_rules_survive(stack, before, seed)
 
 
 def _slow_docker_rollback(h, ctx, major):
-    with h.Stack(ctx, major, "slow-docker-rollback") as stack:
-        seed = stack.seed()
-        before = h.base_before(stack, seed)
-        bin_dir, flag = _slow_rollback_wrapper(ctx)
-        try:
-            run = h.ApplyRun(stack, [], barrier="pinned,rollback", path_prefix=bin_dir)
-            ctx.lab.wait_reached("pinned", timeout=180)
-            h.inject_migration_failure(stack)
-            ctx.lab.release("pinned")
-            ctx.lab.wait_reached("rollback", timeout=180)
-            flag.write_text("1\n")
-            ctx.lab.release("rollback")
-            code = run.wait(timeout=420)
-            out = run.stdout + run.stderr
-            h.require(code == 1, f"slow docker rollback exited {code}\n{out}")
-            h.require(
-                "old configuration check timed out" not in out.lower(),
-                f"slow docker rollback timed out in the old check\n{out}",
-            )
-            h.require(
-                re.search(r"Speaker: \d+ leased rules", out)
-                and re.search(r"Observed lease end|No live lease observed", out),
-                f"slow docker rollback misses the speaker report\n{out}",
-            )
-            h.wait_old_running(stack, timeout=150)
-            h.require(stack.schema() == 39, "slow docker rollback schema is not 39")
-            h.require(h.pins_kind(stack, before) == "old", "slow docker pins are not old")
-            oids = stack.db_oids()
-            failed = [name for name in oids if name.startswith("prefixd_failed_")]
-            h.require(
-                len(failed) == 1 and oids[failed[0]] == before["oids"]["prefixd"],
-                "slow docker rollback did not keep the failed database",
-            )
-            h.assert_no_secrets(stack, out, "slow docker rollback output")
-            h.assert_active_rules_survive(stack, before, seed)
-        finally:
-            shutil.rmtree(bin_dir, ignore_errors=True)
-
-    with h.Stack(ctx, major, "slow-docker-returning") as stack:
-        seed = stack.seed()
-        before = h.base_before(stack, seed)
-        bin_dir, flag = _slow_rollback_wrapper(ctx)
-        try:
-            run = h.ApplyRun(stack, [], barrier="pinned,rollback", path_prefix=bin_dir)
-            ctx.lab.wait_reached("pinned", timeout=180)
-            h.inject_migration_failure(stack)
-            ctx.lab.release("pinned")
-            ctx.lab.wait_reached("rollback", timeout=180)
-            run.kill9()
-            state = stack.state()
-            h.require(
-                state is not None and state["phase"] == "returning",
-                "killed at rollback without a returning journal",
-            )
-            flag.write_text("1\n")
-            stack.monitor = h.ContainerMonitor(stack)
-            stack.monitor.start()
-            resume = h.ApplyRun(stack, [], command="apply", path_prefix=bin_dir)
-            code = resume.wait(timeout=420)
-            stack.monitor.stop()
-            out = resume.stdout + resume.stderr
-            h.require(code == 1, f"returning resume exited {code}\n{out}")
-            h.require(
-                "0.32.0 failed" not in out,
-                f"returning resume restarted the failed new version\n{out}",
-            )
-            running_new = [
-                event
-                for event in stack.monitor.snapshot()
-                if event[1] == ctx.lab.new_controller_id and event[2]
-            ]
-            h.require(
-                not running_new,
-                "returning resume started the new controller again",
-            )
-            h.wait_old_running(stack, timeout=150)
-            h.require(
-                stack.schema() == 39,
-                "returning resume did not restore schema 39",
-            )
-            h.require(
-                h.pins_kind(stack, before) == "old",
-                "returning resume pins are not old",
-            )
-            h.require(
-                "prefixd 0.31.1 is running again with your data" in out,
-                f"returning resume did not report old restored\n{out}",
-            )
-            h.assert_no_secrets(stack, out, "returning resume output")
-            h.assert_active_rules_survive(stack, before, seed)
-        finally:
-            shutil.rmtree(bin_dir, ignore_errors=True)
+    for case in ("slow-docker-rollback", "slow-docker-returning"):
+        with h.Stack(ctx, major, case) as stack:
+            seed = stack.seed()
+            before = h.base_before(stack, seed)
+            bin_dir, flag = _docker_fault(ctx, "slow")
+            try:
+                run = h.ApplyRun(stack, [], barrier="pinned,rollback", path_prefix=bin_dir)
+                ctx.lab.wait_reached("pinned", timeout=180)
+                h.inject_migration_failure(stack)
+                ctx.lab.release("pinned")
+                ctx.lab.wait_reached("rollback", timeout=180)
+                flag.touch()
+                resume = case == "slow-docker-returning"
+                if resume:
+                    run.kill9()
+                    h.require(stack.state()["phase"] == "returning", "return not recorded")
+                    stack.monitor = h.ContainerMonitor(stack)
+                    stack.monitor.start()
+                    run = h.ApplyRun(stack, [], path_prefix=bin_dir)
+                else:
+                    ctx.lab.release("rollback")
+                code = run.wait(timeout=420)
+                out = run.stdout + run.stderr
+                h.require(code == 1 and "old configuration check timed out" not in out.lower(), out)
+                if resume:
+                    stack.monitor.stop()
+                    h.require(
+                        "0.32.0 failed" not in out
+                        and not any(
+                            e[1] == ctx.lab.new_controller_id and e[2]
+                            for e in stack.monitor.snapshot()
+                        ),
+                        "returning resume restarted the failed new version",
+                    )
+                else:
+                    h.require(
+                        re.search(r"Speaker: \d+ leased rules", out)
+                        and re.search(r"Observed lease end|No live lease observed", out),
+                        out,
+                    )
+                _assert_restored(h, stack, before, seed, out)
+            finally:
+                shutil.rmtree(bin_dir, ignore_errors=True)
 
 
 def _journal_unwritable_goback(h, ctx, major):
@@ -397,136 +274,51 @@ def _journal_unwritable_goback(h, ctx, major):
 
 
 def _cron_dashboard_rollback(h, ctx, major):
-    with h.Stack(ctx, major, "cron-dashboard-rollback") as stack:
-        seed = stack.seed()
-        before = h.base_before(stack, seed)
-        run = h.ApplyRun(stack, [], barrier="pinned,rollback")
-        ctx.lab.wait_reached("pinned", timeout=180)
-        h.inject_migration_failure(stack)
-        ctx.lab.release("pinned")
-        ctx.lab.wait_reached("rollback", timeout=180)
-        pull = stack.compose("pull", "prefixd-rustbgpd", "dashboard", timeout=180, check=False)
-        h.require(
-            pull.returncode == 0,
-            f"cron pull failed ({pull.returncode}): {pull.stderr}",
-        )
-        up = stack.compose(
-            "up",
-            "-d",
-            "--no-build",
-            "prefixd-rustbgpd",
-            "dashboard",
-            timeout=180,
-            check=False,
-        )
-        h.require(
-            up.returncode == 0,
-            f"cron up failed ({up.returncode}): {up.stderr}",
-        )
-        h.wait_for(
-            "cron dashboard on new image",
-            lambda: stack.container_snapshot("dashboard")["image_id"] == ctx.lab.new_dashboard_id,
-            timeout=60,
-        )
-        ctx.lab.release("rollback")
-        code = run.wait(timeout=300)
-        out = run.stdout + run.stderr
-        h.require(code == 1, f"cron rollback exited {code}\n{out}")
-        h.wait_old_running(stack, timeout=150)
-        h.require(stack.schema() == 39, "cron rollback did not restore schema 39")
-        h.require(h.pins_kind(stack, before) == "old", "cron rollback pins are not old")
-        dashboard = stack.container_snapshot("dashboard")
-        h.require(
-            dashboard is not None
-            and dashboard["running"]
-            and dashboard["image_id"] == ctx.lab.old_dashboard_id,
-            f"cron rollback did not restore the old dashboard image {dashboard}",
-        )
-        oids = stack.db_oids()
-        failed = [name for name in oids if name.startswith("prefixd_failed_")]
-        h.require(
-            len(failed) == 1 and oids[failed[0]] == before["oids"]["prefixd"],
-            "cron rollback did not keep the failed database",
-        )
-        h.assert_no_secrets(stack, out, "cron rollback output")
-        h.assert_active_rules_survive(stack, before, seed)
-        stack.wait_healthy()
-
-        nxt = h.ApplyRun(stack, [])
-        ncode = nxt.wait(timeout=420)
-        nout = nxt.stdout + nxt.stderr
-        h.require(ncode == 0, f"apply after cron rollback exited {ncode}\n{nout}")
-        h.wait_new_running(stack, timeout=120)
-        h.require(stack.schema() == 46, "apply after cron rollback did not migrate")
-        h.require(
-            stack.container_snapshot("dashboard")["image_id"] == ctx.lab.new_dashboard_id,
-            "apply after cron rollback did not replace the dashboard",
-        )
-        h.assert_active_rules_survive(stack, before, seed)
-
-    with h.Stack(ctx, major, "cron-dashboard-failure") as stack:
-        seed = stack.seed()
-        before = h.base_before(stack, seed)
-        bin_dir, flag = _dashboard_failure_wrapper(ctx)
-        try:
-            run = h.ApplyRun(stack, [], barrier="pinned,rollback", path_prefix=bin_dir)
-            ctx.lab.wait_reached("pinned", timeout=180)
-            h.inject_migration_failure(stack)
-            ctx.lab.release("pinned")
-            ctx.lab.wait_reached("rollback", timeout=180)
-            h.require(
-                stack.compose(
-                    "up",
-                    "-d",
-                    "--no-build",
-                    "prefixd-rustbgpd",
-                    "dashboard",
-                    timeout=180,
-                    check=False,
-                ).returncode
-                == 0,
-                "cron up before rollback failed",
-            )
-            h.wait_for(
-                "cron dashboard on new image before rollback",
-                lambda: (
-                    stack.container_snapshot("dashboard")["image_id"] == ctx.lab.new_dashboard_id
-                ),
-                timeout=60,
-            )
-            flag.write_text("1\n")
-            ctx.lab.release("rollback")
-            code = run.wait(timeout=300)
-            out = run.stdout + run.stderr
-            h.require(
-                code == 1,
-                f"dashboard failure changed the restored controller result to {code}\n{out}",
-            )
-            h.wait_old_running(stack, timeout=150)
-            h.require(
-                stack.schema() == 39,
-                "dashboard failure did not keep the restored old schema",
-            )
-            h.require(
-                h.pins_kind(stack, before) == "old",
-                "dashboard failure did not keep old pins",
-            )
-            h.require(
-                "prefixd 0.31.1 is running again with your data" in out,
-                f"dashboard failure lost the restored controller message\n{out}",
-            )
-            h.require(
-                re.search(r"dashboard", out, re.I),
-                f"dashboard failure was not named\n{out}",
-            )
-            h.require(
-                re.search(r"up\s+-d\s+--no-deps\s+dashboard", out),
-                f"dashboard failure did not name the dashboard command\n{out}",
-            )
-            h.assert_no_secrets(stack, out, "dashboard failure output")
-            h.assert_active_rules_survive(stack, before, seed)
-        finally:
-            shutil.rmtree(bin_dir, ignore_errors=True)
+    for case in ("cron-dashboard-rollback", "cron-dashboard-failure"):
+        with h.Stack(ctx, major, case) as stack:
+            seed = stack.seed()
+            before = h.base_before(stack, seed)
+            bin_dir, flag = _docker_fault(ctx, "dashboard")
+            try:
+                run = h.ApplyRun(stack, [], barrier="pinned,rollback", path_prefix=bin_dir)
+                ctx.lab.wait_reached("pinned", timeout=180)
+                h.inject_migration_failure(stack)
+                ctx.lab.release("pinned")
+                ctx.lab.wait_reached("rollback", timeout=180)
+                services = ("prefixd-rustbgpd", "dashboard")
+                stack.compose("pull", *services, timeout=180)
+                stack.compose("up", "-d", "--no-build", *services, timeout=180)
+                h.wait_for(
+                    "cron dashboard on new image",
+                    lambda: (
+                        stack.container_snapshot("dashboard")["image_id"]
+                        == ctx.lab.new_dashboard_id
+                    ),
+                    timeout=60,
+                )
+                if case == "cron-dashboard-failure":
+                    flag.touch()
+                ctx.lab.release("rollback")
+                code = run.wait(timeout=300)
+                out = run.stdout + run.stderr
+                h.require(code == 1, f"cron rollback exited {code}\n{out}")
+                _assert_restored(h, stack, before, seed, out)
+                if flag.exists():
+                    h.require(
+                        "dashboard could not be restored" in out
+                        and "up -d --no-deps dashboard" in out,
+                        out,
+                    )
+                    continue
+                dashboard = stack.container_snapshot("dashboard")
+                h.require(
+                    dashboard["running"] and dashboard["image_id"] == ctx.lab.old_dashboard_id,
+                    f"cron rollback did not restore the old dashboard image {dashboard}",
+                )
+                stack.wait_healthy()
+                h.finish_retry(stack, before, seed)
+            finally:
+                shutil.rmtree(bin_dir, ignore_errors=True)
 
 
 def _lease_without_rules(h, ctx, major):
@@ -1017,7 +809,7 @@ def _helper_cleanup_failure(h, ctx, major):
     with h.Stack(ctx, major, "helper-cleanup-failure") as stack:
         seed = stack.seed()
         before = h.base_before(stack, seed)
-        bin_dir, marker = _helper_cleanup_wrapper(ctx)
+        bin_dir, marker = _docker_fault(ctx, "cleanup")
         try:
             run = h.ApplyRun(stack, [], path_prefix=bin_dir)
             code = run.wait(timeout=480)
@@ -1145,17 +937,7 @@ def _unreadable_journal(h, ctx, major):
         )
         h.assert_active_rules_survive(stack, before, seed)
         journal_path.unlink()
-        retry_run = h.ApplyRun(stack, [])
-        rcode = retry_run.wait(timeout=420)
-        rout = retry_run.stdout + retry_run.stderr
-        h.require(rcode == 0, f"apply after removing corrupt journal exited {rcode}\n{rout}")
-        h.wait_new_running(stack, timeout=120)
-        h.require(stack.schema() == 46, "apply after removing corrupt journal did not migrate")
-        h.require(
-            h.pins_kind(stack, before) == "new",
-            "apply after corrupt journal pins are not new",
-        )
-        h.assert_active_rules_survive(stack, before, seed)
+        h.finish_retry(stack, before, seed)
 
 
 def register(harness):

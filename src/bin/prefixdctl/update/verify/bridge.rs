@@ -92,7 +92,7 @@ pub(crate) enum HoldEvent {
     Released,
 }
 
-fn valid_container(container: &str) -> bool {
+pub(super) fn valid_container(container: &str) -> bool {
     !container.is_empty()
         && container.len() <= 128
         && !container.starts_with('-')
@@ -115,6 +115,13 @@ fn command(container: &str, args: &[&str]) -> Result<Command, &'static str> {
         let mut assignment = OsString::from("PREFIXD_UPDATE_LAB=");
         assignment.push(value);
         cmd.arg("-e").arg(assignment);
+        #[cfg(all(debug_assertions, feature = "test-utils"))]
+        if args == ["hold"]
+            && let Ok(fault) = env::var("PREFIXD_UPDATE_COPY_FAULT")
+        {
+            cmd.arg("-e")
+                .arg(format!("PREFIXD_UPDATE_COPY_FAULT={fault}"));
+        }
     }
     cmd.arg(container)
         .args(["prefixdctl", "upgrade-helper"])

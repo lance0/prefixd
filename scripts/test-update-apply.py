@@ -44,6 +44,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import update_apply_cases
+import update_apply_copy
+import update_apply_failures
+from upgrade_lab import boot_ms, clean_env, docker, require, run, wait_for
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "0.32.0"
@@ -145,15 +148,6 @@ OVERRIDE_ENV = {
 }
 
 
-def require(condition, message):
-    if not condition:
-        raise AssertionError(message)
-
-
-def boot_ms():
-    return int(float(Path("/proc/uptime").read_text().split()[0]) * 1000)
-
-
 def port_in_use(port):
     hex_port = f"{port:04X}"
     for name in ("/proc/net/tcp", "/proc/net/tcp6"):
@@ -170,52 +164,6 @@ def port_in_use(port):
     return False
 
 
-def clean_env(extra=None, path_prefix=None):
-    env = {}
-    for key in (
-        "HOME",
-        "PATH",
-        "TMPDIR",
-        "XDG_RUNTIME_DIR",
-        "USER",
-        "LANG",
-        "LC_ALL",
-        "TERM",
-    ):
-        if key in os.environ:
-            env[key] = os.environ[key]
-    env.setdefault("TERM", "xterm")
-    if path_prefix:
-        env["PATH"] = str(path_prefix) + os.pathsep + env.get("PATH", "/usr/bin:/bin")
-    if extra:
-        env.update(extra)
-    return env
-
-
-def run(args, cwd=None, env=None, timeout=120, input=None, check=True, text=True):
-    result = subprocess.run(
-        args,
-        cwd=str(cwd) if cwd else None,
-        env=env,
-        input=input,
-        capture_output=True,
-        text=text,
-        timeout=timeout,
-    )
-    if check and result.returncode != 0:
-        raise RuntimeError(
-            f"command failed ({result.returncode}): {args[:6]}...\n"
-            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
-        )
-    return result
-
-
-def docker(*args, input=None, timeout=120, check=True, env=None, text=True):
-    if env is None:
-        env = clean_env()
-    return run(["docker", *args], env=env, timeout=timeout, input=input, check=check, text=text)
-
-
 def image_id(ref, env=None):
     result = docker(
         "image", "inspect", "--format", "{{.Id}}", ref, timeout=30, check=False, env=env
@@ -229,22 +177,6 @@ def ensure_image(ref, env=None, timeout=900):
     if image_id(ref, env=env):
         return
     docker("pull", ref, timeout=timeout, env=env)
-
-
-def wait_for(description, predicate, timeout=60, interval=0.05):
-    deadline = time.monotonic() + timeout
-    last = None
-    while time.monotonic() < deadline:
-        try:
-            value = predicate()
-            if value:
-                return value
-        except AssertionError:
-            raise
-        except Exception as error:  # transient state during startup or stop
-            last = error
-        time.sleep(interval)
-    raise AssertionError(f"timeout waiting for {description}" + (f": {last}" if last else ""))
 
 
 def http_get(url, token=None, timeout=5):
@@ -267,14 +199,8 @@ def http_post_json(url, payload, token=None, timeout=15):
 
 
 def http_try_post_json(url, payload, token=None, timeout=15):
-    headers = {"Content-Type": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(url, json.dumps(payload).encode(), headers, method="POST")
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            body = response.read().decode("utf-8", "replace")
-            return response.status, json.loads(body) if body.strip() else {}
+        return http_post_json(url, payload, token, timeout)
     except urllib.error.HTTPError as error:
         body = error.read().decode("utf-8", "replace")
         try:
@@ -875,7 +801,9 @@ class Stack:
         self.compose("up", "-d", "--wait", "--no-build", *self.core_services(), timeout=360)
         # A new container can have a different address during a single
         # invocation. Use the shipped proxy as the stable operator endpoint.
-        if self.case == "happy" or self.case.startswith(("kill-", "up-", "env-", "reboot-")):
+        if self.case == "happy" or self.case.startswith(
+            ("kill-", "up-", "env-", "reboot-", "direct-")
+        ):
             self.compose("run", "-d", "--no-deps", "nginx", timeout=60)
             if self.case == "happy":
                 for service in ("prometheus", "grafana"):
@@ -1251,6 +1179,9 @@ class Stack:
         # Docker assigns new bridge addresses in start order. Refresh only
         # the lab endpoints, never the deployment configuration.
         self.ingress = "http://" + self.container_ip("nginx")
+        self.reconnect_edge()
+
+    def reconnect_edge(self):
         address = self.container_ip("rustbgpd")
         if address != self.speaker_ip:
             edge = self.project / "edge.toml"
@@ -1638,8 +1569,10 @@ def assert_confirmation(text, stack):
     low = text.lower()
     require(re.search(r"nobody can withdraw a rule", low), "confirmation misses withdrawal hold")
     require(
-        re.search(r"(four to five|4 to 5|four minutes|between 240 and \d+ seconds)", low),
-        "confirmation misses lease end range",
+        "a failed start can shorten protection to one lease (60 seconds)" in low
+        and "planned latest end is 300 seconds" in low
+        and "between 240" not in low,
+        "confirmation misstates lease protection after failure",
     )
     require("latest" in low, "confirmation misses latest time wording")
     require(
@@ -2081,6 +2014,18 @@ def refusal_case(ctx, major):
         assert_no_secrets(stack, out, "unverified plan output")
         seed = stack.seed()
         before = base_before(stack, seed)
+        config = stack.project / "configs/prefixd.yaml"
+        original = config.read_text()
+        try:
+            config.write_text(original.replace("grpc.sock", "other.sock"))
+            run = ApplyRun(stack, [], answers=["\n"])
+            code = run.wait(timeout=120)
+            out = run.stdout + run.stderr
+            require(code == 7 and "speaker in prefixd.yaml" in out, out)
+            require("other.sock" not in out and "Type 0.32.0" not in out, out)
+            require(not stack.state_path().exists() and stack.db_oids() == before["oids"], out)
+        finally:
+            config.write_text(original)
         # Active rules refuse --confirm.
         run = ApplyRun(stack, ["--confirm", TARGET])
         code = run.wait(timeout=90)
@@ -2155,42 +2100,29 @@ def inject_acknowledged_audit(stack, marker):
     return audit_id
 
 
-def wait_old_running(stack, timeout=150):
-    lab = stack.ctx.lab
-
+def wait_running(stack, image, schema, timeout):
     def check():
         info = stack.service_container("prefixd-rustbgpd")
-        if not info or not info["State"]["Running"] or info["Image"] != lab.old_controller_id:
+        if (
+            not info
+            or not info["State"]["Running"]
+            or info["Image"] != image
+            or stack.schema() != schema
+        ):
             return False
-        if stack.schema() != 39:
-            return False
-        try:
-            stack.controller_ip = stack.container_ip("prefixd-rustbgpd")
-            return http_get(stack.api_base + "/v1/ready", timeout=2)[0] == 200
-        except Exception:
-            return False
+        stack.controller_ip = stack.container_ip("prefixd-rustbgpd")
+        return http_get(stack.api_base + "/v1/ready", timeout=2)[0] == 200
 
-    wait_for("old controller ready", check, timeout=timeout)
+    wait_for(f"controller ready on schema {schema}", check, timeout=timeout)
     return boot_ms()
+
+
+def wait_old_running(stack, timeout=150):
+    return wait_running(stack, stack.ctx.lab.old_controller_id, 39, timeout)
 
 
 def wait_new_running(stack, timeout=150):
-    lab = stack.ctx.lab
-
-    def check():
-        info = stack.service_container("prefixd-rustbgpd")
-        if not info or not info["State"]["Running"] or info["Image"] != lab.new_controller_id:
-            return False
-        if stack.schema() != 46:
-            return False
-        try:
-            stack.controller_ip = stack.container_ip("prefixd-rustbgpd")
-            return http_get(stack.api_base + "/v1/ready", timeout=2)[0] == 200
-        except Exception:
-            return False
-
-    wait_for("new controller ready", check, timeout=timeout)
-    return boot_ms()
+    return wait_running(stack, stack.ctx.lab.new_controller_id, 46, timeout)
 
 
 def pins_kind(stack, before):
@@ -2365,9 +2297,19 @@ def back_failure_case(ctx, major, mode):
         stack.note(f"{case} went back in {((ready_ms - stop_ms) / 1000):.1f}s")
 
 
-def both_fail_case(ctx, major):
+def finish_retry(stack, before, seed):
+    next_apply(stack)
+    wait_new_running(stack)
+    require(pins_kind(stack, before) == "new", "wrong pins")
+    dash = stack.container_snapshot("dashboard")
+    require(dash["image_id"] == stack.ctx.lab.new_dashboard_id, f"{dash}")
+    require(not stack.state_path().exists(), "retry left the journal")
+    assert_active_rules_survive(stack, before, seed)
+
+
+def both_fail_case(ctx, major, *, late=False):
     """Neither version starts: exit 14, observed speaker end, next back works."""
-    with Stack(ctx, major, "both-fail") as stack:
+    with Stack(ctx, major, "both-fail-lease" if late else "both-fail") as stack:
         seed = stack.seed()
         before = base_before(stack, seed)
         lab = stack.ctx.lab
@@ -2378,11 +2320,37 @@ def both_fail_case(ctx, major):
         lab.wait_reached("swapped")
         lab.release("swapped")
         lab.wait_reached("oldpins")
-        stack.sql("ALTER DATABASE prefixd ALLOW_CONNECTIONS false", db="postgres")
-        lab.release("oldpins")
-        code = run.wait(timeout=180)
-        stack.sql("ALTER DATABASE prefixd ALLOW_CONNECTIONS true", db="postgres")
+        # The old release spawns the lease keeper before it checks diversions.
+        if late:
+            stack.sql("ALTER TABLE scrubber_diversions RENAME TO lab_off")
+        else:
+            stack.sql("ALTER DATABASE prefixd ALLOW_CONNECTIONS false", db="postgres")
+        since = boot_ms()
+        try:
+            lab.release("oldpins")
+            code = run.wait(timeout=180)
+            sample = stack.sampler.latest()
+        finally:
+            if late:
+                stack.sql("ALTER TABLE lab_off RENAME TO scrubber_diversions")
+            else:
+                stack.sql("ALTER DATABASE prefixd ALLOW_CONNECTIONS true", db="postgres")
         out = run.stdout + run.stderr
+        if late:
+            assert_confirmation(out, stack)
+            controller = stack.container_snapshot("prefixd-rustbgpd")
+            require(not controller["running"] and controller["status"] != "restarting", out)
+            prefix = next(iter(seed["victims"])) + "/32"
+            require(sample and sample.rc == 0 and prefix in sample.routes, "route missing")
+            remaining = sample.routes[prefix]["remaining_ms"] - max(0, boot_ms() - sample.time_ms)
+            low = min(
+                item.routes[prefix]["remaining_ms"]
+                for item in stack.sampler.samples()
+                if item.time_ms >= since and item.rc == 0 and prefix in item.routes
+            )
+            stack.note(f"lease remaining at exit {remaining} ms; lowest since old startup {low} ms")
+            require(10000 <= remaining <= 305000 and 0 < low <= 305000, out)
+            require("Next: prefixdctl update back" in out and "Speaker:" in out, out)
         require(code == 14, f"both-fail exited {code}\n{out}")
         require("PREFIXD IS NOT RUNNING" in out, "both-fail output misses not-running state")
         require(
@@ -2920,10 +2888,25 @@ def old_write(stack, seed, kind):
     return old_session_write(stack, kind)
 
 
-def old_write_case(ctx, major, kind):
+def old_write_case(ctx, major, kind, clock=None):
     """The old controller can serve even if the pins look new again by rollback."""
-    with Stack(ctx, major, "old-" + kind) as stack:
+    with Stack(ctx, major, clock or "old-" + kind) as stack:
         seed = stack.seed()
+        if clock:
+            # A future maximum is equivalent to a backward clock step. Keep
+            # the changed rule distinct from the row carrying the maximum.
+            if kind == "ban":
+                stack.sql("UPDATE events SET ingested_at = now() + interval '1 hour'")
+                guard = "SELECT max(ingested_at) FROM events"
+                table = "events"
+            else:
+                stack.sql(
+                    "UPDATE mitigations SET updated_at = now() + interval '1 hour' WHERE victim_ip != '203.0.113.11'"
+                )
+                guard = "SELECT count(*), max(updated_at) FROM mitigations"
+                table = "mitigations"
+            baseline = stack.sql(guard)
+            require(baseline and not baseline.endswith("|"), "missing future baseline")
         old = stack.env_path().read_text()
         lab = stack.ctx.lab
         run = ApplyRun(stack, [], barrier="pinned")
@@ -2934,6 +2917,8 @@ def old_write_case(ctx, major, kind):
         require(stack.plain_up().returncode == 0, "old version failed to start")
         wait_old_running(stack)
         evidence = old_write(stack, seed, kind)
+        if clock:
+            require(stack.sql(guard) == baseline, "old guard changed despite future maximum")
         require(stack.sql(evidence) == "1", f"old version did not commit {kind}")
         if getattr(stack, "old_secret_verify", None):
             stack.old_secret_verify()
@@ -2945,6 +2930,8 @@ def old_write_case(ctx, major, kind):
         out = run.stdout + run.stderr
         assert_no_secrets(stack, out, "old write refusal")
         require(code != 0 and "No swap." in out, f"{kind} not detected: {out[-900:]}")
+        if clock:
+            require(f"matches live data in {table}. No swap." in out, out)
         require(stack.schema() == 40 and stack.db_oids() == oids, "migration did not stop in place")
         stack.sql("DROP TRIGGER prefixd_lab_fail ON operations_incidents")
         next_apply(stack)
@@ -3596,6 +3583,12 @@ def kill_row_case(ctx, major, row, mechanism="next"):
 
 CASES = {
     "happy": apply_happy,
+    "backward-clock-insert": lambda ctx, major: old_write_case(
+        ctx, major, "ban", "backward-clock-insert"
+    ),
+    "backward-clock-update": lambda ctx, major: old_write_case(
+        ctx, major, "extend", "backward-clock-update"
+    ),
     "plan": plan_case,
     "refusals": refusal_case,
     "back-migration": lambda ctx, major: back_failure_case(ctx, major, "migration"),
@@ -3603,6 +3596,7 @@ CASES = {
     "back-hang": lambda ctx, major: back_failure_case(ctx, major, "hang"),
     "ready-then-dies": ready_then_dies_case,
     "both-fail": both_fail_case,
+    "both-fail-lease-shortening": lambda ctx, major: both_fail_case(ctx, major, late=True),
     "concurrent": concurrent_case,
     "signals": signals_case,
     "disk-space": disk_space_case,
@@ -3615,7 +3609,8 @@ CASES = {
     "late-apply": lambda ctx, major: late_resume_case(ctx, major, False),
     "late-back": lambda ctx, major: late_resume_case(ctx, major, True),
 }
-CASES.update(update_apply_cases.register(sys.modules[__name__]))
+for module in (update_apply_cases, update_apply_copy, update_apply_failures):
+    CASES.update(module.register(sys.modules[__name__]))
 OLD_WRITES = ("withdraw", "create", "extend", "ban", "token", "revoke", "password", "pause")
 for _kind in OLD_WRITES:
     CASES["old-" + _kind] = lambda ctx, major, kind=_kind: old_write_case(ctx, major, kind)
@@ -3630,39 +3625,7 @@ for _row in ROW_SPECS:
 DELAY_KILL_CASES = [name for name in CASES if name != "all"]
 
 
-DEFAULT_CASES = [
-    "happy",
-    "plan",
-    "refusals",
-    "back-migration",
-    "back-exits",
-    "back-hang",
-    "ready-then-dies",
-    "both-fail",
-    "kill-rehearsal",
-    "kill-waiting",
-    "kill-stopped",
-    "kill-copied",
-    "kill-final",
-    "kill-pinned",
-    "kill-starting",
-    "kill-rollback",
-    "kill-swapped",
-    "kill-oldpins",
-    "kill-dashboard",
-    "concurrent",
-    "signals",
-    "disk-space",
-    "disk-full",
-    "slow-docker",
-    "speaker-restart",
-    "env-oldpins",
-    "env-changed",
-    "live-data-extra",
-    *("old-" + kind for kind in OLD_WRITES),
-    "late-apply",
-    "late-back",
-]
+DEFAULT_CASES = [case for case in CASES if not case.startswith(("up-", "down-", "reboot-"))]
 
 
 def parse_cases(value):

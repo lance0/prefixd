@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Run with an absolute prefixdctl path and an image built from the same tree.
+"""Use prefixdctl, its image and the cargo test --no-run --bin prefixdctl executable from the same tree.
 
 Exercises host rehearse and docker exec migrate on PostgreSQL 16 and 18.
 No speaker is needed. The controller container shares only the test server's
 network namespace; the connection string is never a command-line argument.
 """
 
-import importlib.util
+import os
 import re
 import stat
 import subprocess
@@ -17,13 +17,8 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
-spec = importlib.util.spec_from_file_location(
-    "helper", Path(__file__).with_name("test-upgrade-helper.py")
-)
-helper = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(helper)
-docker = helper.docker
-require = helper.require
+import upgrade_lab as helper
+from upgrade_lab import docker, require
 
 
 def live_state(pg):
@@ -75,8 +70,8 @@ END""",
         DELETE FROM schema_migrations WHERE version = 46;
         UPDATE mitigations SET reason = '{marker}' WHERE scope_hash = 'unleased-marker';""")
 
-    def checked(*command, status=0):
-        result = subprocess.run(command, capture_output=True, text=True, timeout=180)
+    def checked(*command, status=0, env=None):
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=180)
         require(pg.password not in result.stdout + result.stderr, "password leaked in CLI output")
         require(result.returncode == status, f"exit {result.returncode}: {result.stderr}")
         return result
@@ -91,9 +86,15 @@ END""",
         parent.mkdir(mode=0o700)
         before = live_state(pg)
         offset = len(logs())
-        result = checked(
-            ctx.pctl, "upgrade-helper", "rehearse", pg.name, parent, controller, status=status
+        env = dict(
+            os.environ,
+            PREFIXD_REHEARSAL_TEST_CHILD="run",
+            PREFIXD_REHEARSAL_TEST_POSTGRES=pg.name,
+            PREFIXD_REHEARSAL_TEST_PARENT=str(parent),
+            PREFIXD_REHEARSAL_TEST_CONTROLLER=controller,
         )
+        env.pop("PREFIXD_REHEARSAL_TEST_URL", None)
+        result = checked(sys.argv[3], "rehearsal_child_entry", "--ignored", "--nocapture", env=env)
         require(
             live_state(pg) == before,
             "rehearsal changed the live database or left scratch databases",
@@ -103,7 +104,7 @@ END""",
         ddl = [line for line in entries if "CREATE TABLE IF NOT EXISTS controller_ready" in line]
         if status:
             require(
-                "migrat" in result.stderr.lower() and not result.stdout,
+                "REHEARSAL_ERR" in result.stdout and "migrat" in result.stdout.lower(),
                 "expected migration failure",
             )
             require(not list(parent.iterdir()), "failed rehearsal kept a dump or journal")
@@ -116,8 +117,8 @@ END""",
                 "migration 45 not attempted on copy",
             )
             return
-        match = re.fullmatch(
-            r"backup (prefixd-rehearsal-([0-9a-f]{32}))/prefixd.dump\nrehearsed \d+ \d+\n",
+        match = re.search(
+            r"REHEARSAL_OK (prefixd-rehearsal-([0-9a-f]{32}))/prefixd.dump \d+ \d+\n",
             result.stdout,
         )
         require(match, f"unexpected rehearsal output: {result.stdout!r}")
@@ -190,8 +191,10 @@ END""",
 
 
 def main():
-    if len(sys.argv) != 3:
-        sys.exit("usage: test-upgrade-rehearsal.py /absolute/prefixdctl IMAGE_TAG")
+    if len(sys.argv) != 4:
+        sys.exit(
+            "usage: test-upgrade-rehearsal.py /absolute/prefixdctl IMAGE_TAG /absolute/prefixdctl-test-binary"
+        )
     for major in ("16", "18"):
         start = time.monotonic()
         with tempfile.TemporaryDirectory(prefix="prefixd-rehearsal-") as folder:

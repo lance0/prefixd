@@ -15,7 +15,7 @@ const MAX_COPY: Duration = Duration::from_secs(600);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Outcome {
     Rejected,
-    Collision,
+    Unknown,
     ReadBack,
 }
 
@@ -25,9 +25,9 @@ fn classify(code: Option<&str>) -> (&'static str, Outcome) {
         Some(code) if code.starts_with("08") => (LOST, Outcome::ReadBack),
         Some("57014") => ("database copy timed out or canceled", Outcome::Rejected),
         Some("53100") => (DISK, Outcome::Rejected),
-        Some("57P03") => (RECOVERING, Outcome::Rejected),
+        Some("57P03") => (RECOVERING, Outcome::Unknown),
         Some("55006") => ("database busy", Outcome::Rejected),
-        Some("42P04") => ("database copy already exists", Outcome::Collision),
+        Some("42P04") => ("database copy already exists", Outcome::Unknown),
         _ => ("database copy failed", Outcome::Rejected),
     }
 }
@@ -108,7 +108,15 @@ impl Attempt {
     }
 
     pub async fn execute(&mut self, session: &mut PgConnection, duration: Duration) -> Result<()> {
+        #[cfg(all(debug_assertions, feature = "test-utils"))]
+        let fault = std::env::var("PREFIXD_UPDATE_COPY_FAULT").ok();
         let sql = super::copy_sql(&self.target, "prefixd");
+        #[cfg(all(debug_assertions, feature = "test-utils"))]
+        let sql = if fault.as_deref() == Some("57P03") {
+            "DO $$ BEGIN RAISE EXCEPTION USING ERRCODE = '57P03'; END $$".to_owned()
+        } else {
+            sql
+        };
         timeout(
             duration,
             sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(session),
@@ -121,6 +129,10 @@ impl Attempt {
             self.outcome = outcome;
             reason
         })?;
+        #[cfg(all(debug_assertions, feature = "test-utils"))]
+        if fault.as_deref() == Some("lost-reply") {
+            return Err(LOST);
+        }
         Ok(())
     }
 
@@ -173,9 +185,8 @@ impl Attempt {
     ) -> Result<()> {
         let result = match self.outcome {
             Outcome::Rejected => Ok(false),
-            // A colliding copy may belong to someone else or be incomplete.
-            // Never claim it is not copied, and never read it back as ours.
-            Outcome::Collision => Err(UNKNOWN),
+            // Neither a name collision nor a recovering server proves absence.
+            Outcome::Unknown => Err(UNKNOWN),
             Outcome::ReadBack => timeout(lease::READ, self.read_back())
                 .await
                 .unwrap_or(Err(UNKNOWN)),
@@ -234,14 +245,14 @@ mod tests {
     fn existing_copy_is_unknown_not_rejected() {
         assert_eq!(
             classify(Some("42P04")),
-            ("database copy already exists", Outcome::Collision)
+            ("database copy already exists", Outcome::Unknown)
         );
         assert_eq!(
             classify(Some("55006")),
             ("database busy", Outcome::Rejected)
         );
         assert_eq!(classify(Some("53100")), (DISK, Outcome::Rejected));
-        assert_eq!(classify(Some("57P03")), (RECOVERING, Outcome::Rejected));
+        assert_eq!(classify(Some("57P03")), (RECOVERING, Outcome::Unknown));
         assert_eq!(
             classify(Some("57014")),
             ("database copy timed out or canceled", Outcome::Rejected)

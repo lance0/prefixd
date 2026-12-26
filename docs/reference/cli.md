@@ -585,10 +585,11 @@ back up, stop or change the deployment.
 ### Apply or resume a Compose upgrade
 
 ```bash
-prefixdctl --token-file .prefixd/cli.token update apply 0.32.0
+prefixdctl --token-file .prefixd/cli.token update apply X.Y.Z
 prefixdctl update back
 ```
 
+Version 0.32.0 can preview only. Use the target version in place of `X.Y.Z`.
 Run from the [bundled Compose installation](../how-to/upgrading.md#upgrade-the-bundled-compose-installation)
 on the Docker host. `apply` tests a backup, then asks for the exact target
 version before stopping the controller. `--confirm X.Y.Z` replaces typing only

@@ -48,12 +48,6 @@ const EXTRA_LEASE_INTENT: &str = "The controller reports leased intent but the d
 // The time limit runs inside: killing the client does not stop a container.
 const CHECK: &str = "timeout -k 3 12 /usr/local/bin/prefixd --check --config /etc/prefixd; case $? in 0) exit 0;; 1) exit 42;; *) exit 125;; esac";
 
-enum ReadFile {
-    Present(Vec<u8>),
-    Absent,
-    Unreadable,
-}
-
 pub(super) async fn inspect(deployment: &Deployment, plan: &mut Plan) {
     let id = deployment.controller_id.as_str();
     let mut cmd = compose::docker();
@@ -163,31 +157,39 @@ pub(super) async fn new_check(deployment: &Deployment, image: &Image, plan: &mut
     plan.new_config_valid = check_result(result, plan, NEW_CHECK_FAILED, NEW_CHECK_UNAVAILABLE);
 }
 
-async fn read_config_file(id: &str, name: &'static str) -> ReadFile {
-    let path = format!("{CONFIG_DIR}/{name}");
-    let script =
-        format!("if [ -e '{path}' ] || [ -L '{path}' ]; then cat '{path}'; else exit 44; fi");
-    let mut cmd = compose::docker();
-    cmd.args(["exec", id, "sh", "-c", &script]);
-    match capture(cmd).await {
-        Ok(bytes) => ReadFile::Present(bytes),
-        Err(super::CommandError::Exited(44)) => ReadFile::Absent,
-        Err(_) => ReadFile::Unreadable,
+// Frame raw bytes, including empty files, in one exec. An incomplete read
+// or a different byte count invalidates the entire snapshot.
+const READ_CONFIG: &str = r#"cd "$1"; shift
+for file do
+    if [ -e "$file" ] || [ -L "$file" ]; then
+        test -f "$file"
+        wc -c < "$file"
+        cat "$file"
+    else
+        echo -
+    fi
+done"#;
+
+fn decode_files(mut bytes: &[u8]) -> Option<BTreeMap<&'static str, Vec<u8>>> {
+    let mut files = BTreeMap::new();
+    for name in FILES {
+        let end = bytes.iter().position(|&b| b == b'\n')?;
+        let header = std::str::from_utf8(&bytes[..end]).ok()?.trim();
+        bytes = &bytes[end + 1..];
+        if header != "-" {
+            let (file, rest) = bytes.split_at_checked(header.parse().ok()?)?;
+            files.insert(name, file.to_vec());
+            bytes = rest;
+        }
     }
+    bytes.is_empty().then_some(files)
 }
 
 async fn read_config_files(id: &str) -> Option<BTreeMap<&'static str, Vec<u8>>> {
-    let mut files = BTreeMap::new();
-    for name in FILES {
-        match read_config_file(id, name).await {
-            ReadFile::Present(bytes) => {
-                files.insert(name, bytes);
-            }
-            ReadFile::Absent => {}
-            ReadFile::Unreadable => return None,
-        }
-    }
-    Some(files)
+    let mut cmd = compose::docker();
+    cmd.args(["exec", id, "sh", "-ec", READ_CONFIG, "sh", CONFIG_DIR])
+        .args(FILES);
+    decode_files(&capture(cmd).await.ok()?)
 }
 
 const CONFIG_DIGEST_UNREADABLE: &str = "The configuration files could not be read from the controller container; check Docker access and retry.";
@@ -404,6 +406,32 @@ mod tests {
 
     fn owner_pop(pop: &str) -> String {
         prefixd::domain::controller_owner(pop, target())
+    }
+
+    #[test]
+    fn config_snapshot_distinguishes_empty_absent_and_failed_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = || {
+            std::process::Command::new("sh")
+                .args(["-ec", READ_CONFIG, "sh"])
+                .arg(dir.path())
+                .args(FILES)
+                .output()
+                .unwrap()
+        };
+        std::fs::write(dir.path().join(FILES[0]), b"\xff\n-\n").unwrap();
+        std::fs::write(dir.path().join(FILES[3]), b"").unwrap();
+        let mut output = read();
+        assert!(output.status.success());
+        assert_eq!(
+            decode_files(&output.stdout).unwrap(),
+            BTreeMap::from([(FILES[0], b"\xff\n-\n".to_vec()), (FILES[3], vec![]),])
+        );
+        assert!(decode_files(&output.stdout[..output.stdout.len() - 1]).is_none());
+        output.stdout.push(0);
+        assert!(decode_files(&output.stdout).is_none());
+        std::fs::create_dir(dir.path().join(FILES[4])).unwrap();
+        assert!(!read().status.success());
     }
 
     #[test]

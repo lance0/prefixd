@@ -88,6 +88,7 @@ impl Attempt {
                 .is_some_and(|c| c.running)
         {
             self.runtime.start_support().await?;
+            barrier("support")?;
             timeout(Duration::from_secs(60), async {
                 loop {
                     if let Some(pg) = self.runtime.container(Role::Postgres).await?
@@ -337,7 +338,17 @@ impl Attempt {
         .await;
         if let Err(reason) = startup {
             say!("{} failed: {reason}", self.target);
-            let db = self.status(pg).await?;
+            let db = match self.status(pg).await {
+                Ok(db) => db,
+                Err(reason) => {
+                    // Do not leave an unconfirmed launch in a restart loop or
+                    // infer permission to swap from an unavailable database.
+                    if self.phase != Phase::Ready || !self.runtime.controller_ready().await {
+                        self.runtime.stop_controller_quick().await?;
+                    }
+                    return Err(reason);
+                }
+            };
             if db.ready || self.phase == Phase::Ready || promoted(self, &db) {
                 if !db.ready && promoted(self, &db) {
                     self.runtime.stop_controller_quick().await?;
@@ -390,7 +401,7 @@ impl Attempt {
                 "The new version became ready but is no longer answering. Nothing was rolled back.",
             );
         }
-        journal::clear()?;
+        self.complete().await?;
         say!("Dashboard ready. Done. prefixd {} is running.", self.target);
         for (text, link) in plan::points(&self.from).points("after") {
             say!("- {text}  {link}");
@@ -510,11 +521,18 @@ impl Attempt {
             journal::save(self)?;
             self.archive(pg, &db).await?;
         }
-        self.restored(Ok(()))
+        self.restored(Ok(())).await
     }
 
-    fn restored(&self, dashboard: Result<()>) -> Result<ExitCode> {
-        journal::clear()?;
+    async fn complete(&self) -> Result<()> {
+        if self.ingress {
+            self.runtime.ensure_ingress().await?;
+        }
+        journal::clear()
+    }
+
+    async fn restored(&self, dashboard: Result<()>) -> Result<ExitCode> {
+        self.complete().await?;
         say!(
             "prefixd {} is running again with your data. The upgrade was not done.",
             self.from
@@ -555,6 +573,6 @@ impl Attempt {
         }
         stop_watch(watch).await;
         self.report(helper).await;
-        self.restored(self.runtime.up_dashboard().await)
+        self.restored(self.runtime.up_dashboard().await).await
     }
 }

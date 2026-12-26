@@ -61,6 +61,7 @@ struct Attempt {
     target: String,
     build: Option<String>,
     runtime: Runtime,
+    ingress: bool,
     pins: Pins,
     phase: Phase,
     cluster: String,
@@ -136,7 +137,8 @@ fn confirm(plan: &Plan, confirmation: Option<&str>, request: &HelperRequest) -> 
             "With leased rules, allow up to four minutes for both starts under normal conditions."
         );
         say!(
-            "If neither version starts, leased rules end between 240 and {} seconds after the stop. A slow stop or late renewal can delay that planned latest end.",
+            "A failed start can shorten protection to one lease ({} seconds). The planned latest end is {} seconds after the stop. A slow stop or late renewal can delay it.",
+            lease.seconds,
             240 + lease.seconds
         );
         say!(
@@ -148,7 +150,7 @@ fn confirm(plan: &Plan, confirmation: Option<&str>, request: &HelperRequest) -> 
         );
     }
     say!(
-        "If {target} never becomes ready, prefixd goes back by itself only if the old configuration passes and no accepted work would be lost."
+        "If {target} never becomes ready, prefixd goes back by itself only if the old configuration passes and the database checks find no conflicting work."
     );
     for (text, link) in plan.points("before") {
         say!("Before you continue: {text}  {link}");
@@ -377,6 +379,10 @@ async fn start(client: &crate::Client, confirmation: Option<&str>) -> Result<Exi
             target: target.into(),
             build: option_env!("PREFIXD_BUILD_SHA").map(str::to_owned),
             runtime: rt.clone(),
+            ingress: rt
+                .container(Role::Ingress)
+                .await?
+                .is_some_and(|c| c.running),
             pins,
             phase: Phase::Stopping,
             cluster: status.cluster,

@@ -42,33 +42,17 @@ const SPEAKER: &str = "lease unavailable: speaker did not answer or is unsupport
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
-    Rehearse {
-        postgres: String,
-        parent: PathBuf,
-        controller: String,
-    },
-    Migrate {
-        database: String,
-    },
+    Migrate { database: String },
     Prepare,
     Hold,
     Watch,
-    CopyName,
     Report,
 }
 
 impl Command {
     pub(crate) async fn run(self) -> ExitCode {
         let result = match self {
-            Self::Rehearse {
-                postgres,
-                parent,
-                controller,
-            } => rehearse::run(&postgres, &parent, &controller)
-                .await
-                .map(|_| ()),
             Self::Migrate { database } => rehearse::migrate(&database).await,
-            Self::CopyName => copy::name(super::plan::target_version()).and_then(emit),
             Self::Report => report().await,
             Self::Prepare | Self::Hold | Self::Watch => run(self).await,
         };

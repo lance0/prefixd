@@ -110,10 +110,12 @@ first that a plain `docker compose up -d` with a new Compose file can restart th
 ### 3. Active rules are held, for at most five minutes
 
 While prefixd is stopped, the command renews the lease so that active leased rules stay,
-also past their own end. Nobody can withdraw a rule in that time. **Under the timing
-assumptions, still-needed rules survive the first four minutes. The planned latest end
-is four minutes plus `blackhole.lease_seconds` after the stop begins, so five minutes
-with the shipped 60 seconds.** This is not a hard bound. A controller request handled
+also past their own end. Nobody can withdraw a rule in that time. **The planned latest
+end is four minutes plus `blackhole.lease_seconds` after the stop begins, so five minutes
+with the shipped 60 seconds. There is no four-minute minimum.** The 0.31.1 controller
+can renew to one lease before its port opens and fail before the helper repairs that
+shorter renewal. Never extend the hold on exit: the command may no longer have the
+fence or know which rules still belong to it. A controller request handled
 late within its 30-second deadline can move the end by that delay; so can a Docker stop
 that hangs. The planned end is fixed once, stored, and kept by every
 rerun. The host saves the Linux boot ID and the deadline in milliseconds of boot time
@@ -163,7 +165,8 @@ a lease stay until a controller withdraws them.
 - **A starting controller can renew early after a slow read.** It renews only
   when less than its own `lease_seconds` is left. It counts from the start of
   its read, so after a slow answer it can renew early by that delay. The lease then has
-  `lease_seconds` left, never less. The helper repairs the shorter hold.
+  `lease_seconds` left at renewal. The helper tries to repair the shorter hold
+  while it is running. The older controller does not wait for a short lease.
   When it is ready, the controller renews to its own `lease_seconds`. From then on,
   [ADR 003](003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls) and
   [ADR 036](036-unban-hold.md#5-bounds) limit the lease as before. If all leased
@@ -265,13 +268,15 @@ image digest. The row only decides whether the command may go back.
    after it stops. If it became ready, restart the new version, never the old one.
 2. If the old version knows every committed migration, keep the live data. No swap.
 3. Otherwise check for work accepted after the copy, under the same connection guard
-   as the swap. Compare latest event receipt, mitigation update and acknowledgement,
-   acknowledgement count, withdrawal request and completion times, and latest audit
-   time except startup origin tagging. Compare PostgreSQL digests of operators, tokens,
+   as the swap. Compare event, mitigation, withdrawal and audit counts, latest times
+   and timestamp sums, excluding startup origin tagging. Count acknowledgements,
+   completions and mitigations by status. Compare PostgreSQL digests of operators, tokens,
    notification preferences, OIDC identities and nonzero automation revisions.
    Signal groups and membership, corroboration, observations, incidents, paused events
    and attack ends are derived or short-lived; safelist, diversion and speaker changes
    have transactional audit entries or repeat from startup configuration.
+   Counts detect inserts behind a future maximum. Sums detect changes to older
+   timestamps, but offsetting changes can cancel. This is not a row-by-row comparison.
    Comparison and rename have separate ten-second limits.
    This checks for intervening writes, not arbitrary database corruption. A difference
    or an unreadable column refuses the swap and names the table, never its contents.
@@ -322,6 +327,11 @@ Exit codes: 0 done, 7 refused, 8 not verified, 1 failed and the old or new versi
 This table is for a command that was killed. **A reboot and `docker compose down` also stop
 the speaker: BGP sessions drop, and all rules are gone until a controller runs.** Data and
 the state file stay. After `down`, `apply` and `back` first start PostgreSQL and speaker.
+The command records whether nginx was running. Restore that ingress and check
+`/v1/ready` through it before clearing the journal; do not publish a new port on
+an installation that had no proxy. A failed database read at the startup limit
+stops the unconfirmed new controller without authorizing a swap. A recovery
+error during the copy leaves the outcome unknown and both controllers stopped.
 
 | Killed during | State | After a reboot | Plain `up -d` | After `down` | Next |
 |---|---|---|---|---|---|
@@ -349,9 +359,9 @@ Database change: 39 to 46, 2000 ms on the copy.
 Active rules: 3 with a lease, 1 without.
 For about a minute nobody can withdraw a rule or protect a new attack.
 With leased rules, allow up to four minutes for both starts under normal conditions.
-If neither version starts, leased rules end between 240 and 300 seconds after the stop. A slow stop or late renewal can delay that planned latest end.
+A failed start can shorten protection to one lease (60 seconds). The planned latest end is 300 seconds after the stop. A slow stop or late renewal can delay it.
 If this command is killed and the new version keeps failing, the limit is not enforced. Run the command again.
-If 0.32.0 never becomes ready, prefixd goes back by itself only if the old configuration passes and no accepted work would be lost.
+If 0.32.0 never becomes ready, prefixd goes back by itself only if the old configuration passes and the database checks find no conflicting work.
 Before you continue: Update SQL reports that read mitigations.unban_hold_until.  <guide link>
 Type 0.32.0 to start, or press Enter to stop: 0.32.0
 Stopping 0.31.1 at 2026-12-25T21:14:10Z.

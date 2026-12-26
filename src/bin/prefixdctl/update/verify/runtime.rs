@@ -51,6 +51,7 @@ const DASHBOARD_PROBE: &str = "const c=new AbortController();setTimeout(()=>{c.a
 pub(super) enum Role {
     Controller,
     Dashboard,
+    Ingress,
     Postgres,
     Speaker,
 }
@@ -225,6 +226,7 @@ impl Runtime {
         match role {
             Role::Controller => self.controller_service(),
             Role::Dashboard => "dashboard".to_owned(),
+            Role::Ingress => "nginx".to_owned(),
             Role::Postgres => "postgres".to_owned(),
             Role::Speaker => self.profile.clone(),
         }
@@ -335,7 +337,7 @@ impl Runtime {
         match role {
             Role::Controller => self.probe_controller(&container.id).await,
             Role::Dashboard => self.probe_dashboard(&container.id).await,
-            Role::Postgres | Role::Speaker => Err(PROBE),
+            Role::Ingress | Role::Postgres | Role::Speaker => Err(PROBE),
         }
     }
 
@@ -408,8 +410,7 @@ impl Runtime {
             })
     }
 
-    pub(super) async fn up_controller(&self) -> Result<(), &'static str> {
-        let service = self.controller_service();
+    async fn up(&self, service: &str) -> Result<(), CommandError> {
         self.compose_call(
             &[
                 "up",
@@ -417,11 +418,15 @@ impl Runtime {
                 "--no-deps",
                 "--no-build",
                 "--pull=never",
-                &service,
+                service,
             ],
             UP_LIMIT,
         )
         .await
+    }
+
+    pub(super) async fn up_controller(&self) -> Result<(), &'static str> {
+        self.up(&self.controller_service()).await
         .map_err(|error| match error {
             CommandError::TimedOut => {
                 "Docker did not finish starting the controller in time; check the controller container and Docker."
@@ -433,18 +438,7 @@ impl Runtime {
     }
 
     pub(super) async fn up_dashboard(&self) -> Result<(), &'static str> {
-        self.compose_call(
-            &[
-                "up",
-                "-d",
-                "--no-deps",
-                "--no-build",
-                "--pull=never",
-                "dashboard",
-            ],
-            UP_LIMIT,
-        )
-        .await
+        self.up("dashboard").await
         .map_err(|error| match error {
             CommandError::TimedOut => {
                 "Docker did not finish replacing the dashboard in time; check the dashboard container and Docker."
@@ -453,24 +447,62 @@ impl Runtime {
         })
     }
 
-    /// Start PostgreSQL and the speaker without recreating existing containers.
-    pub(super) async fn start_support(&self) -> Result<(), &'static str> {
-        let postgres = self.role_service(Role::Postgres);
-        let speaker = self.role_service(Role::Speaker);
-        self.compose_call(
-            &[
+    pub(super) async fn ensure_ingress(&self) -> Result<(), &'static str> {
+        const FAILED: &str = "The API through nginx is unavailable. Check the nginx container and port 80 before retrying.";
+        let id = match self.container(Role::Ingress).await? {
+            Some(c) if c.running => c.id,
+            _ => {
+                self.start_existing_or_create(&["nginx"])
+                    .await
+                    .map_err(|_| FAILED)?;
+                self.container(Role::Ingress).await?.ok_or(FAILED)?.id
+            }
+        };
+        // The bundled proxy caches the old controller address for ten seconds.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let mut cmd = compose::docker();
+                cmd.args([
+                    "exec",
+                    &id,
+                    "wget",
+                    "-q",
+                    "-T",
+                    "3",
+                    "-O",
+                    "/dev/null",
+                    "http://127.0.0.1/v1/ready",
+                ]);
+                if capture_with(cmd, PROBE_LIMIT, None).await.is_ok() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        })
+        .await
+        .map_err(|_| FAILED)
+    }
+
+    async fn start_existing_or_create(&self, services: &[&str]) -> Result<(), CommandError> {
+        let mut cmd = self
+            .compose_command(&[
                 "up",
                 "-d",
                 "--no-deps",
                 "--no-recreate",
                 "--no-build",
                 "--pull=never",
-                &postgres,
-                &speaker,
-            ],
-            SUPPORT_LIMIT,
-        )
-        .await
+            ])
+            .map_err(|_| CommandError::Unavailable)?;
+        cmd.args(services);
+        capture_with(cmd, SUPPORT_LIMIT, None).await.map(|_| ())
+    }
+
+    /// Start PostgreSQL and the speaker without recreating existing containers.
+    pub(super) async fn start_support(&self) -> Result<(), &'static str> {
+        let postgres = self.role_service(Role::Postgres);
+        let speaker = self.role_service(Role::Speaker);
+        self.start_existing_or_create(&[&postgres, &speaker]).await
         .map_err(|error| match error {
             CommandError::TimedOut => {
                 "Docker did not finish starting PostgreSQL and the speaker in time; check their containers and Docker."
