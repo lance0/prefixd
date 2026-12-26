@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::mpsc,
+    sync::{Mutex, mpsc},
     time::{Instant, timeout},
 };
 use uuid::Uuid;
@@ -270,36 +270,45 @@ async fn watch_until_ready(
     }
 }
 
+fn same_backend(held: bool, backend_start: Option<i64>, expected: i64) -> bool {
+    held && backend_start == Some(expected)
+}
+
 struct Fence {
     key: i64,
     pid: i32,
+    backend_start: i64,
     options: PgConnectOptions,
     released: AtomicBool,
+    probe: Mutex<PgConnection>,
 }
 
 impl Fence {
     // During FILE_COPY the owning session cannot answer a second query.
     // Observe its exact granted bigint lock from postgres, not the template.
+    // A persistent probe avoids a new handshake on every renewal check.
     async fn confirm(&self) -> Result<()> {
         if self.released.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let mut db = PgConnection::connect_with(&self.options.clone().database("postgres"))
-            .await
-            .map_err(|_| LOST_FENCE)?;
-        let held: bool = sqlx::query_scalar(
+        let mut db = self.probe.lock().await;
+        let (held, backend_start): (bool, Option<i64>) = sqlx::query_as(
             "SELECT EXISTS (SELECT FROM pg_catalog.pg_locks
              WHERE pid = $1 AND locktype = 'advisory' AND granted AND mode = 'ExclusiveLock'
              AND database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = 'prefixd')
-             AND objsubid = 1 AND classid::bigint = $2 AND objid::bigint = $3)",
+             AND objsubid = 1 AND classid::bigint = $2 AND objid::bigint = $3),
+             (SELECT (extract(epoch FROM backend_start) * 1000000)::bigint
+              FROM pg_catalog.pg_stat_activity WHERE pid = $1)",
         )
         .bind(self.pid)
         .bind((self.key >> 32) & 0xffff_ffff)
         .bind(self.key & 0xffff_ffff)
-        .fetch_one(&mut db)
+        .fetch_one(&mut *db)
         .await
         .map_err(|_| LOST_FENCE)?;
-        if held || self.released.load(Ordering::Relaxed) {
+        if same_backend(held, backend_start, self.backend_start)
+            || self.released.load(Ordering::Relaxed)
+        {
             Ok(())
         } else {
             Err(LOST_FENCE)
@@ -342,11 +351,20 @@ async fn hold_and_copy(
     lines: &mut Lines,
 ) -> Result<()> {
     let key = prefixd::fence::fence_lock_key(plan.owner);
-    let (mut session, required, pid) = before_input(lines, async {
+    let (mut session, required, pid, backend_start, probe) = before_input(lines, async {
         let mut session = timeout(lease::READ, PgConnection::connect_with(&options))
             .await
             .map_err(|_| DB)?
             .map_err(copy::connection_error)?;
+        // Authenticate before the host stops the old controller, not between
+        // the first renewal and the first watch sample.
+        let probe = timeout(
+            lease::READ,
+            PgConnection::connect_with(&options.clone().database("postgres")),
+        )
+        .await
+        .map_err(|_| LOST_FENCE)?
+        .map_err(|_| LOST_FENCE)?;
         emit("waiting")?;
         timeout(
             Duration::from_secs(65),
@@ -367,25 +385,30 @@ async fn hold_and_copy(
             } else {
                 check_unleased(leases, plan.owner).await?;
             }
-            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-                .fetch_one(&mut session)
-                .await
-                .map_err(|_| LOST_FENCE)?;
-            Ok((session, required, pid))
+            let (pid, backend_start): (i32, i64) = sqlx::query_as(
+                "SELECT pid, (extract(epoch FROM backend_start) * 1000000)::bigint
+                 FROM pg_catalog.pg_stat_activity WHERE pid = pg_backend_pid()",
+            )
+            .fetch_one(&mut session)
+            .await
+            .map_err(|_| LOST_FENCE)?;
+            Ok((session, required, pid, backend_start, probe))
         })
         .await
         .map_err(|_| "lease unavailable: handover timed out")?
     })
     .await?;
-    if keeper.is_some() {
-        emit("held")?;
-    }
     let fence = Fence {
         key,
         pid,
+        backend_start,
         options,
         released: AtomicBool::new(false),
+        probe: Mutex::new(probe),
     };
+    if keeper.is_some() {
+        emit("held")?;
+    }
     let watch = async {
         if let Some(k) = keeper {
             k.watch(limit, Some(&fence)).await?;
@@ -396,7 +419,7 @@ async fn hold_and_copy(
     // Suspend dispatch during unlock. Keep in-flight read/repair history
     // across the handoff, rather than starting a second independent watcher.
     let (release, watching) = {
-        let exchange = copy_and_wait(&mut session, &fence.options, plan, required, lines);
+        let exchange = copy_and_wait(&mut session, &fence.options, plan, required, limit, lines);
         tokio::pin!(exchange);
         tokio::select! {
             biased;
@@ -506,34 +529,41 @@ async fn wait_with_ping<T>(session: &mut PgConnection, task: impl Future<Output 
     }
 }
 
+async fn release_input<T>(wait: impl Future<Output = Result<T>>) -> Result<T> {
+    timeout(Duration::from_secs(10), wait)
+        .await
+        .map_err(|_| "release timed out")?
+}
+
 async fn copy_and_wait(
     session: &mut PgConnection,
     options: &PgConnectOptions,
     plan: &mut CopyPlan<'_>,
     required: u64,
+    limit: Deadline,
     lines: &mut Lines,
 ) -> Result<bool> {
     let free = wait_with_ping(session, space(lines, required)).await??;
     before_input(lines, async {
-        let attempt = timeout(lease::READ, async {
-            let mut attempt =
-                copy::Attempt::prepare(session, options.clone(), plan.copy_time, free, required)
-                    .await?;
+        let (attempt, copy_time) = timeout(lease::READ, async {
             // A writer outside the controller fence could have disconnected
             // while the host was checking the volume.
-            attempt.needed =
+            let needed =
                 copy::needed(inspect(session, plan.owner, plan.pop, plan.leased, true).await?)?;
-            if free < attempt.needed {
-                eprintln!("{free} bytes free, {} bytes needed", attempt.needed);
+            if free < needed {
+                eprintln!("{free} bytes free, {needed} bytes needed");
                 return Err("insufficient space for the database copy");
             }
-            Ok(attempt)
+            let copy_time = copy::bounded(plan.copy_time, limit.left()?)?;
+            let attempt =
+                copy::Attempt::prepare(session, options.clone(), copy_time, free, needed).await?;
+            Ok((attempt, copy_time))
         })
         .await
         .map_err(|_| "database recheck timed out")??;
         plan.pending
             .insert(attempt)
-            .execute(session, plan.copy_time)
+            .execute(session, copy_time)
             .await?;
         plan.pending = None;
         Ok(())
@@ -541,16 +571,32 @@ async fn copy_and_wait(
     .await?;
     emit("copied")?;
     let wait = wait_with_ping(session, lines.recv());
-    let line = if plan.leased {
-        wait.await?
-    } else {
-        timeout(Duration::from_secs(10), wait)
-            .await
-            .map_err(|_| "release timed out")??
-    };
+    let line = release_input(wait).await?;
     match line.as_deref() {
         Some("release") => Ok(true),
         None | Some("ready") => Ok(false),
         _ => Err(INPUT),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn copied_release_is_bounded_with_leases_too() {
+        let started = Instant::now();
+        let wait = std::future::pending::<Result<Option<String>>>();
+        let result = release_input(wait).await;
+        assert_eq!(result, Err("release timed out"));
+        assert_eq!(started.elapsed(), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn fence_probe_compares_backend_start() {
+        assert!(same_backend(true, Some(42), 42));
+        assert!(!same_backend(true, Some(41), 42));
+        assert!(!same_backend(true, None, 42));
+        assert!(!same_backend(false, Some(42), 42));
     }
 }

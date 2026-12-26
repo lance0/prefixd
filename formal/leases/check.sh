@@ -74,8 +74,9 @@ run upgrade empty Preserved
 run upgrade plenty Continuous
 run upgrade 'ready wake' Normal
 
-# One 20-second floor leaves the lease alive through Latest - Lease; 15 does not.
+# One 20-second floor leaves the lease alive through Latest - Lease; 15 and 17 do not.
 run helper none Alive 15
+run helper none Alive 17
 
 # Each helper decision has its own control.
 run helper floor Floor

@@ -170,21 +170,25 @@ and waits for the controller fence. It gets it when the old process is gone, che
 and makes the copy in the same session. When `.env` is written and the new version may
 start, the helper must receive a positive unlock reply before reporting release.
 Before release it checks the fence before each renewal, including while measuring
-space or copying. The first input line has 5 seconds. Closing input or sending ready
-before the copy completes is an error. After `copied`, the helper finishes `release`
-before processing the next line. Ready or EOF stops the watch; other input fails it.
-The fence expires at the boot deadline. Without leased rules the helper allows at most
-10 minutes overall, including at most 10 seconds from `copied` to release.
+space or copying. The check uses one persistent read-only probe session on the
+`postgres` database. It matches the fenced backend's start time as well as its PID, and
+has its own second after a slow lease read. The first input line has 5 seconds. Closing
+input or sending ready before the copy completes is an error. After `copied`, the helper
+finishes `release` before processing the next line. Ready or EOF stops the watch; other
+input fails it. The fence expires at the boot deadline. Without leased rules the helper
+allows at most 10 minutes overall. In both modes it allows at most 10 seconds from
+`copied` to release.
 
 After interruption, `watch` can resume the hold on the way back without taking the
 fence or making a second copy. It checks the database binding, speaker generation and
 the original boot deadline. It must not run alongside another helper.
 
 The helper watches for a late renewal from the old process, even during migration or
-the way back. It starts a read every 2 seconds, allows 5 seconds for the answer and
-5 for repair. A controller can renew just after a repair lands. The helper must allow
-up to 5 seconds for that repair's reply before it can trust a fresh read. The 20-second
-minimum leaves 3 seconds to spare (5 + 2 + 5 + 5). It stops when a version
+the way back. It starts a read every 2 seconds, allows 5 seconds for the answer, one
+second for the fence check and 5 for repair. A controller can renew just after a repair
+lands. The helper must allow up to 5 seconds for that repair's reply before it can trust
+a fresh read. The 20-second minimum leaves 2 seconds to spare (5 + 2 + 5 + 1 + 5 = 18
+seconds). It stops when a version
 is ready or less than `lease_seconds` + 5 seconds remain. It checks for ready after
 each read and before each send. After fence release one last renewal can race readiness
 and a pending withdrawal. It cannot block the delete. The ready controller renews at
@@ -200,14 +204,18 @@ default writes the whole database again and stopped PostgreSQL in every full-dis
 The copy name uses the target version with each punctuation character replaced by `_`.
 After the host measures free space, the fenced session repeats the database checks and
 size calculation immediately before creation. Only insufficient space, a full disk or
-PostgreSQL recovery warrants space advice. Report free and required bytes separately.
+PostgreSQL recovery warrants space advice. Report free and required bytes separately,
+and never ask for zero more bytes when space is already sufficient.
 
-Bound the statement on the server. On timeout or a lost reply, close the session. A new
-read-only session on the same cluster must see the creating backend gone before a fresh
-catalog read can say `copied` or `not copied`. Otherwise the outcome is `unknown`.
-Never start a controller on `unknown` or during recovery. Rerun to resolve the state.
-Even `copied` after losing the fence records a fact, not permission to start: the host
-must see a normal handoff or rerun.
+Bound the statement on the server. The statement timeout and the helper's own wait are
+capped to the time left before the boot deadline, at most 10 minutes and at most
+PostgreSQL's 32-bit millisecond limit. On timeout or a lost reply, close the session. A
+new read-only session on the same cluster must see the creating backend gone before a
+fresh catalog read can say `copied` or `not copied`. Otherwise the outcome is `unknown`.
+A copy name that already exists is also `unknown`, never `not copied`. Never start a
+controller on `unknown` or during recovery. Rerun to resolve the state. Even `copied`
+after losing the fence records a fact, not permission to start: the host must see a
+normal handoff or rerun.
 
 ### 5. Going back
 

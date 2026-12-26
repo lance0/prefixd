@@ -13,6 +13,7 @@ use uuid::Uuid;
 pub(super) const SAMPLE: Duration = Duration::from_secs(2);
 pub(super) const READ: Duration = Duration::from_secs(5);
 const REPAIR: Duration = Duration::from_secs(5);
+const CONFIRM: Duration = Duration::from_secs(1);
 const UNKNOWN: &str = "lease unavailable or generation changed";
 
 #[derive(Deserialize)]
@@ -66,6 +67,14 @@ fn enough(seconds: u32, remaining_ms: u32, age: Duration) -> bool {
 fn renewal(seconds: u32, left: Duration, remaining_ms: u32) -> Option<u32> {
     let duration = u32::try_from(left.checked_sub(REPAIR)?.as_secs()).ok()?;
     (duration >= seconds && duration <= 3600 && duration * 1000 > remaining_ms).then_some(duration)
+}
+
+async fn confirm_fence(check: impl Future<Output = Result<()>>) -> Result<()> {
+    // A slow read has already used its own READ budget. Give the fence
+    // check a separate second instead of charging it to the read.
+    timeout(CONFIRM, check)
+        .await
+        .map_err(|_| super::LOST_FENCE)?
 }
 
 pub(super) struct Keeper<'a> {
@@ -161,10 +170,7 @@ impl Keeper<'_> {
                     if renewal(self.lease.seconds, limit.left()?, sample.remaining_ms).is_some() {
                         writes.push(async move {
                             if let Some(fence) = fence {
-                                // Charge the ownership check to this read, not
-                                // to an extra round trip outside the lease budget.
-                                tokio::time::timeout_at(started + READ, fence.confirm()).await
-                                    .map_err(|_| super::LOST_FENCE)??;
+                                confirm_fence(fence.confirm()).await?;
                             }
                             if let Some(duration) = renewal(self.lease.seconds, limit.left()?, sample.remaining_ms) {
                                 self.renew(duration).await?;
@@ -357,6 +363,26 @@ mod tests {
             }
             Ok(true)
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fence_check_keeps_its_own_second_after_a_slow_read() {
+        let started = Instant::now();
+        tokio::time::advance(D::from_millis(4900)).await;
+        let result = confirm_fence(async {
+            tokio::time::sleep(D::from_secs(10)).await;
+            Ok::<(), &'static str>(())
+        })
+        .await;
+        assert_eq!(result, Err(super::super::LOST_FENCE));
+        assert_eq!(started.elapsed(), D::from_millis(5900));
+    }
+
+    #[test]
+    fn repair_chain_fits_the_minimum_lease() {
+        let chain = READ + SAMPLE + READ + CONFIRM + REPAIR;
+        assert_eq!(chain, D::from_secs(18));
+        assert!(chain < D::from_secs(MIN_LEASE.into()));
     }
 
     #[tokio::test(start_paused = true)]

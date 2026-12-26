@@ -11,7 +11,10 @@ Read == 5
 Short == Lease - 1
 \* Same shortened upgrade window in both runs. It must outlast even
 \* the 20-second initial lease: doing nothing is not a passing history.
-Horizon == 21
+\* 22 reaches the full 17-second repair chain: Lease = 17 fails Alive.
+\* The implementation's separate 1-second fence confirmation probe is not
+\* modelled here; see README.md for the 18-second production chain.
+Horizon == 22
 Latest == Horizon + Lease
 Cutoff == Latest - Lease - Answer
 End == Horizon + Answer

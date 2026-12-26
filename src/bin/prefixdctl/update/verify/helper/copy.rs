@@ -10,6 +10,50 @@ pub(super) const RECOVERING: &str =
     "the database is recovering; do not start a controller; rerun the upgrade";
 const DISK: &str = "disk full; do not start a controller; rerun the upgrade";
 pub(super) const LOST: &str = "database connection lost";
+const MAX_COPY: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    Rejected,
+    Collision,
+    ReadBack,
+}
+
+fn classify(code: Option<&str>) -> (&'static str, Outcome) {
+    match code {
+        Some("57P01" | "57P02") | None => (LOST, Outcome::ReadBack),
+        Some(code) if code.starts_with("08") => (LOST, Outcome::ReadBack),
+        Some("57014") => ("database copy timed out or canceled", Outcome::Rejected),
+        Some("53100") => (DISK, Outcome::Rejected),
+        Some("57P03") => (RECOVERING, Outcome::Rejected),
+        Some("55006") => ("database busy", Outcome::Rejected),
+        Some("42P04") => ("database copy already exists", Outcome::Collision),
+        _ => ("database copy failed", Outcome::Rejected),
+    }
+}
+
+pub(super) fn bounded(duration: Duration, left: Duration) -> Result<Duration> {
+    let ms = duration
+        .min(left)
+        .min(MAX_COPY)
+        .as_millis()
+        .min(i32::MAX as u128);
+    if ms == 0 {
+        return Err("database copy timed out");
+    }
+    Ok(Duration::from_millis(ms as u64))
+}
+
+fn space_advice(free: u64, needed: u64) -> String {
+    if free >= needed {
+        format!("{free} bytes free, {needed} bytes needed; check free space before retrying")
+    } else {
+        format!(
+            "{free} bytes free, {needed} bytes needed; free at least {} more bytes before retrying",
+            needed - free
+        )
+    }
+}
 
 pub(super) fn name(version: &str) -> Result<String> {
     let name = format!(
@@ -37,8 +81,8 @@ pub(super) struct Attempt {
     pid: i32,
     target: String,
     free: u64,
-    pub needed: u64,
-    rejected: bool,
+    needed: u64,
+    outcome: Outcome,
 }
 
 impl Attempt {
@@ -59,7 +103,7 @@ impl Attempt {
             target: name(env!("CARGO_PKG_VERSION"))?,
             free,
             needed,
-            rejected: false,
+            outcome: Outcome::ReadBack,
         })
     }
 
@@ -73,17 +117,8 @@ impl Attempt {
         .map_err(|_| "database copy timed out")?
         .map_err(|error| {
             let code = error.as_database_error().and_then(|e| e.code());
-            let reason = match code.as_deref() {
-                Some("57P01" | "57P02") | None => return LOST,
-                Some(code) if code.starts_with("08") => return LOST,
-                Some("57014") => return "database copy timed out or canceled",
-                Some("53100") => return DISK,
-                Some("57P03") => return RECOVERING,
-                Some("55006") => "database busy",
-                Some("42P04") => "database copy already exists",
-                _ => "database copy failed",
-            };
-            self.rejected = true;
+            let (reason, outcome) = classify(code.as_deref());
+            self.outcome = outcome;
             reason
         })?;
         Ok(())
@@ -136,12 +171,14 @@ impl Attempt {
         reason: &'static str,
         lines: &mut mpsc::Receiver<String>,
     ) -> Result<()> {
-        let result = if self.rejected {
-            Ok(false)
-        } else {
-            timeout(lease::READ, self.read_back())
+        let result = match self.outcome {
+            Outcome::Rejected => Ok(false),
+            // A colliding copy may belong to someone else or be incomplete.
+            // Never claim it is not copied, and never read it back as ours.
+            Outcome::Collision => Err(UNKNOWN),
+            Outcome::ReadBack => timeout(lease::READ, self.read_back())
                 .await
-                .unwrap_or(Err(UNKNOWN))
+                .unwrap_or(Err(UNKNOWN)),
         };
         let reason = match result {
             Err(RECOVERING) => RECOVERING,
@@ -150,11 +187,7 @@ impl Attempt {
         };
         if matches!(reason, DISK | RECOVERING) {
             match super::space(lines, self.needed).await {
-                Ok(free) => eprintln!(
-                    "{free} bytes free, {} bytes needed; free at least {} more bytes before retrying",
-                    self.needed,
-                    self.needed.saturating_sub(free)
-                ),
+                Ok(free) => eprintln!("{}", space_advice(free, self.needed)),
                 Err(_) => eprintln!(
                     "before copy: {} bytes free, {} bytes needed; check free space before retrying",
                     self.free, self.needed
@@ -196,5 +229,71 @@ mod tests {
             "prefixd_before_0_32_0_build_8"
         );
         assert!(name(&format!("0.32.0+{}", "a".repeat(50))).is_err());
+    }
+
+    #[test]
+    fn existing_copy_is_unknown_not_rejected() {
+        assert_eq!(
+            classify(Some("42P04")),
+            ("database copy already exists", Outcome::Collision)
+        );
+        assert_eq!(
+            classify(Some("55006")),
+            ("database busy", Outcome::Rejected)
+        );
+        assert_eq!(classify(Some("53100")), (DISK, Outcome::Rejected));
+        assert_eq!(classify(Some("57P03")), (RECOVERING, Outcome::Rejected));
+        assert_eq!(
+            classify(Some("57014")),
+            ("database copy timed out or canceled", Outcome::Rejected)
+        );
+        assert_eq!(classify(Some("08006")), (LOST, Outcome::ReadBack));
+        assert_eq!(classify(None), (LOST, Outcome::ReadBack));
+    }
+
+    #[test]
+    fn statement_timeout_is_bounded_by_deadline_cap_and_i32() {
+        assert_eq!(
+            bounded(Duration::from_secs(50), Duration::from_secs(28)),
+            Ok(Duration::from_secs(28))
+        );
+        assert_eq!(
+            bounded(Duration::from_secs(50_000), Duration::from_secs(60_000)),
+            Ok(Duration::from_secs(600))
+        );
+        let huge = Duration::from_millis(u64::MAX);
+        assert_eq!(bounded(huge, huge), Ok(Duration::from_secs(600)));
+        assert_eq!(
+            bounded(Duration::from_secs(10), Duration::ZERO),
+            Err("database copy timed out")
+        );
+        assert_eq!(
+            bounded(Duration::from_millis(1), Duration::from_secs(1)),
+            Ok(Duration::from_millis(1))
+        );
+        assert!(
+            bounded(Duration::from_secs(600), Duration::from_secs(600))
+                .unwrap()
+                .as_millis()
+                <= i32::MAX as u128
+        );
+    }
+
+    #[test]
+    fn space_advice_never_asks_for_zero_more_bytes() {
+        assert_eq!(
+            space_advice(2048, 1024),
+            "2048 bytes free, 1024 bytes needed; check free space before retrying"
+        );
+        assert_eq!(
+            space_advice(1024, 1024),
+            "1024 bytes free, 1024 bytes needed; check free space before retrying"
+        );
+        let below = space_advice(500, 1024);
+        assert_eq!(
+            below,
+            "500 bytes free, 1024 bytes needed; free at least 524 more bytes before retrying"
+        );
+        assert!(!below.contains("free at least 0"));
     }
 }
