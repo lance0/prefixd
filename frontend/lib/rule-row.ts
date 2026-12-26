@@ -59,8 +59,11 @@ export interface RuleRow {
   end: number
 }
 
+/** The controller counts in microseconds, and a date only in milliseconds. */
+const micros = (time: string) => Date.parse(time) * 1000 + Number((/\.\d{3}(\d{1,3})/.exec(time)?.[1] ?? "").padEnd(3, "0"))
+
 /** A list and the record of a rule are read at different times, so either can be the older one. */
-export const isNewer = (one: Pick<Mitigation, "updated_at">, other: Pick<Mitigation, "updated_at">) => Date.parse(one.updated_at) > Date.parse(other.updated_at)
+export const isNewer = (one: Pick<Mitigation, "updated_at">, other: Pick<Mitigation, "updated_at">) => micros(one.updated_at) > micros(other.updated_at)
 
 export const ENDED: RuleState = { id: "ended", group: "ended", line: "none", problem: null, detail: null }
 
