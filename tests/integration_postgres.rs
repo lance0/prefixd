@@ -8299,15 +8299,10 @@ async fn test_blackhole_admission_dry_run_sends_nothing_and_enforced_adds_the_fr
 
 #[tokio::test]
 async fn test_blackhole_startup_refuses_an_empty_safelist_in_the_binary() {
-    use std::time::Duration;
     let context = TestContext::new().await;
     let directory = tempfile::tempdir().unwrap();
-    let listen = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap()
-    };
     let mut settings = common::test_settings();
-    settings.http.listen = listen.to_string();
+    common::controller::ephemeral(&mut settings);
     settings.blackhole.enabled = true;
     settings.blackhole.next_hop_ipv4 = Some("192.0.2.66".parse().unwrap());
     for (name, value) in [
@@ -8345,28 +8340,28 @@ async fn test_blackhole_startup_refuses_an_empty_safelist_in_the_binary() {
         .unwrap()
         .unwrap();
     assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let text = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("blackhole.enabled requires a nonempty safelist"),
-        "{stderr}"
+        text.contains("blackhole.enabled requires a nonempty safelist"),
+        "{text}"
     );
-    assert!(std::net::TcpStream::connect(listen).is_err());
+    assert!(!text.contains("HTTP server starting"), "{text}");
 
     // Negative control: a configured safelist lets the same controller serve.
     settings.safelist.prefixes = vec!["10.0.0.0/8".into()];
-    let mut child = command(&settings)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+    let mut controller = common::controller::Controller::spawn(&mut command(&settings));
+    let deadline = tokio::time::Instant::now() + EVENT_WAIT;
+    let address = controller.address(deadline).await;
+    controller
+        .until(
+            deadline,
+            "connection",
+            tokio::net::TcpStream::connect(address),
+        )
+        .await
         .unwrap();
-    tokio::time::timeout(EVENT_WAIT, async {
-        while tokio::net::TcpStream::connect(listen).await.is_err() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("controller with a safelist starts serving");
-    child.kill().await.unwrap();
+    controller.stop().await;
 }
 
 #[tokio::test]

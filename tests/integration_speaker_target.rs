@@ -1111,7 +1111,7 @@ async fn documented_drained_transfer_preserves_completed_history_and_allows_rest
 
 #[tokio::test]
 async fn adoption_process_exits_before_factory_connection_and_mismatch_never_connects() {
-    use std::{process::Stdio, time::Duration};
+    use std::time::Duration;
     let ctx = common::TestContext::new().await;
     let row = mitigation("process", "203.0.113.10");
     ctx.repo.insert_mitigation(&row).await.unwrap();
@@ -1199,16 +1199,12 @@ async fn adoption_process_exits_before_factory_connection_and_mismatch_never_con
     assert_eq!(audits, 1, "repeated one-shot adoption is idempotent");
     // Positive control: the same binary with the verified original config reaches
     // the fake speaker listener in ordinary startup. No gRPC server is needed.
-    let mut normal = command()
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let accepted = tokio::time::timeout(Duration::from_secs(10), speaker_listener.accept()).await;
-    if normal.try_wait().unwrap().is_none() {
-        normal.kill().await.unwrap();
-    }
-    normal.wait().await.unwrap();
+    let mut normal = common::controller::Controller::spawn(&mut command());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let accepted = normal
+        .until(deadline, "speaker connection", speaker_listener.accept())
+        .await;
+    normal.stop().await;
     assert!(
         accepted.is_ok(),
         "the connection detector must observe a normal factory call"
@@ -1245,7 +1241,7 @@ async fn adoption_process_exits_before_factory_connection_and_mismatch_never_con
 
 #[tokio::test]
 async fn enforced_startup_refuses_dry_run_intent_until_the_flag_retires_it_locally() {
-    use std::{process::Stdio, time::Duration};
+    use std::time::Duration;
     let ctx = common::TestContext::new().await;
     let speaker_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1355,16 +1351,12 @@ async fn enforced_startup_refuses_dry_run_intent_until_the_flag_retires_it_local
     assert_eq!(audits, 1, "a repeated flag run retires nothing new");
 
     // Positive control: ordinary enforced startup now reaches the speaker.
-    let mut normal = command()
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let accepted = tokio::time::timeout(Duration::from_secs(10), speaker_listener.accept()).await;
-    if normal.try_wait().unwrap().is_none() {
-        normal.kill().await.unwrap();
-    }
-    normal.wait().await.unwrap();
+    let mut normal = common::controller::Controller::spawn(&mut command());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let accepted = normal
+        .until(deadline, "speaker connection", speaker_listener.accept())
+        .await;
+    normal.stop().await;
     assert!(accepted.is_ok(), "enforced startup proceeds once retired");
 }
 

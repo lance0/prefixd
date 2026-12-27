@@ -250,6 +250,21 @@ describe("controller strip", () => {
     expect(await screen.findByRole("dialog", { name: "More warnings" })).toHaveTextContent("An active FlowSpec rule is not exported to any Established router.")
   })
 
+  it("warns that an active rule is not exported when no router is set up", async () => {
+    served!.status = "degraded"
+    served!.active_mitigations = 1
+    served!.router_sessions = { status: "no_peers", configured: 0, disabled: 0, established: 0, down: [], admin_state: {} }
+    served!.reasons = [{ code: "flowspec_export_unexported", message: "An active FlowSpec rule is committed to no Established peer; see speaker.flowspec_exports.unexported." }]
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent("An active FlowSpec rule is not exported to any Established router.")
+  })
+
+  it("shows no warning when no router is set up and no rule is active", async () => {
+    served!.router_sessions = { status: "no_peers", configured: 0, disabled: 0, established: 0, down: [], admin_state: {} }
+    await show()
+    expect(screen.queryByRole("status")).not.toBeInTheDocument()
+  })
+
   it("shows a down router with active rules using its description", async () => {
     served!.status = "degraded"
     served!.reasons = [{ code: "router_session_down", message: "An enabled router session is not Established; active rules are not applied there. See router_sessions." }]

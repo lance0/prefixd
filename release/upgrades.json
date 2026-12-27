@@ -132,6 +132,11 @@
               "when": "before",
               "text": "Stop all controllers, back up at schema 46, and ensure incident clients accept router_session_down and optional detail.",
               "guide": "docs/how-to/upgrading.md#router-session-alerts-and-migration-047"
+            },
+            {
+              "when": "after",
+              "text": "Remove the example router neighbor from an existing speaker config and recreate the speaker.",
+              "guide": "docs/how-to/upgrading.md#example-router-neighbor"
             }
           ],
           "not_shown": {}

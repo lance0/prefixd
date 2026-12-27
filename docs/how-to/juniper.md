@@ -190,7 +190,8 @@ Replace these example values with yours, here and on the router:
 | `203.0.113.0/24`, `2001:db8:113::/48` | Your customer blocks | `inventory.yaml`, router `route-filter` lines |
 | `ge-0/0/2` | An interface FlowSpec must **not** filter, such as in-band management | Router |
 
-**`configs/rustbgpd.toml`**: change these lines.
+**`configs/rustbgpd.toml`**: uncomment the example `[[neighbors]]` block and
+change these lines.
 
 ```toml
 [global]
