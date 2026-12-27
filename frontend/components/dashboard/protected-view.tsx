@@ -49,7 +49,7 @@ function SavedNotice({ saved: { prefix, withdrawn, warning } }: { saved: Saved }
       <p className="font-medium">{isWarning ? <><span className={MONO}>{prefix}</span> is protected now, but some rules for it can still be there.</> : <><span className={MONO}>{prefix}</span> is protected now.</>}</p>
       {isWarning ? <p className="wrap-anywhere">{warning}</p> : null}
       {withdrawn.length > 0 ? <p>{withdrawn.length === 1 ? "This rule was" : "These rules were"} withdrawn: {withdrawn.map((id, index) => <span key={id}>{index > 0 ? ", " : ""}<Link href={`/mitigations/${id}`} className={`font-mono text-xs wrap-anywhere ${LINK}`}>{id}</Link></span>)}</p> : null}
-      <p className="text-muted-foreground">Blackholes, rules for networks and scrubber diversions are withdrawn. Other rules for a single address stay until they end.</p>
+      <p className="text-muted-foreground">Blackholes and rules for networks are withdrawn. A scrubber diversion only starts to end now; <Link href="/scrubbers" className={LINK}>Scrubbers</Link> shows when it is gone. Other rules for a single address stay until they end.</p>
       {isWarning ? <p><Link href="/mitigations?status=all" className={LINK}>Look at all rules</Link></p> : null}
     </div>
   )
