@@ -385,8 +385,10 @@ set system login user observer class rp-observe
 **This account can read every firewall filter**, including unrelated ones.
 Skip the check if you cannot grant that access. Verify the effective rights
 before use. The reader checks the reported permissions and command grants.
-It never tries a write. Install the public key on the router and protect
-the dedicated private key so only the reader can open it. Pin the verified
+It never tries a write. Create a dedicated key with
+`ssh-keygen -t ed25519 -N '' -f observer` and install `observer.pub` on the router.
+The private key must belong to the user that runs the check and have mode 0600, as
+`ssh-keygen` creates it. A key that others can open is refused. Pin the verified
 router host key under `[192.0.2.1]:830` in a dedicated known-hosts file.
 Use absolute paths without spaces or SSH substitutions. No agent or password
 prompt is available.
@@ -464,6 +466,46 @@ Exit 0 means all installed. Exit 1 means missing or refused. Exit 2 takes
 precedence over 1 for unknown, pending or unsupported. Exit 3 means a usage,
 input or connection error, including no live rules or a stale list.
 The check makes no changes to prefixd or the router.
+
+### Keep reading routers with --watch
+
+`prefixd-router-check --watch` reads the same tables every 30 to 120 seconds and
+writes a report file for each router. **Nothing shows these reports yet.** Use it
+to try the reader against a router, not to monitor rules.
+
+It needs the account, key and pinned host key from above. The key file must have
+no group or other permission. Create one settings file per router. The file name
+names the router:
+
+```bash
+mkdir -p routers reports
+cat > routers/edge-1.json <<'JSON'
+{
+  "router": "192.0.2.1",
+  "user": "observer",
+  "key": "/etc/prefixd/observer",
+  "known_hosts": "/etc/prefixd/router_hosts",
+  "peer": "198.51.100.10",
+  "local": "198.51.100.9"
+}
+JSON
+target/debug/prefixd-router-check --watch --config-dir routers --out-dir reports
+```
+
+Stop it with Ctrl+C. It then removes its reports. See
+[fields, codes and waits](../reference/cli.md#repeated-reads-with---watch).
+
+One external BGP session per router over IPv4 is covered, in the main routing
+instance. Junos Evolved leaves the filter empty, so its accepted rules are never
+`installed`.
+
+If the router logs commands, each read adds 11 lines, up to 30,000 a day. This
+leaves out the lines that name the account. Four of the 11 do not name it and
+stay:
+
+```text
+set system syslog file interactive-commands match "!(.*User 'observer'.*)"
+```
 
 ## 7. Unblock it
 
