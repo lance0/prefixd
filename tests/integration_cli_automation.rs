@@ -85,35 +85,39 @@ async fn run(api: &str, format: &str, args: &[&str]) -> (Option<i32>, String, St
     run_with_token(api, "cli-test-token", format, args).await
 }
 
+async fn read_request(socket: &mut tokio::net::TcpStream) {
+    let mut request = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        let n = socket.read(&mut buf).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        request.extend_from_slice(&buf[..n]);
+        let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+            continue;
+        };
+        let length = String::from_utf8_lossy(&request[..end])
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0);
+        if request.len() >= end + 4 + length {
+            break;
+        }
+    }
+}
+
 /// Answers one request with a truncated 200 JSON body, then closes the socket.
 async fn truncated_ok_server() -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let mut request = Vec::new();
-        let mut buf = [0u8; 1024];
-        loop {
-            let n = socket.read(&mut buf).await.unwrap();
-            if n == 0 {
-                break;
-            }
-            request.extend_from_slice(&buf[..n]);
-            let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
-                continue;
-            };
-            let length = String::from_utf8_lossy(&request[..end])
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-length")
-                        .then(|| value.trim().parse::<usize>().ok())?
-                })
-                .unwrap_or(0);
-            if request.len() >= end + 4 + length {
-                break;
-            }
-        }
+        read_request(&mut socket).await;
         let _ = socket
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{\"state\":\"pau")
             .await;
@@ -2040,6 +2044,86 @@ async fn cli_invalid_url_fails_before_send_without_outcome_unknown_and_matching_
         "{list_stderr}"
     );
     assert!(!pause_stderr.contains("outcome unknown"), "{pause_stderr}");
+}
+
+fn closed_api() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    format!("http://{}", listener.local_addr().unwrap())
+}
+
+#[tokio::test]
+async fn cli_unconnected_changes_report_nothing_sent() {
+    let api = closed_api();
+    for (label, args) in [
+        (
+            "pause",
+            ["automation", "pause", "--reason", "down"].as_slice(),
+        ),
+        (
+            "single withdraw",
+            ["mitigations", "withdraw", ID1, "--reason", "down"].as_slice(),
+        ),
+    ] {
+        let (code, stdout, stderr) = run(&api, "table", args).await;
+        assert_eq!(code, Some(3), "{label}: {stderr}");
+        assert!(stdout.is_empty(), "{label}: {stdout}");
+        assert!(
+            stderr.contains("cannot reach the controller, nothing was sent"),
+            "{label}: {stderr}"
+        );
+        assert!(!stderr.contains("outcome unknown"), "{label}: {stderr}");
+    }
+}
+
+#[tokio::test]
+async fn cli_bulk_withdraw_marks_unconnected_later_batches_not_sent() {
+    let ids: Vec<String> = (1..=45)
+        .map(|i| format!("00000000-0000-4000-8000-{i:012}"))
+        .collect();
+    let first_batch = ids[..20].to_vec();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        drop(listener);
+        read_request(&mut socket).await;
+        let results: Vec<Value> = first_batch
+            .iter()
+            .map(|id| json!({ "mitigation_id": id, "status": "withdrawn" }))
+            .collect();
+        let body = json!({
+            "withdrawn": results.len(),
+            "pending": 0,
+            "failed": 0,
+            "unknown": 0,
+            "results": results,
+        })
+        .to_string();
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(reply.as_bytes()).await.unwrap();
+        socket.flush().await.unwrap();
+    });
+    let mut args = vec!["mitigations", "withdraw"];
+    args.extend(ids.iter().map(String::as_str));
+    args.extend(["--reason", "down"]);
+    let (code, stdout, stderr) = run(&api, "json", &args).await;
+    server.await.unwrap();
+    assert_eq!(code, Some(3), "{stderr}");
+    let summary: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(summary["withdrawn"], 20, "{summary}");
+    assert_eq!(summary["failed"], 0, "{summary}");
+    assert_eq!(summary["unknown"], 0, "{summary}");
+    assert_eq!(summary["not_sent"], 25, "{summary}");
+    assert_eq!(summary["results"][20]["status"], "not_sent", "{summary}");
+    assert_eq!(summary["results"][44]["status"], "not_sent", "{summary}");
+    assert!(
+        stderr.contains("cannot reach the controller, nothing was sent"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("outcome unknown"), "{stderr}");
 }
 
 #[tokio::test]

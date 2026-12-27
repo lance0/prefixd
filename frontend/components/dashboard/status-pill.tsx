@@ -20,6 +20,7 @@ const OPERATIONS_CAUSE_LABELS = new Map([
   ["withdrawal_pending", "pending withdrawals"],
   ["speaker_observation", "speaker observation failing"],
   ["reconciliation_failing", "reconciliation failing"],
+  ["router_session_down", "router session down"],
   ["detector_silent", "a detector missed its heartbeat"],
   ["detector_traffic_stale", "a detector's traffic counters are not advancing"],
 ])

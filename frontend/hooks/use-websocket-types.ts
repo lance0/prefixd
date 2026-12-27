@@ -1,7 +1,13 @@
 import type { Mitigation, OperationsIncidentKind, ScrubberDiversion, ScrubberState } from "@/lib/api"
 
 export type OperationsIncidentStatus = "open" | "resolved"
-export type OperationsIncidentCause = "withdrawal_pending" | "speaker_observation" | "reconciliation_failing" | "detector_silent" | "detector_traffic_stale"
+export type OperationsIncidentCause =
+  | "withdrawal_pending"
+  | "speaker_observation"
+  | "reconciliation_failing"
+  | "router_session_down"
+  | "detector_silent"
+  | "detector_traffic_stale"
 
 export interface OperationsIncidentEvent {
   incident_id: string
@@ -9,6 +15,7 @@ export interface OperationsIncidentEvent {
   kind: OperationsIncidentKind
   status: OperationsIncidentStatus
   causes: OperationsIncidentCause[]
+  detail?: string
   opened_at: string
   updated_at: string
   resolved_at: string | null
