@@ -6723,7 +6723,6 @@ mod tests {
                 &client,
                 automation::AutomationCommands::Pause {
                     reason: "stalled".into(),
-                    expected_revision: None,
                 },
                 OutputFormat::Table,
             );
@@ -6785,7 +6784,6 @@ mod tests {
             &client,
             automation::AutomationCommands::Pause {
                 reason: "redirected".into(),
-                expected_revision: None,
             },
             OutputFormat::Table,
         )

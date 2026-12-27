@@ -260,12 +260,18 @@ request that omits the new field.
 - **Omitted keeps the old contract.** Without `expected_revision`, pause and
   resume apply to the current row with the previous last-writer and repeat
   behavior, and every existing client keeps working.
-- **Dashboard and CLI send what they saw.** The dashboard sends the revision it
-  displayed for both pause and resume. When a `409 conflict_automation_revision`
-  arrives, it reads `GET /v1/automation` again, shows who paused in between (or
-  that the state changed again) through the existing dialog, and keeps the
-  typed reason in the field. `prefixdctl automation pause` and `prefixdctl
-  automation resume` accept `--expected-revision`; omitting it sends no field.
-  After the refusal the CLI reads `GET /v1/automation` to show the current state
-  and, when paused, who paused and why; if that read fails, the refusal still
-  stands.
+- **Dashboard and CLI send what they showed.** The dashboard sends the revision
+  it displayed for pause and resume, and the server decides, so there is no
+  extra `GET /v1/automation` before a resume. When a `409
+  conflict_automation_revision` arrives, it reads `GET /v1/automation` again,
+  shows who paused in between (or that the state changed again) through the
+  existing dialog, and keeps the typed reason in the field. If that read fails
+  or answers `unknown`, it shows the generic changed message and refreshes
+  health detail, so a retry does not send the old revision again.
+  `prefixdctl automation resume` reads the review once, shows it, and sends the
+  revision of exactly that pause; `prefixdctl automation pause` sends no
+  revision so an emergency pause is never refused. On the coded conflict the
+  CLI reads `GET /v1/automation` once to say nothing was changed, that the
+  pause is another one than the one shown, and who started it and when; if that
+  read fails it names `prefixdctl automation status`. Admins do not pass
+  revision numbers.

@@ -5174,7 +5174,7 @@ still be announced, and reconciliation still repairs it.
 the answer is a partial result with a `warning`. A ban that read its state before
 a pause and a resume gets `503`; its resend is admitted.
 
- **The request.** A pause needs a JSON body with `reason`: without it the answer is
+**The request.** A pause needs a JSON body with `reason`: without it the answer is
 `422`, and without a JSON content type `415`. A resume takes an optional `reason`,
 or is sent without a body and without a content type. A body without a JSON
 content type gets `415`; `Content-Type: application/json` with an empty body

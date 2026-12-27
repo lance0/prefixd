@@ -316,7 +316,7 @@ pub async fn pause_automation(
     post,
     path = "/v1/automation/resume",
     tag = "automation",
-    request_body(content = ResumeAutomationRequest, description = "Optional; omit it, or send JSON with an optional reason"),
+    request_body(content = ResumeAutomationRequest, description = "Optional; omit it, or send JSON with an optional reason and expected_revision"),
     responses(
         (status = 200, description = "Resumed and committed, or already active", body = AutomationChangeResponse),
         (status = 400, description = "Blank or overlong reason, a reason with NUL, or `Content-Type: application/json` with an empty or malformed body"),

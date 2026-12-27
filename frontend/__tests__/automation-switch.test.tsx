@@ -450,42 +450,6 @@ describe("somebody else changes the state while the dialog is open", () => {
     expect(submit).toBeDisabled()
   })
 
-  it("looks again right before it resumes, so a newer pause stays", async () => {
-    stored = paused(7)
-    await show()
-    const { dialog, submit, reason } = await ask("Resume")
-    fireEvent.change(reason, { target: { value: "test" } })
-    await waitFor(() => expect(submit).toBeEnabled())
-    stored = paused(9, "carol", "second fault")
-    fireEvent.click(submit)
-    await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("paused again meanwhile by carol: second fault."))
-    expect(controller.calls("POST", RESUME)).toHaveLength(0)
-    expect(submit).toBeDisabled()
-  })
-
-  it("sends no resume when health shows a newer pause before the last look is answered", async () => {
-    stored = paused(7)
-    const look = deferred<Response>()
-    controller.route("GET", "/v1/automation", () => look.promise)
-    const { poll } = await show()
-    const { dialog } = await send("Resume")
-    stored = paused(9, "carol", "second fault")
-    await poll()
-    look.resolve(json(paused(7)))
-    await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("paused again meanwhile by carol: second fault."))
-    expect(controller.calls("POST", RESUME)).toHaveLength(0)
-  })
-
-  it("sends no resume when the state cannot be read right before it", async () => {
-    stored = paused(7)
-    controller.route("GET", "/v1/automation", () => json({ state: "unknown", code: "automation_state_unavailable" }, 503))
-    await show()
-    const { dialog } = await send("Resume")
-    await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("Whether automation is paused could not be read.Nothing was sent. You can try again."))
-    expect(controller.calls("POST", RESUME)).toHaveLength(0)
-    expect(line()).toHaveTextContent("AutomationPaused")
-  })
-
   it("shows who paused when a pause meets a newer revision and keeps the typed reason", async () => {
     await show()
     const { dialog, submit, reason } = await ask("Pause")
@@ -515,6 +479,37 @@ describe("somebody else changes the state while the dialog is open", () => {
     expect(submit).toBeDisabled()
     expect(line()).toHaveTextContent("AutomationPaused")
     expect(controller.calls("POST", RESUME).map(({ body }) => body)).toEqual(['{"reason":"detector fixed","expected_revision":7}'])
+  })
+
+  it.each([
+    ["a failed read", () => refusal(503, "automation_state_unavailable")],
+    ["an unknown answer", () => json({ state: "unknown" })],
+  ])("refreshes health after a 409 with %s, so a retry sends the newer revision", async (_, failedRead) => {
+    stored = paused(7)
+    await show()
+    const { dialog, submit, reason } = await ask("Resume")
+    fireEvent.change(reason, { target: { value: "detector fixed" } })
+    await waitFor(() => expect(submit).toBeEnabled())
+    stored = paused(9, "carol", "second fault")
+    controller.route("POST", RESUME, () => refusal(409, "conflict_automation_revision"))
+    controller.route("GET", "/v1/automation", failedRead)
+    const healthReads = controller.calls("GET", "/v1/health/detail").length
+    fireEvent.click(submit)
+    await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("Automation changed since it was read. Close this and start again."))
+    await waitFor(() => expect(controller.calls("GET", "/v1/health/detail").length).toBeGreaterThan(healthReads))
+    expect(reason).toHaveValue("detector fixed")
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }))
+    await isClosed()
+    controller.route("POST", RESUME, () => { stored = active(stored.revision! + 1); return saved() })
+    const again = await ask("Resume")
+    fireEvent.change(again.reason, { target: { value: "second try" } })
+    await waitFor(() => expect(again.submit).toBeEnabled())
+    fireEvent.click(again.submit)
+    await isClosed()
+    expect(controller.calls("POST", RESUME).map(({ body }) => body)).toEqual([
+      '{"reason":"detector fixed","expected_revision":7}',
+      '{"reason":"second try","expected_revision":9}',
+    ])
   })
 })
 

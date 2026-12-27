@@ -313,8 +313,7 @@ queue prints `0 (oldest: none)`.
 reason if your role can read them, or `unknown` when the state could not be
 read. It is absent with a controller that predates the pause. Pause and resume
 with `prefixdctl automation pause` or `automation resume`, or through the
-[API](api.md#automation-pause). Both accept `--expected-revision` with the
-`revision` from status or `GET /v1/automation`.
+[API](api.md#automation-pause).
 
 `Schema` compares the highest migration recorded in PostgreSQL with the
 version the running controller expects, not the CLI's version. If the
@@ -1174,38 +1173,33 @@ Pause and resume automatic detector mitigations at this controller's POP over
 prefixdctl automation status
 
 # Pause automatic mitigations at this POP (Admin role)
-prefixdctl automation pause --reason "bad detector reports" --expected-revision 0
+prefixdctl automation pause --reason "bad detector reports"
 
 # Review held events and resume (Admin role; --yes required without a terminal)
-prefixdctl automation resume --reason "detector fixed" --expected-revision 1
+prefixdctl automation resume --reason "detector fixed"
 prefixdctl automation resume --yes --reason "detector fixed"
 ```
 
 - `automation status` prints the POP state, revision and (for Operator and
   above) who paused and why. It exits 0 when active or paused, 1 when the state
   is `unknown` (`503`), 3 on transport error and 4 on `401`/`403`.
-- `automation pause --reason TEXT [--expected-revision N]` commits a durable
-  pause. An already-paused
+- `automation pause --reason TEXT` commits a durable pause. An already-paused
   POP exits 0 and reports that the original actor and reason stayed. If
   `local_drain` is `unknown`, it prints the saved pause on stdout, warns on
   stderr and exits 9. It exits 1 when the change is not confirmed (`503`), 3 on
   transport error, 4 on `401`/`403` (Admin required) and 6 on `400`/`422`.
-- `automation resume [--reason TEXT] [--expected-revision N] [--yes]` always reads and displays
+  Pause sends no revision, so an emergency pause is never refused.
+- `automation resume [--reason TEXT] [--yes]` always reads and displays
   `GET /v1/automation/review` before resuming; it never skips the review.
   Without `--yes` it prompts on a terminal in table format and exits 2 without
   a terminal; with `-f json` and no `--yes` it prints the review JSON and exits
-  2 without prompting (even on a terminal). Immediately before
-  `POST /v1/automation/resume`, it reads the review again and checks that it is
-  still the same pause (state and revision): if someone else already resumed,
-  it prints that automation is active and exits 0 without posting; if another
-  pause replaced it, it refuses with exit 1. If the counts grew during the same
-  pause, it prints the updated counts in one line and continues.
-- `automation pause` and `automation resume` accept `--expected-revision N` and
-  omit the field when it is not given. A stale revision answers `409` with code
-  `conflict_automation_revision` and writes nothing, including no audit entry.
-  The CLI then reads `GET /v1/automation` to show the current state and, when
-  paused, who paused and why; if that read fails it still reports the refusal.
-  Repeat with the current revision.
+  2 without prompting (even on a terminal). It reads the review once and sends
+  that pause's revision with `POST /v1/automation/resume`; the controller
+  decides whether it is still the same pause. If another pause replaced it,
+  the answer is `409 conflict_automation_revision` and nothing is written. The
+  CLI then reads `GET /v1/automation` once to show that the pause is another
+  one, who started it and when; if that read fails or answers `unknown`, it
+  names `prefixdctl automation status`. That refusal exits 1.
 
 All three subcommands support `-f json` and redact configured credentials from
 both stdout and stderr.
