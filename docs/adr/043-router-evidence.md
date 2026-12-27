@@ -85,7 +85,8 @@ reannouncement, deletion or a change to lease renewal.
 
 ## Amendment 2026-12-26: router reports in the dashboard
 
-**Accepted, not built yet.** A separate process reads each router and writes one report file.
+**Accepted.** Built for one external IPv4 session per router and for the rule kinds
+of the [setup guide](../how-to/juniper.md#show-the-router-reports-on-the-rule-page). A separate process reads each router and writes one report file.
 The controller only reads that file and compares it with its own rules.
 
 ```text
@@ -135,11 +136,11 @@ cause was not settled. So the page never says applied, working or blocked:
 | Page text | Condition |
 | --- | --- |
 | "edge-1 reports a matching rule" + "Does not prove that traffic is dropped." | Three answers agree |
-| "edge-1 reports a matching limit of 5 Mbit/s" + "More can pass in total." | The same, with rate and policer |
+| "edge-1 reports a matching limit of 5 Mbps" + "More can pass in total." | The same, with rate and policer |
 | "edge-1 is still adding it" / "edge-1 refused it: import policy" | Queued / hidden by policy |
-| "Not seen in the latest read" | Absent from one complete read that began at least 15 s after the latest of: rule created, session up, first seen as exported to this peer |
-| "Unknown" + the reason | Anything else |
-| "Not checked" | No report for this peer, a kind of rule not supported yet, or a standby controller |
+| "Not seen in the latest read of edge-1" | Absent from one complete read that began at least 15 s after the latest of: rule created, session up, first seen as exported to this peer |
+| "Unknown for edge-1" + the reason | Anything else, also a report file that cannot be used when no other report covers this peer |
+| "Not checked" + the reason | No report for this peer, a kind of rule not supported yet, a pending withdrawal, or no current export, as on a standby |
 
 "Not on edge-1", after two such reads in a row in one session, comes later.
 A [standard policer limits each forwarding engine](https://apps.juniper.net/feature-explorer/feature/5404),

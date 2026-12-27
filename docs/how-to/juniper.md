@@ -465,32 +465,71 @@ precedence over 1 for unknown, pending or unsupported. Exit 3 means a usage,
 input or connection error, including no live rules or a stale list.
 The check makes no changes to prefixd or the router.
 
-### Keep reading routers with --watch
+### Show the router reports on the rule page
 
-`prefixd-router-check --watch` reads the same tables every 30 to 120 seconds and
-writes a report file for each router. **Nothing shows these reports yet.** Use it
-to try the reader against a router, not to monitor rules.
+A second container can read each router every 30 to 120 seconds. The rule page then
+has a line **Reported by routers**, with the time of the read. It is optional, needs
+rustbgpd and changes nothing about how rules are added or removed. If the router
+does not answer, the line says "Unknown" and everything else goes on.
 
-It needs the account, key and pinned host key from above. The key file must have
-no group or other permission. Create one settings file per router. The file name
-names the router:
+It uses the account, the key and the pinned host key from above. Only this container
+gets the key. It is not in the network of PostgreSQL and the controller, and the
+controller can only read its reports. In the prefixd folder, create one settings file
+per router. The file name names the router on the page:
 
 ```bash
-mkdir -p routers reports
-cat > routers/edge-1.json <<'JSON'
+mkdir -p .prefixd/routers
+sudo cp /etc/prefixd/observer .prefixd/routers/key
+cp /etc/prefixd/router_hosts .prefixd/routers/known_hosts
+cat > .prefixd/routers/edge-1.json <<'JSON'
 {
   "router": "192.0.2.1",
   "user": "observer",
-  "key": "/etc/prefixd/observer",
-  "known_hosts": "/etc/prefixd/router_hosts",
+  "key": "/etc/prefixd-router/key",
+  "known_hosts": "/etc/prefixd-router/known_hosts",
   "peer": "198.51.100.10",
   "local": "198.51.100.9"
 }
 JSON
-target/debug/prefixd-router-check --watch --config-dir routers --out-dir reports
+chmod 755 .prefixd/routers
+chmod 644 .prefixd/routers/edge-1.json .prefixd/routers/known_hosts
+sudo chown 998:999 .prefixd/routers/key
+sudo chmod 600 .prefixd/routers/key
 ```
 
-Stop it with Ctrl+C. It then removes its reports. See
+`peer` is the speaker and `local` the router in their BGP session. User 998 in the
+container runs the reader, and the key must be readable for that user only.
+
+Add the file to the end of `COMPOSE_FILE` in `.env` and start the container. This
+restarts the controller once; active rules stay:
+
+```bash
+sed -i 's/^COMPOSE_FILE=.*/&:docker-compose.router-check.yml/' .env
+docker compose up -d
+docker compose logs router-check
+```
+
+Without a `COMPOSE_FILE` line, add
+`COMPOSE_FILE=docker-compose.yml:docker-compose.router-check.yml` instead. No output
+from the last command is good: the reader logs failures only. What the page says:
+
+| Text | Meaning |
+| --- | --- |
+| edge-1 reports a matching rule, or a matching limit | The route, its programming text and the filter entry agree. It does not prove that traffic is dropped, and more than the limit can pass in total. Only a [test with a receiver](router-test-junos.md) proves the effect |
+| edge-1 is still adding it | The router has the route and has not finished with the filter |
+| edge-1 refused it: import policy | The address is missing in the router's policy. See [When it does not work](#when-it-does-not-work) |
+| Not seen in the latest read | One complete read did not have it. Look again after the next read, then check the [router limit](#check-the-router-limit) |
+| Unknown | The reason is behind it. It never means that the rule is missing |
+| Not checked | No report for this router, or a kind of rule that is not compared yet |
+
+Compared are rules for one address with no protocol, with UDP or TCP and at most one
+port, which drop or limit to 1, 5 or 10 Mbit/s, and ICMP drops. That leaves out rules
+with several ports, sources, fragments, lengths or TCP flags.
+
+To remove it, take the file out of `COMPOSE_FILE` again and run
+`docker compose up -d --remove-orphans`.
+
+Without Compose, run `prefixd-router-check --watch` yourself. See
 [fields, codes and waits](../reference/cli.md#repeated-reads-with---watch).
 
 One external BGP session per router over IPv4 is covered, in the main routing
