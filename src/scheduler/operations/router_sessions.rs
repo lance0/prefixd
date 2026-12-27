@@ -181,8 +181,9 @@ impl RouterSessionTracker {
             .any(|peer| !peer.confirmed_down && peer.down_since.is_some())
     }
 
-    /// Reset unconfirmed timers when a step could not read the database and
-    /// saw a failed, stale or unsupported peer sample.
+    /// Restart holds when a step could not read the database and saw a
+    /// failed, stale or unsupported peer sample. A fresh sample restarts only
+    /// the holds it contradicts; confirmed outages and other state remain.
     pub(super) fn observe_unwritten(
         &mut self,
         sample: Option<&PeerSessionsSample>,
@@ -202,6 +203,41 @@ impl RouterSessionTracker {
                 peer.clear_timers();
             }
             self.last_observed_at = None;
+            return;
+        }
+        let Some(PeerSessionsSample::Observed { peers, .. }) = sample else {
+            return;
+        };
+        let mut inventory: BTreeMap<&str, &PeerStatus> = BTreeMap::new();
+        for peer in peers.iter() {
+            if !peer.name.is_empty() {
+                inventory.insert(peer.name.as_str(), peer);
+            }
+        }
+        for (name, tracked) in self.peers.iter_mut() {
+            let Some(status) = inventory.get(name.as_str()) else {
+                // Absent: contradicts the down and recovery holds.
+                tracked.down_since = None;
+                tracked.recovery_since = None;
+                continue;
+            };
+            if status.admin_state == PeerAdminState::AdminStateUnknown {
+                tracked.clear_timers();
+            } else if status.is_admin_disabled() {
+                tracked.down_since = None;
+                tracked.recovery_since = None;
+            } else if status.is_up() {
+                if tracked.confirmed_down {
+                    tracked.down_since = None;
+                    tracked.retire_since = None;
+                } else {
+                    tracked.clear_timers();
+                }
+            } else {
+                // Enabled and down: contradicts recovery and retirement.
+                tracked.recovery_since = None;
+                tracked.retire_since = None;
+            }
         }
     }
 

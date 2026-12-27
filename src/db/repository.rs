@@ -1951,6 +1951,30 @@ impl Repository {
         .map_err(|_| PrefixdError::DatabaseBudgetExceeded)?
     }
 
+    /// A bounded read with one REPEATABLE READ snapshot, so two statements
+    /// cannot observe a commit that landed between them.
+    async fn bounded_snapshot_connection(&self) -> Result<ReadConnection> {
+        let Some(deadline) = self.read_deadline else {
+            let transaction = self
+                .pool
+                .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                .await?;
+            return Ok(ReadConnection::ReadOnly(transaction, None));
+        };
+        Self::statement_budget(deadline)?;
+        tokio::time::timeout_at(deadline, async {
+            let mut transaction = self
+                .pool
+                .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                .await?;
+            let budget = Self::statement_budget(deadline)?;
+            let limit = Self::limit_read_statement(&mut transaction, budget).await?;
+            Ok(ReadConnection::ReadOnly(transaction, limit))
+        })
+        .await
+        .map_err(|_| PrefixdError::DatabaseBudgetExceeded)?
+    }
+
     /// A bounded-read view runs each read in its own `BEGIN READ ONLY`
     /// transaction with a transaction-local `statement_timeout`. Dropping it
     /// rolls back, ending the setting, and returns the connection to the pool.
@@ -4606,24 +4630,48 @@ impl RepositoryTrait for Repository {
         .await
     }
 
-    async fn router_session_peers(
+    async fn operations_state(
         &self,
         pop: &str,
-        target_id: Uuid,
-    ) -> Result<Vec<crate::domain::RouterSessionPeer>> {
-        self.read_phase("router_session_peers", async |db| {
-            let mut connection = db.bounded_read_connection().await?;
-            let rows = sqlx::query_as::<_, RouterSessionPeerRow>(
-                "SELECT peer_address, confirmed_down, down_state, description
-                 FROM router_session_peers
-                 WHERE pop = $1 AND target_id = $2
-                 ORDER BY peer_address",
+        target_id: Option<Uuid>,
+    ) -> Result<(
+        Vec<OperationsIncident>,
+        Option<Vec<crate::domain::RouterSessionPeer>>,
+    )> {
+        self.read_phase("operations_state", async |db| {
+            let mut connection = db.bounded_snapshot_connection().await?;
+            let incidents = sqlx::query_as::<_, OperationsIncidentRow>(
+                "SELECT incident_id, pop, kind, causes, detail, opened_at, updated_at, resolved_at
+                 FROM operations_incidents
+                 WHERE pop = $1 AND resolved_at IS NULL
+                 ORDER BY CASE kind WHEN 'controller' THEN 0 ELSE 1 END, opened_at, incident_id",
             )
             .bind(pop)
-            .bind(target_id)
             .fetch_all(&mut *connection)
             .await?;
-            Ok(rows.into_iter().map(Into::into).collect())
+            #[cfg(test)]
+            snapshot_read_hook::pause().await;
+            let peers = match target_id {
+                Some(target_id) => {
+                    let rows = sqlx::query_as::<_, RouterSessionPeerRow>(
+                        "SELECT peer_address, confirmed_down, down_state, description
+                         FROM router_session_peers
+                         WHERE pop = $1 AND target_id = $2
+                         ORDER BY peer_address",
+                    )
+                    .bind(pop)
+                    .bind(target_id)
+                    .fetch_all(&mut *connection)
+                    .await?;
+                    Some(rows.into_iter().map(Into::into).collect())
+                }
+                None => None,
+            };
+            let open = incidents
+                .into_iter()
+                .map(OperationsIncidentRow::into_domain)
+                .collect::<Result<Vec<_>>>()?;
+            Ok((open, peers))
         })
         .await
     }
@@ -9192,6 +9240,30 @@ mod unban_plan_under_lock {
 
         pool.close().await;
         container.rm().await.unwrap();
+    }
+}
+
+/// Lets a test commit between the two statements of `operations_state`.
+#[cfg(test)]
+pub(crate) mod snapshot_read_hook {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    #[derive(Clone, Default)]
+    pub(crate) struct Hook {
+        pub(crate) paused: Arc<Notify>,
+        pub(crate) resume: Arc<Notify>,
+    }
+
+    tokio::task_local! {
+        pub(crate) static HOOK: Hook;
+    }
+
+    pub(super) async fn pause() {
+        if let Ok(hook) = HOOK.try_with(Hook::clone) {
+            hook.paused.notify_one();
+            hook.resume.notified().await;
+        }
     }
 }
 

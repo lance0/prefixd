@@ -830,15 +830,7 @@ impl IncidentEvaluator {
         let deadline = Instant::now() + Duration::from_secs(3);
         let read = async {
             let repo = state.repo.clone().for_bounded_reads(deadline)?;
-            let open = repo.open_operations_incidents(&state.settings.pop).await?;
-            let peers = match target_id {
-                Some(target_id) => Some(
-                    repo.router_session_peers(&state.settings.pop, target_id)
-                        .await?,
-                ),
-                None => None,
-            };
-            Ok((open, peers))
+            repo.operations_state(&state.settings.pop, target_id).await
         };
         let mut stop = stop.clone();
         tokio::select! {

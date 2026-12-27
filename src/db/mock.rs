@@ -3416,33 +3416,25 @@ impl RepositoryTrait for MockRepository {
         Ok(open)
     }
 
-    async fn router_session_peers(
+    async fn operations_state(
         &self,
         pop: &str,
-        target_id: Uuid,
-    ) -> Result<Vec<crate::domain::RouterSessionPeer>> {
-        #[cfg(test)]
-        if self
-            .fail_operations_reads
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return Err(crate::error::PrefixdError::StorageUnavailable);
-        }
-        #[cfg(test)]
-        if self
-            .stall_operations_reads
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            std::future::pending::<()>().await;
-        }
-        Ok(self
-            .router_session_peers
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|((row_pop, row_target, _), _)| row_pop == pop && *row_target == target_id)
-            .map(|(_, peer)| peer.clone())
-            .collect())
+        target_id: Option<Uuid>,
+    ) -> Result<(
+        Vec<crate::domain::OperationsIncident>,
+        Option<Vec<crate::domain::RouterSessionPeer>>,
+    )> {
+        let open = self.open_operations_incidents(pop).await?;
+        let peers = target_id.map(|target_id| {
+            self.router_session_peers
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|((row_pop, row_target, _), _)| row_pop == pop && *row_target == target_id)
+                .map(|(_, peer)| peer.clone())
+                .collect()
+        });
+        Ok((open, peers))
     }
 
     async fn commit_controller_operations(

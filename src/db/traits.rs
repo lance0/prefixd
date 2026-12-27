@@ -946,12 +946,16 @@ pub trait RepositoryTrait: Send + Sync {
     /// Open operations incidents for this POP (at most one per class), ordered
     /// `controller` then `detector`.
     async fn open_operations_incidents(&self, pop: &str) -> Result<Vec<OperationsIncident>>;
-    /// Armed and confirmed-down router peers persisted for one POP and speaker target.
-    async fn router_session_peers(
+    /// Open operations incidents and, when bound, the armed and confirmed-down
+    /// router peers for one POP and speaker target, read from one snapshot.
+    async fn operations_state(
         &self,
         pop: &str,
-        target_id: Uuid,
-    ) -> Result<Vec<crate::domain::RouterSessionPeer>>;
+        target_id: Option<Uuid>,
+    ) -> Result<(
+        Vec<OperationsIncident>,
+        Option<Vec<crate::domain::RouterSessionPeer>>,
+    )>;
     /// Commit controller router-peer state changes and/or a controller incident
     /// transition in one fenced transaction. On a stale or missing episode,
     /// neither peers nor the incident are modified.

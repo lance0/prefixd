@@ -147,11 +147,24 @@ async fn open_controller(repo: &dyn RepositoryTrait, pop: &str) -> Option<Operat
         .find(|row| row.kind == OperationsIncidentKind::Controller)
 }
 
+async fn persisted_peers(
+    repo: &dyn RepositoryTrait,
+    pop: &str,
+    target_id: Uuid,
+) -> Vec<crate::domain::RouterSessionPeer> {
+    repo.operations_state(pop, Some(target_id))
+        .await
+        .unwrap()
+        .1
+        .unwrap()
+}
+
 async fn pass(duration: Duration) {
     tokio::time::advance(duration).await;
 }
 
 /// Advance the monotonic clock in a test that runs in real time for PostgreSQL I/O.
+#[cfg(feature = "test-utils")]
 async fn pass_live(duration: Duration) {
     tokio::time::pause();
     tokio::time::advance(duration).await;
@@ -183,7 +196,7 @@ async fn armed_peer_opens_after_hold_while_never_up_and_single_snapshot_do_not()
         .await
         .unwrap()
     );
-    let persisted = repo.router_session_peers("east", target_id).await.unwrap();
+    let persisted = persisted_peers(&*repo, "east", target_id).await;
     assert_eq!(persisted.len(), 1);
     assert_eq!(persisted[0].peer_address, "192.0.2.1");
     assert!(!persisted[0].confirmed_down);
@@ -297,12 +310,7 @@ async fn dry_run_mode_writes_no_router_peers_and_opens_no_incident() {
         .await
         .unwrap();
     assert_eq!(repo.operations_write_count.load(SeqCst), 0);
-    assert!(
-        repo.router_session_peers("east", target_id)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(persisted_peers(&*repo, "east", target_id).await.is_empty());
     assert!(open_controller(&*repo, "east").await.is_none());
 }
 
@@ -540,10 +548,7 @@ async fn failed_stale_unsupported_and_unknown_admin_neither_open_nor_clear() {
     .unwrap();
     assert!(open_controller(&*repo, "east").await.is_none());
     assert_eq!(
-        repo.router_session_peers("east", target_id)
-            .await
-            .unwrap()
-            .len(),
+        persisted_peers(&*repo, "east", target_id).await.len(),
         1,
         "AdminStateUnknown must not arm a peer"
     );
@@ -650,6 +655,58 @@ async fn failed_stale_unsupported_and_unknown_admin_neither_open_nor_clear() {
     assert!(open_controller(&*repo, "east").await.is_none());
 }
 
+/// A fresh sample during a failed database read restarts every hold it
+/// contradicts, in both the outage and recovery directions.
+#[tokio::test(start_paused = true)]
+async fn failed_database_read_fresh_samples_restart_contradicted_holds() {
+    let repo = Arc::new(MockRepository::new());
+    let (state, _target_id) =
+        bound_controller(repo.clone(), "east", OperationMode::Enforced, 30).await;
+    let mut rig = SessionRig::new(state);
+    let up_peers = || vec![established("192.0.2.1")];
+    let down_peers = || vec![down("192.0.2.1", SessionState::Active, Some("edge-1"))];
+
+    // Outage direction: down at t=30, Established during a failed read at t=60.
+    rig.sample_and_step(Some(Ok(up_peers()))).await.unwrap();
+    pass(30 * SEC).await;
+    rig.sample_and_step(Some(Ok(down_peers()))).await.unwrap();
+    assert!(open_controller(&*repo, "east").await.is_none());
+    pass(30 * SEC).await;
+    repo.fail_operations_reads.store(true, SeqCst);
+    assert!(rig.sample_and_step(Some(Ok(up_peers()))).await.is_err());
+    repo.fail_operations_reads.store(false, SeqCst);
+    pass(30 * SEC).await;
+    rig.sample_and_step(Some(Ok(down_peers()))).await.unwrap();
+    assert!(
+        open_controller(&*repo, "east").await.is_none(),
+        "fresh Established during a failed read must restart the down hold"
+    );
+    pass(60 * SEC).await;
+    rig.sample_and_step(Some(Ok(down_peers()))).await.unwrap();
+    assert_eq!(
+        open_controller(&*repo, "east").await.unwrap().causes,
+        vec![CAUSE_ROUTER_SESSION_DOWN]
+    );
+
+    // Recovery direction: Established at t=180, down during a failed read at t=210.
+    pass(30 * SEC).await;
+    rig.sample_and_step(Some(Ok(up_peers()))).await.unwrap();
+    assert!(open_controller(&*repo, "east").await.is_some());
+    pass(30 * SEC).await;
+    repo.fail_operations_reads.store(true, SeqCst);
+    assert!(rig.sample_and_step(Some(Ok(down_peers()))).await.is_err());
+    repo.fail_operations_reads.store(false, SeqCst);
+    pass(30 * SEC).await;
+    rig.sample_and_step(Some(Ok(up_peers()))).await.unwrap();
+    assert!(
+        open_controller(&*repo, "east").await.is_some(),
+        "fresh down during a failed read must restart the recovery hold"
+    );
+    pass(60 * SEC).await;
+    rig.sample_and_step(Some(Ok(up_peers()))).await.unwrap();
+    assert!(open_controller(&*repo, "east").await.is_none());
+}
+
 /// Rule 4: disabled or removed neighbors retire after the hold, forget their
 /// armed state (so re-adding while down does not alert), and resolution text
 /// says disabled/removed and never "connected again" or "established again"
@@ -747,10 +804,8 @@ async fn disabled_and_removed_neighbors_retire_forget_armed_state_and_wording_is
 
     // Retired peers 192.0.2.3 and 192.0.2.4 forgot armed state: re-enabling/re-adding
     // them in Active state must NOT open an incident!
-    let remaining_peers: Vec<_> = repo
-        .router_session_peers("east", target_id)
+    let remaining_peers: Vec<_> = persisted_peers(&*repo, "east", target_id)
         .await
-        .unwrap()
         .into_iter()
         .map(|row| row.peer_address)
         .collect();
@@ -825,12 +880,7 @@ async fn disabled_and_removed_neighbors_retire_forget_armed_state_and_wording_is
         retired_alert.message
     );
     assert!(!lower.contains("healthy"), "{}", retired_alert.message);
-    assert!(
-        repo.router_session_peers("east", target_id)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(persisted_peers(&*repo, "east", target_id).await.is_empty());
 }
 
 /// Rule 6: rustbgpd (max-prefix latch, crash latch, interface-only peer,
@@ -928,10 +978,8 @@ async fn rustbgpd_and_gobgp_latches_and_disables_behave_consistently() {
     );
     assert!(!detail.contains("192.0.2.4"));
     assert!(!detail.contains("192.0.2.5"));
-    let persisted: Vec<_> = repo
-        .router_session_peers("east", target_id)
+    let persisted: Vec<_> = persisted_peers(&*repo, "east", target_id)
         .await
-        .unwrap()
         .into_iter()
         .map(|row| row.peer_address)
         .collect();
@@ -1022,7 +1070,7 @@ async fn confirmed_peer_bgp_state_churn_causes_no_writes_or_frames_while_latch_u
         opened.detail.as_deref(),
         Some("Router sessions at east: 1 down (192.0.2.1 (edge-1))")
     );
-    let persisted = repo.router_session_peers("east", target_id).await.unwrap();
+    let persisted = persisted_peers(&*repo, "east", target_id).await;
     assert_eq!(persisted.len(), 1);
     assert!(persisted[0].confirmed_down);
     assert_eq!(persisted[0].down_state, None);
@@ -1086,7 +1134,7 @@ async fn confirmed_peer_bgp_state_churn_causes_no_writes_or_frames_while_latch_u
         latched.detail.as_deref(),
         Some("Router sessions at east: 1 down (192.0.2.1 (edge-1): max_prefix_latched)")
     );
-    let persisted_latched = repo.router_session_peers("east", target_id).await.unwrap();
+    let persisted_latched = persisted_peers(&*repo, "east", target_id).await;
     assert_eq!(
         persisted_latched[0].down_state.as_deref(),
         Some("max_prefix_latched")
@@ -1452,10 +1500,7 @@ async fn speaker_target_move_away_and_back_with_router_up_and_down() {
     );
 
     // Target A's old row still says confirmed_down = true in storage.
-    let stale_a_rows = repo
-        .router_session_peers("east", target_a_id)
-        .await
-        .unwrap();
+    let stale_a_rows = persisted_peers(&*repo, "east", target_a_id).await;
     assert_eq!(stale_a_rows.len(), 1);
     assert!(stale_a_rows[0].confirmed_down);
 
@@ -1476,10 +1521,7 @@ async fn speaker_target_move_away_and_back_with_router_up_and_down() {
         "an orphaned confirmed_down row must not open an incident for an Established router"
     );
     assert_eq!(rig_a_up.evaluator.queued, 0);
-    let corrected = repo
-        .router_session_peers("east", target_a_id)
-        .await
-        .unwrap();
+    let corrected = persisted_peers(&*repo, "east", target_a_id).await;
     assert_eq!(corrected.len(), 1);
     assert!(!corrected[0].confirmed_down);
     assert_eq!(corrected[0].down_state, None);
