@@ -125,8 +125,8 @@ messages and removes the fake peer from metrics and alerts.
 ## Move rustbgpd to 0.90.4
 
 Compose now ships rustbgpd 0.90.4. **The minimum stays 0.88.0**, and prefixd
-still accepts 0.90.0, 0.90.1, 0.90.2 and 0.90.3; the qualified releases are
-0.88.0 and 0.90.4.
+still accepts 0.90.0, 0.90.1 and 0.90.2; the qualified releases are 0.88.0,
+0.90.3 and 0.90.4.
 
 **Why move from 0.90.3:** 0.90.4 fixes a case where a client receiving its first
 table in pages and reading more slowly than routes changed could keep a

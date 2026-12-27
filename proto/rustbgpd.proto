@@ -2,7 +2,6 @@ syntax = "proto3";
 
 package rustbgpd.v1;
 
-option go_package = "github.com/lance0/rustbgpd/proto/rustbgpd/v1;rustbgpdv1";
 option java_multiple_files = true;
 option java_package = "com.rustbgpd.v1";
 
@@ -59,6 +58,40 @@ enum BfdSessionState {
   BFD_SESSION_STATE_UP = 4;
 }
 
+message ErrorDetail {
+  oneof kind {
+    BgpProtocolError bgp = 1;
+    ResourceLimitError resource = 2;
+    ConfigError config = 3;
+  }
+}
+
+message BgpProtocolError {
+  uint32 error_code = 1;
+  uint32 error_subcode = 2;
+  string description = 3;
+  string peer_address = 4;
+  // Interface of a scoped (IPv6 link-local) neighbor named by peer_address;
+  // empty for a numbered one.
+  string peer_interface = 5;
+}
+
+message ResourceLimitError {
+  string limit_name = 1;
+  uint64 current_value = 2;
+  uint64 max_value = 3;
+  string peer_address = 4;
+  // Interface of a scoped (IPv6 link-local) neighbor named by peer_address;
+  // empty for a numbered one.
+  string peer_interface = 5;
+}
+
+message ConfigError {
+  string field_path = 1;
+  string message = 2;
+  string provided_value = 3;
+}
+
 // ---------------------------------------------------------------------------
 // GlobalService — Daemon configuration and identity
 // ---------------------------------------------------------------------------
@@ -91,9 +124,6 @@ message GlobalState {
   // generation (initial load, SIGHUP, or config transaction). Zero until
   // the first generation is accepted; rejected loads do not advance it.
   int64 policy_generation_loaded_timestamp_seconds = 6;
-  // BGP sockets bound at startup (IPv4:port or [IPv6]:port). This is not
-  // a liveness probe. Empty means the daemon reported no bind information.
-  repeated string bound_listeners = 7;
 }
 
 // ---------------------------------------------------------------------------
@@ -338,8 +368,8 @@ enum ConfigTransactionPlanStatus {
 message ConfigTransactionPlanResponse {
   ConfigTransactionPlanStatus status = 1;
   // Opaque process-local optimistic-concurrency token for the live runtime
-  // config, any edit that is only in the accepted config file, and the
-  // negotiated update-group snapshot observed while producing this plan. Apply performs the same observation before mutation; the token does
+  // config and negotiated update-group snapshot observed while producing this
+  // plan. Apply performs the same observation before mutation; the token does
   // not freeze sessions after that apply-time re-plan. It is not a cryptographic
   // commitment or authorization credential; clients must re-plan after daemon
   // restart.
@@ -507,9 +537,7 @@ message SighupReloadRecord {
   uint64 started_monotonic_micros = 14;
   // Names of restart-required differences this reload observed between the
   // running config and the candidate. A failed attempt can stop before it
-  // compares them. An empty list means no differences were reported. A reload
-  // refused because a transaction waits for its confirmation keeps the names
-  // that the reload before it found.
+  // compares them. An empty list means no differences were reported.
   repeated string pending_restart_required_fields = 15;
 }
 
@@ -546,9 +574,6 @@ service NeighborService {
   rpc ListNeighbors(ListNeighborsRequest) returns (ListNeighborsResponse);
   rpc GetNeighborState(GetNeighborStateRequest) returns (NeighborState);
   rpc EnableNeighbor(EnableNeighborRequest) returns (EnableNeighborResponse);
-  // Disable one neighbor and stop its session with Cease / Administrative
-  // Shutdown. DEADLINE_EXCEEDED can mean that the neighbor is disabled and
-  // its busy session has not taken the stop yet; the stop stays queued.
   rpc DisableNeighbor(DisableNeighborRequest) returns (DisableNeighborResponse);
   rpc SoftResetIn(SoftResetInRequest) returns (SoftResetInResponse);
   rpc RefreshOutbound(RefreshOutboundRequest) returns (RefreshOutboundResponse);
@@ -582,22 +607,18 @@ message NeighborConfig {
   uint32 hold_time = 4;
   // Aggregate bound on prefixes accepted from this peer. The effective
   // max_prefix_action (possibly inherited from the peer group) decides what
-  // a crossing does. On AddNeighbor, absent or zero inherits the group
-  // limit. On NeighborState, absent means unlimited and present zero is a
-  // finite limit of zero. Older daemons omit both zero and unlimited.
-  optional uint32 max_prefixes = 5;
+  // a crossing does. 0 means unset: on AddNeighbor it inherits the
+  // peer-group value, and when nothing sets it the bound is unlimited.
+  // NeighborState reports the effective value, where 0 means unlimited.
+  uint32 max_prefixes = 5;
   // Canonical address-family labels: ipv4_unicast, ipv6_unicast,
   // ipv4_flowspec, ipv6_flowspec, l2vpn_evpn, linkstate, linkstate_vpn,
   // l3vpn_ipv4_unicast, l3vpn_ipv6_unicast, ipv4_labeled_unicast,
   // ipv6_labeled_unicast, or rtc.
-  // On create, unmasked empty inherits; masked empty is invalid. Without
-  // a group, or when the group sets no families, IPv4 peers default to
-  // IPv4 unicast and IPv6 peers to both unicast families. Reads report
-  // the configured list, not what was sent in the OPEN: ipv4_unicast stays in
-  // it even if disable_ipv4_unicast keeps it out of the OPEN.
+  // If empty, defaults to ["ipv4_unicast"].
   repeated string families = 6;
   // Private AS removal mode: "", "remove", "all", or "replace".
-  // Empty inherits on create and means disabled on read.
+  // Empty string means disabled (default).
   string remove_private_as = 7;
   // Optional peer-group reference for inherited transport/policy defaults.
   string peer_group = 8;
@@ -612,8 +633,8 @@ message NeighborConfig {
   // Optional interface name for IPv6 link-local / unnumbered neighbors.
   string interface = 13;
   // Local BGP Role for RFC 9234 route-leak protection, spelled as in config:
-  // provider, route_server, route_server_client, customer, or peer. Empty
-  // inherits on create and means disabled on read. Requests accept rs and rs-client.
+  // provider, route_server, route_server_client, customer, or peer. Empty =
+  // disabled. Requests also accept the config aliases rs and rs-client.
   string role = 14;
   // Require the peer to advertise a compatible BGP Role capability.
   bool strict_role = 15;
@@ -635,14 +656,14 @@ message NeighborConfig {
   // max-prefix shutdown. Unset preserves the fail-closed shutdown latch.
   optional uint32 max_prefix_restart_seconds = 19;
   // Families that must be present in the final negotiated intersection.
-  // On create, unmasked empty inherits; masked empty is invalid.
-  // On read, an empty effective list allows a partial intersection.
+  // Empty inherits a non-empty peer-group list; when both are empty, a
+  // partial intersection is accepted.
   repeated string required_families = 20;
   // Minimum hold time accepted from the peer. Valid range 3..65535.
   // When set, a peer proposal of zero is rejected.
   optional uint32 min_hold_time = 21;
-  // On create, omit to inherit; mask to replace or clear (empty).
-  // Reads give the effective inbound discard codes for this route-server client.
+  // Effective canonical inbound path-attribute type codes discarded for this
+  // route-server client. Empty means no configured discard.
   repeated uint32 discard_path_attributes = 22;
   // How remote_asn is matched against the ASN in the peer's OPEN.
   // UNSPECIFIED means NUMERIC. With EXTERNAL or INTERNAL, remote_asn is 0 on
@@ -1047,8 +1068,7 @@ message InboundPrefixLimitState {
   // "aggregate" for the neighbor-wide max_prefixes, or the bound's canonical
   // family label: "ipv4_unicast", "ipv6_unicast", "l3vpn_ipv4_unicast",
   // "l3vpn_ipv6_unicast", "ipv4_labeled_unicast", "ipv6_labeled_unicast",
-  // "l2vpn_evpn", "ipv4_flowspec", "ipv6_flowspec", "rtc", "linkstate"
-  // or "linkstate_vpn".
+  // "l2vpn_evpn", "ipv4_flowspec", "ipv6_flowspec" or "rtc".
   string family = 7;
   // "accepted" (counted after import policy) or "received" (counted before
   // it, the max_prefixes_received_* bounds); only the unicast families have a
@@ -1453,20 +1473,6 @@ service PolicyService {
   // DEADLINE_EXCEEDED rather than NOT_FOUND.
   rpc ListRejectedRoutes(ListRejectedRoutesRequest) returns (ListRejectedRoutesResponse);
 
-  // ListPrePolicyRoutes — the IPv4 and IPv6 unicast routes a neighbor's
-  // session keeps under retain_pre_policy, accepted or rejected, as import
-  // policy is given them, and whether each family is complete. Routes
-  // stopped before import policy (AS_PATH and reflection loops, OTC,
-  // next-hop ownership, treat-as-withdraw) are not among them;
-  // ListRejectedRoutes shows those.
-  //
-  // Paged, at most 1000 routes per page, over live state: a route that
-  // changes between pages can be listed in its old or its new form, or not
-  // at all. Side-effect free. NOT_FOUND without a session task for the
-  // neighbor; DEADLINE_EXCEEDED when the session does not answer in time.
-  // Outside the v1 inventory.
-  rpc ListPrePolicyRoutes(ListPrePolicyRoutesRequest) returns (ListPrePolicyRoutesResponse);
-
   // TestPolicy — dry-run a candidate .rpol policy against a
   // version-fenced walk of the live RIB (ADR-0096 Decision 6). The daemon compiles the
   // submitted source server-side (compile diagnostics are returned in
@@ -1482,22 +1488,14 @@ service PolicyService {
   // unicast routes.
   rpc TestPolicy(TestPolicyRequest) returns (TestPolicyResponse);
 
-  // ComparePolicy — compare a candidate .rpol chain with the chain installed
-  // for one peer and report only the routes whose verdict or resulting
-  // attributes differ. Export compares over the same version-fenced walk of
-  // Loc-RIB best routes. The candidate is either a whole chain or
+  // ComparePolicy — compare a candidate .rpol export chain with the
+  // export chain installed for one peer, over the same version-fenced walk
+  // of Loc-RIB best routes, and report only the routes whose verdict or
+  // resulting attributes differ. The candidate is either a whole chain or
   // one policy replacing one named member of the installed chain. The
   // installed chain is read when the walk starts, from the peer's live
   // outbound registration; a peer without one returns FAILED_PRECONDITION.
   // Compile, paging, ABORTED and UNAVAILABLE behavior match TestPolicy.
-  //
-  // Import compares over the routes the peer's session keeps under
-  // retain_pre_policy (see ListPrePolicyRoutes), so it is exact: routes the
-  // installed chain rejects are evaluated too. It returns
-  // FAILED_PRECONDITION when the setting is off, the session is not
-  // Established, or a requested family is incomplete, and names the reason
-  // and the fix. ABORTED when those routes or the RPKI or ASPA data change
-  // during the walk.
   //
   // Policy chains only: native egress steps (split horizon, iBGP and
   // route-reflector rules, RS control communities, OTC, NO_EXPORT, ORF,
@@ -1584,7 +1582,7 @@ message PeerGroupDefinition {
   // must be greater than zero. Omit to retain fail-closed shutdown semantics.
   optional uint32 max_prefix_restart_seconds = 26;
   // Write requests may set md5_password. Read responses redact the value and
-  // set md5_password_set instead so clients can preserve or display presence.
+  // set has_md5_password instead so clients can preserve or display presence.
   optional string md5_password = 3;
   optional bool ttl_security = 4;
   // Maximum expected distance in hops for RFC 5082 GTSM. Valid range
@@ -1615,10 +1613,9 @@ message PeerGroupDefinition {
   repeated string export_policy_chain = 20;
   // Read responses set this to expose presence without exposing the secret.
   // For SetPeerGroup, omitted or true with no md5_password preserves the
-  // existing value for read/modify/write clients. False with no md5_password
-  // creates a new group without a password; it can't remove the password of
-  // an existing group.
-  optional bool md5_password_set = 21;
+  // existing value for read/modify/write clients; false with no md5_password
+  // explicitly clears it.
+  optional bool has_md5_password = 21;
   // RFC 9107 Optimal Route Reflection vantage point inherited by neighbors
   // in this group: an IP address identifying the clients' IGP location as a
   // BGP-LS topology node. Requires route_reflector_client = true.
@@ -1703,7 +1700,6 @@ enum ValidationPolicyDisposition {
   VALIDATION_POLICY_DISPOSITION_ENFORCED = 1;
   VALIDATION_POLICY_DISPOSITION_UNENFORCED = 2;
   VALIDATION_POLICY_DISPOSITION_UNKNOWN = 3;
-  VALIDATION_POLICY_DISPOSITION_NOT_APPLICABLE = 4;
 }
 
 message ValidationPolicyDimensionPosture {
@@ -2221,71 +2217,6 @@ message ListRejectedRoutesResponse {
   uint64 total_count = 8;
 }
 
-message ListPrePolicyRoutesRequest {
-  // IPv4 or IPv6 literal of the neighbor, with %interface for a scoped
-  // (IPv6 link-local) one. Required.
-  string peer_address = 1;
-  // UNSPECIFIED lists IPv4 and IPv6 unicast; no other family is kept.
-  AddressFamily afi_safi = 2;
-  // At most this many routes, ordered by (family, prefix, path_id). 0 and
-  // values above 1000 mean 1000.
-  uint32 page_size = 3;
-  // next_page_token of the previous page; empty for the first. Opaque and
-  // process-local; a token of another neighbor or family filter returns
-  // INVALID_ARGUMENT, and one from before the session or the setting last
-  // restarted returns ABORTED: list again from the first page.
-  string page_token = 4;
-}
-
-message PrePolicyRoute {
-  // Received attributes after the daemon's own normalization (configured
-  // discards, LOCAL_PREF from an external neighbor) and before import
-  // policy, with the validation states of now. best is always false.
-  Route route = 1;
-  // Whether import policy accepted the route when it was last evaluated.
-  bool accepted = 2;
-}
-
-// One negotiated unicast family.
-message PrePolicyFamily {
-  AddressFamily afi_safi = 1;
-  // The routes kept are all routes import policy was given that the peer
-  // still announces on this session.
-  bool complete = 2;
-  // Why the family is incomplete: started_late, refreshing, sweeping,
-  // refresh_timed_out, limit_withheld, ceiling_exceeded, graceful_restart.
-  // Empty when complete. While refreshing or sweeping, a listing can still
-  // show routes the peer no longer announces.
-  string reason = 3;
-  // What completes it: route_refresh, session_reset or wait. Empty when
-  // complete.
-  string action = 4;
-  // reason and action in a sentence. Empty when complete.
-  string detail = 5;
-  // Routes kept now, and the most that are kept.
-  uint64 routes = 6;
-  uint64 ceiling = 7;
-  // The peer's End-of-RIB arrived on this session. Before it, a complete
-  // family holds what has arrived so far.
-  bool end_of_rib_received = 8;
-}
-
-message ListPrePolicyRoutesResponse {
-  // Echo of the request scope; peer_interface is empty for a numbered
-  // neighbor.
-  string peer_address = 1;
-  string peer_interface = 2;
-  // retain_pre_policy is on for the neighbor. When it is off, nothing below
-  // is filled in.
-  bool retention_enabled = 3;
-  // The session is Established. When it is not, nothing below is filled in.
-  bool session_established = 4;
-  repeated PrePolicyFamily families = 5;
-  repeated PrePolicyRoute routes = 6;
-  // Empty when the listing is complete.
-  string next_page_token = 7;
-}
-
 message TestPolicyRequest {
   // Full .rpol source text; compiled server-side. Compile diagnostics
   // fail the dry run with compiled=false and rendered diagnostics.
@@ -2336,8 +2267,8 @@ message ComparePolicyRequest {
   // entry in policies replaces; every other installed member, including
   // daemon-appended members, stays in place. Empty compares whole chains.
   string replace_member = 3;
-  // Required managed peer: its installed chain is the baseline, and its
-  // address, ASN and peer group are the evaluation context.
+  // Required managed peer: its installed export chain is the baseline,
+  // and its address, ASN and peer group are the evaluation context.
   string peer = 4;
   // UNSPECIFIED compares IPv4 + IPv6 unicast.
   AddressFamily afi_safi = 5;
@@ -2348,25 +2279,18 @@ message ComparePolicyRequest {
   uint32 max_samples = 7;
   // Candidate dataset bindings, as in TestPolicyRequest.datasets.
   repeated TestPolicyDataset datasets = 8;
-  // "export" (the default when empty) or "import".
-  string direction = 9;
 }
 
 // One route the installed and candidate chains treat differently.
 message ComparePolicyRoute {
   string prefix = 1;
   uint32 prefix_length = 2;
-  // Source peer of the route.
+  // Source peer of the Loc-RIB best route.
   string peer = 3;
   // Attribute changes each chain applies to an accepted route, rendered
   // like TestPolicyDiff.changes. Empty on the side that rejects.
   repeated string installed_changes = 4;
   repeated string candidate_changes = 5;
-  // Path ID the source peer sent; 0 without Add-Path.
-  uint32 path_id = 6;
-  // Interface of the scoped (IPv6 link-local) neighbor named by peer; empty
-  // for a numbered neighbor.
-  string peer_interface = 7;
 }
 
 message ComparePolicyResponse {
@@ -2375,7 +2299,7 @@ message ComparePolicyResponse {
   bool compiled = 1;
   string diagnostics = 2;
   // Member names in evaluation order. An empty installed_chain means no
-  // chain applies: every route is accepted unmodified.
+  // export chain applies: every route is accepted unmodified.
   repeated string installed_chain = 3;
   repeated string candidate_chain = 4;
   uint64 routes_evaluated = 5;
@@ -2389,15 +2313,6 @@ message ComparePolicyResponse {
   repeated ComparePolicyRoute newly_rejected_routes = 9;
   repeated ComparePolicyRoute newly_accepted_routes = 10;
   repeated ComparePolicyRoute attributes_changed_routes = 11;
-  // Direction compared. Empty from a daemon that predates the field and
-  // compares export whatever the request says.
-  string direction = 12;
-  // Samples stop, in every class, where they would make the response too
-  // large. The counts always cover every evaluated route.
-  bool samples_truncated = 13;
-  // Import only: compared families whose End-of-RIB has not arrived on this
-  // session, so the comparison covers the routes received so far.
-  repeated AddressFamily families_without_end_of_rib = 14;
 }
 
 message TestPolicyDataset {
@@ -2636,9 +2551,7 @@ message TestPolicyResponse {
   uint64 routes_evaluated = 3;
   uint64 accepted = 4;
   uint64 rejected = 5;
-  // Accepted routes whose attributes or next hop the policy changed. For
-  // import, next-hop self is the address the source neighbor's session
-  // installs; without an Established session it counts as a change.
+  // Accepted routes whose attributes the policy changed.
   uint64 modified = 6;
   repeated TestPolicyTermHits term_hits = 7;
   // Up to request.show_changes samples, in canonical
@@ -2647,9 +2560,6 @@ message TestPolicyResponse {
   // Up to request.show_rejected samples from currently retained,
   // post-policy routes, in the same canonical order as diffs.
   repeated TestPolicyRejectedRoute rejected_routes = 9;
-  // Diffs and rejected routes both stop where they would make the response
-  // too large. The counts always cover every evaluated route.
-  bool samples_truncated = 10;
 }
 
 // ---------------------------------------------------------------------------
@@ -3030,7 +2940,6 @@ enum ExplainDecision {
 }
 
 message ExplainAdvertisedRouteRequest {
-  // A neighbor whose session is down returns NOT_FOUND, like an unknown one.
   string peer_address = 1;
   string prefix = 2;
   uint32 prefix_length = 3;
@@ -3243,12 +3152,9 @@ message BestPathCandidate {
   Route route = 1;
   // Decisive best-path step in stable snake_case vocabulary, including
   // lower_path_id when otherwise-equal routes came from one Add-Path peer.
-  // An exact endpoint and path-id tie between two live handles of one
-  // neighbor reports lower_peer_address, with the handle in the detail.
-  // When the stale tier decides the comparison (RFC 9494 §4.3/§4.4),
-  // stale_preference means this speaker holds the loser LLGR-stale.
-  // llgr_stale_community means only the received LLGR_STALE community
-  // puts the loser in that tier. Ordinary GR alone does not affect rank.
+  // llgr_stale_community names a stale-tier decision where the less
+  // preferred route carries a received LLGR_STALE community (RFC 9494
+  // §4.3/§4.4); stale_preference covers local GR/LLGR stale state.
   // srv6_sid_invalid denotes a retained candidate excluded before ranking;
   // its multipath is none and advertised_path_id is zero.
   string vs_best_reason = 2;
@@ -3284,9 +3190,6 @@ message BestPathCandidate {
   // its export gates permit, which can be a non-best candidate.
   // Use ExplainAdvertisedRoute for what such a peer is sent.
   uint32 advertised_path_id = 4;
-  // First proven NotProviderPlus pair on this ASPA-invalid candidate's
-  // received path under the current table. Absent for structural failures.
-  optional AspaInvalidHop aspa_invalid_hop = 7;
 }
 
 message ExplainBestPathResponse {
@@ -3334,8 +3237,6 @@ message ExplainBestPathResponse {
   // Scope echoed with peer_address for a scoped (IPv6 link-local) peer;
   // empty for a numbered peer or a global view.
   string peer_interface = 10;
-  // Same evidence as BestPathCandidate.aspa_invalid_hop, for best_route.
-  optional AspaInvalidHop best_aspa_invalid_hop = 11;
 }
 
 message ListBlackholeDiscardsRequest {}
@@ -3423,18 +3324,15 @@ message FibRouteStatus {
   // "replace_failed:DETAIL", or "remove_failed:DETAIL". Treat text after
   // ':' as diagnostic detail.
   string reason = 9;
-  // Non-zero when this row belongs to a sampled projection rejection set
-  // (route_limit_exceeded, or peer_not_allowed / next_hop_family_unsupported /
-  // link_local_next_hop_scope_missing / next_hop_unspecified once rows are
-  // omitted past the per-table/reason sample cap). Counts are scoped to the
-  // row's table/metric/reason, not to the current pagination page.
+  // Non-zero when this row belongs to a sampled high-cardinality status set
+  // such as route_limit_exceeded. Counts are scoped to the row's
+  // table/metric/reason, not to the current pagination page.
   uint64 sampling_sampled_rows = 10;
   // Rows suppressed after the status sample cap was reached.
   uint64 sampling_suppressed_rows = 11;
   // Total rows in the sampled status set before sampling.
   uint64 sampling_total_rows = 12;
-  // Configured max_routes value when reason is route_limit_exceeded; 0 for
-  // other sampled projection rejection reasons.
+  // Configured max_routes value that triggered route_limit_exceeded sampling.
   uint32 sampling_max_routes = 13;
   // Status-row sample cap applied to this status set.
   uint32 sampling_sample_limit = 14;
@@ -4171,9 +4069,8 @@ service InjectionService {
   // from another daemon process returns INVALID_ARGUMENT.
   rpc BatchListPathExportDispositions(BatchListPathExportDispositionsRequest) returns (BatchListPathExportDispositionsResponse);
   // ListPathExportDispositions for one locally injected FlowSpec rule,
-  // identified by its exact AddFlowSpec key (afi_safi, rd, components; rd is
-  // empty for global FlowSpec and required for VPN families), with the same
-  // rows, peer order, paging, include_configured, ABORTED and
+  // identified by its exact AddFlowSpec key (afi_safi, components), with the
+  // same rows, peer order, paging, include_configured, ABORTED and
   // INVALID_ARGUMENT contract. A received rule with the same key never counts
   // as this rule's export: when it is the selected rule, this rule is WITHHELD
   // with reason not_selected. Selection deferral does not hold a local rule, so
@@ -4199,8 +4096,7 @@ service InjectionService {
   // keys in one RIB turn. This diagnostic RPC is outside v1.
   rpc BatchListFlowSpecExportDispositions(BatchListFlowSpecExportDispositionsRequest) returns (BatchListFlowSpecExportDispositionsResponse);
   // Inject or replace a locally originated FlowSpec rule. The rule is an upsert
-  // keyed on (afi_safi, rd, components), where rd is empty for global FlowSpec
-  // and required for VPN families: repeating an identical request is
+  // keyed on (afi_safi, components): repeating an identical request is
   // idempotent, and a request with the same key but different actions or
   // communities replaces the local rule. The response reports which of these
   // happened. OK confirms that the rule was accepted into the local Adj-RIB-In
@@ -4214,9 +4110,8 @@ service InjectionService {
   // key held by a lease owner returns FAILED_PRECONDITION with ErrorInfo reason
   // OWNER_MISMATCH; see AddLeasedPath.
   rpc AddFlowSpec(AddFlowSpecRequest) returns (AddFlowSpecResponse);
-  // Withdraw a locally injected FlowSpec rule by its (afi_safi, rd, components)
-  // key, with rd empty for global FlowSpec and required for VPN families. Only
-  // rules added through AddFlowSpec are affected; rules received
+  // Withdraw a locally injected FlowSpec rule by its (afi_safi, components)
+  // key. Only rules added through AddFlowSpec are affected; rules received
   // from peers are never removed. A key with no local rule returns
   // NOT_FOUND unless allow_missing is set. As for AddFlowSpec, OK confirms
   // the change to the local Adj-RIB-In; selection and distribution follow
@@ -4403,7 +4298,6 @@ service InjectionService {
 }
 
 message AddPathRequest {
-  // Host bits are masked: 198.51.100.1 with length 24 is 198.51.100.0/24.
   string prefix = 1;
   uint32 prefix_length = 2;
   // Next hop of the injected route. An unspecified address ("0.0.0.0" or
@@ -4465,7 +4359,6 @@ enum PathInjectOutcome {
 }
 
 message DeletePathRequest {
-  // Host bits are masked, as in AddPathRequest.
   string prefix = 1;
   uint32 prefix_length = 2;
   reserved 3;
@@ -4688,8 +4581,7 @@ message FlowSpecComponent {
   // For type 1/2: IP prefix string (e.g. "10.0.0.0/24" or "2001:db8::/32").
   string prefix = 2;
   // For numeric/bitmask types: human-readable operator expression
-  // (e.g. "==80", ">=1024 & <=65535", "0x0002/match"). Requests also accept
-  // other spellings, such as "=80" or "2"; reads return this canonical form.
+  // (e.g. "=80", ">=1024 & <=65535").
   string value = 3;
   // For type 1/2 with IPv6: prefix bit offset (RFC 8956 §3.1). Default 0.
   uint32 offset = 4;
@@ -4755,9 +4647,9 @@ message FlowSpecRedirect {
   string route_target = 1;
 }
 
-// Direct IPv4 (0x010c) or IPv6 (0x000c) target from RFC 10085. IPv6 uses the
-// twenty-octet RFC 5701 community in path attribute 25, never a uint64 or
-// MP_REACH next hop.
+// Direct IPv4 (0x010c) or IPv6 (0x000c) target from
+// draft-ietf-idr-flowspec-redirect-ip-16. IPv6 uses the twenty-octet
+// RFC 5701 community in path attribute 25, never a uint64 or MP_REACH next hop.
 // The address must be a unicast IP literal. Local acceptance or observation
 // does not establish router installation or forwarding.
 message FlowSpecRedirectIp {
@@ -4807,9 +4699,6 @@ message FlowSpecRouteEntry {
   // restart stale phase.
   // Live in advertised views: page_version does not fence this flag.
   bool llgr_stale = 16;
-  // Interface of the scoped (IPv6 link-local) neighbor named by peer_address;
-  // empty for a numbered neighbor.
-  string peer_interface = 17;
 }
 
 message AddFlowSpecRequest {
@@ -4854,7 +4743,7 @@ message AddFlowSpecResponse {
 enum FlowSpecInjectOutcome {
   // Not reported; a daemon that predates this field leaves it unset.
   FLOW_SPEC_INJECT_OUTCOME_UNSPECIFIED = 0;
-  // No local rule had this (afi_safi, rd, components) key.
+  // No local rule had this (afi_safi, components) key.
   FLOW_SPEC_INJECT_OUTCOME_CREATED = 1;
   // A local rule had this key with different actions or communities; the
   // new payload replaced it.
@@ -5316,9 +5205,6 @@ message EvpnRouteEntry {
   // restart stale phase.
   // Live in advertised views: page_version does not fence this flag.
   bool llgr_stale = 20;
-  // Interface of the scoped (IPv6 link-local) neighbor named by peer_address;
-  // empty for a numbered neighbor.
-  string peer_interface = 21;
 }
 
 // Explicit wildcard or exact host address; never inferred from originator AF.
@@ -5456,9 +5342,6 @@ message ExplainEvpnRouteResponse {
   // Present only when an explicit companion was requested. Primary provenance
   // is in received, best, or export.advertised according to this view's scope.
   ExplainSrv6Argument srv6_argument = 11;
-  // Interface of the scoped (IPv6 link-local) neighbor named by received_from;
-  // empty for a numbered or absent one.
-  string received_from_interface = 12;
 }
 
 enum Srv6ArgumentStatus {
@@ -5486,9 +5369,6 @@ message ExplainSrv6Argument {
   // egress identity is not established by retained peer/RD/next-hop metadata.
   // The caller must select the applicable same-egress Ethernet Segment route.
   string association = 8;
-  // Interface of the scoped (IPv6 link-local) neighbor named by scope_peer;
-  // empty for a numbered or absent one.
-  string scope_peer_interface = 9;
 }
 
 message ExplainEvpnExport {
@@ -5503,9 +5383,6 @@ message ExplainEvpnExport {
   EvpnRouteEntry advertised = 7;
   bool already_advertised = 8;
   bool outbound_dirty = 9;
-  // Interface of the scoped (IPv6 link-local) neighbor named by peer_address;
-  // empty for a numbered neighbor.
-  string peer_interface = 10;
 }
 
 // BGP-LS route entry in the RIB (RFC 9552). The route identity stays opaque:
@@ -5518,8 +5395,7 @@ message BgpLsRouteEntry {
   string nlri_type_name = 4;
   bytes route_distinguisher = 5;
   bytes payload = 6;
-  // Descriptor TLVs of a known NLRI type, as received; otherwise empty.
-  bytes raw_descriptor = 7;
+  bytes descriptor = 7;
   string next_hop = 8;
   string peer_address = 9;
   repeated uint32 as_path = 10;
@@ -5532,9 +5408,6 @@ message BgpLsRouteEntry {
   uint32 path_id = 15;
   // Raw BGP-LS Attribute path attribute payload (type 29), when present.
   bytes bgp_ls_attribute = 16;
-  // Interface of the scoped (IPv6 link-local) neighbor named by peer_address;
-  // empty for a numbered neighbor.
-  string peer_interface = 17;
 }
 
 // VPNv4/VPNv6 route entry in the RIB (RFC 4364 / RFC 4659, SAFI 128).
@@ -5567,9 +5440,6 @@ message VpnRouteEntry {
   uint32 path_id = 13;
   // Present only when the retained route has a Prefix-SID path attribute.
   PrefixSidView prefix_sid = 14;
-  // Interface of the scoped (IPv6 link-local) neighbor named by peer_address;
-  // empty for a numbered neighbor.
-  string peer_interface = 15;
 }
 
 // IPv4/IPv6 labeled-unicast route entry in the RIB (RFC 8277, SAFI 4).
@@ -5596,9 +5466,6 @@ message LabeledRouteEntry {
   // Live in advertised views: page_version does not fence this flag.
   bool llgr_stale = 10;
   uint32 path_id = 11;
-  // Interface of the scoped (IPv6 link-local) neighbor named by peer_address;
-  // empty for a numbered neighbor.
-  string peer_interface = 12;
 }
 
 // RT-Constrain route entry in the RIB (RFC 4684, AFI 1 / SAFI 132): a
@@ -5625,9 +5492,6 @@ message RtcRouteEntry {
   // Live in advertised views: page_version does not fence this flag.
   bool llgr_stale = 10;
   uint32 path_id = 11;
-  // Interface of the scoped (IPv6 link-local) neighbor named by peer_address;
-  // empty for a numbered neighbor.
-  string peer_interface = 12;
 }
 
 // Family-specific page views. Received is accepted post-policy input;
@@ -5923,14 +5787,6 @@ message DeleteEvpnRouteResponse {}
 
 service ControlService {
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
-  // Prepares the running daemon for one planned restart, for 5 minutes. The
-  // next SIGTERM or SIGINT then closes static neighbors that keep our routes
-  // only after a plain connection loss (RFC 4724) without a NOTIFICATION.
-  // Shutdown does not use the preparation. Fails FAILED_PRECONDITION while an
-  // earlier restart is still recovering or the daemon is shutting down, and
-  // ABORTED when a later call replaced this one. A call that fails after it
-  // was authorized ends an earlier preparation too.
-  rpc PrepareRestart(PrepareRestartRequest) returns (PrepareRestartResponse);
   // Answers only that the authenticated gRPC handler is serving, and which
   // process answered; no actor readiness or topology.
   rpc CheckLiveness(CheckLivenessRequest) returns (CheckLivenessResponse);
@@ -5958,33 +5814,6 @@ message ShutdownRequest {
 }
 
 message ShutdownResponse {}
-
-message PrepareRestartRequest {
-  // End an earlier preparation instead: the next stop is an ordinary one.
-  bool cancel = 1;
-}
-
-message PrepareRestartResponse {
-  // How long the preparation lasts. Zero after a cancel.
-  uint32 valid_seconds = 1;
-  // What the stop would do now, one entry per neighbor. The stop decides
-  // again from the state it finds. Empty after a cancel.
-  repeated PreparedRestartNeighbor neighbors = 2;
-}
-
-message PreparedRestartNeighbor {
-  string address = 1;
-  // Interface of a link-local neighbor, otherwise empty.
-  string interface = 2;
-  // The session is closed without a NOTIFICATION; otherwise with a Cease.
-  bool without_notification = 3;
-  // How long the neighbor keeps our routes after the stop, by our configured
-  // restart time plus the long-lived stale time where negotiated. Zero when
-  // it removes them at once.
-  uint64 keeps_routes_seconds = 4;
-  // Why, for people to read; the wording may change.
-  string reason = 5;
-}
 
 message CheckLivenessRequest {}
 
@@ -6542,17 +6371,12 @@ message IpVrfState {
   // during that pass (or while retrying a rejected withdraw) the
   // value can be non-zero alongside NOT_READY.
   uint32 installed_routes_count = 15;
-  // Current bounded receive-side projection and kernel-install drops for
-  // remote EVPN Type 5 routes scoped to this IP-VRF. Reasons reuse the stable
+  // Current bounded receive-side projection drops for remote EVPN
+  // Type 5 routes scoped to this IP-VRF. Reasons reuse the stable
   // labels exported by the Prometheus
   // `evpn_ip_vrf_remote_prefix_drops{vrf,reason}` gauge; per-route
   // values such as prefixes, gateways, next-hops, MACs, RDs, and RTs
-  // are intentionally omitted. Routes with the reason
-  // `router_mac_not_updated` are in the kernel, but still use the old
-  // Router MAC, or drop their packets because it is at another VTEP
-  // now. They also count in `installed_routes_count`, except routes
-  // from before a daemon restart that were not announced again yet.
-  // Routes whose neighbor or FDB row the kernel lost are not among them.
+  // are intentionally omitted.
   repeated IpVrfRemotePrefixDropCount remote_prefix_drop_counts = 16;
 }
 
@@ -6598,8 +6422,8 @@ enum EvpnInstanceReadinessState {
   EVPN_INSTANCE_READINESS_UNKNOWN = 0;
   // The ADR-0054 L2 bridge/VXLAN readiness predicates hold.
   EVPN_INSTANCE_READINESS_READY = 1;
-  // At least one L2 readiness predicate failed, or a CE port floods BUM
-  // frames against the instance's role. See `not_ready_reason`.
+  // At least one L2 readiness predicate failed. See
+  // `not_ready_reason`.
   EVPN_INSTANCE_READINESS_NOT_READY = 2;
   // The instance has no bridge binding and is intentionally outside
   // the local Linux dataplane.
@@ -6626,9 +6450,8 @@ message EvpnInstanceState {
   string bridge = 5;
   // RFC 9135 §6.1 SVI MAC origination flag. When `true`, the daemon's
   // SVI task originates a Type 2 for the bridge link-layer address
-  // (captured from the Linux dataplane) while the bridge and VXLAN
-  // binding is ready, and withdraws it when the binding is lost or the
-  // bridge MAC changes. A BUM flood conflict alone does not withdraw it.
+  // (captured from the Linux dataplane) on instance-Ready and
+  // withdraws on `Ready → NotReady` or bridge MAC drift.
   bool advertise_svi_mac = 6;
   // Number of MAC-only Type 2 routes currently locally originated by
   // this daemon for the instance and accepted by the RIB.
@@ -6638,7 +6461,7 @@ message EvpnInstanceState {
   EvpnInstanceReadinessState readiness_state = 8;
   // Populated when `readiness_state == NOT_READY`. Human-readable
   // diagnostic from the L2 readiness probe, such as a missing bridge
-  // or unsupported VLAN-aware bridge. A flood conflict starts with `BUM: `.
+  // or unsupported VLAN-aware bridge.
   string not_ready_reason = 9;
   // Optional local Linux bridge VLAN selector (`1..=4094`) configured
   // by `[[evpn_instances]].bridge_vlan`. This is a dataplane

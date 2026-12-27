@@ -1,17 +1,17 @@
 //! Generated rustbgpd client stubs (ADR 023).
 //!
 //! `proto/rustbgpd.proto` (package `rustbgpd.v1`) is the unmodified
-//! `rustbgpd.proto` asset of the rustbgpd v0.90.4 release,
-//! <https://github.com/lance0/rustbgpd/releases/download/v0.90.4/rustbgpd.proto>,
-//! sha256 `1770a65f2f9798c7aec35635efb62ff88fd46f297da564447c7d201432e2f53b`.
+//! `rustbgpd.proto` asset of the rustbgpd v0.88.0 release,
+//! <https://github.com/lance0/rustbgpd/releases/download/v0.88.0/rustbgpd.proto>,
+//! sha256 `8857d4c7284652b28375daa69473d10dfb1be83366e9abf0d47430cb6ae81202`.
 //! `proto/rustbgpd.proto.sha256` is that release's checksum asset, and
 //! `just proto` checks the file against it offline. To move the pin, download
 //! both assets of the new release, run `sha256sum --check --strict` on them, copy
 //! both here and update this comment.
 //!
-//! The minimum supported daemon remains v0.88.0 (`RustBgpdAnnouncer::connect`
-//! refuses anything older), so prefixd uses only wire-compatible fields and
-//! RPCs that v0.88.0 serves. prefixd never
+//! The generated stubs follow the minimum daemon, v0.88.0, not the newest
+//! qualified release: a field that the minimum lacks must not look available.
+//! `RustBgpdAnnouncer::connect` refuses anything older. prefixd never
 //! sets `ListRoutesRequest.live_paging`: its route walks rely on the version
 //! fence. Peer identity fields are decoded; new optional read-back and replay
 //! RPCs remain unused until a change adopts them. The stubs are compiled only
@@ -55,23 +55,6 @@ mod tests {
         assert_eq!(page.next_page_token, "b");
         assert_eq!(page.total_count, 9);
         assert_eq!(page.rib_status(), pb::NeighborRibStatus::Unavailable);
-
-        // NeighborConfig.max_prefixes (field 5, varint) gained presence in 0.90.4
-        // without changing the wire encoding: 0.88.0 omits 0/unlimited (None),
-        // 0.90.4 distinguishes explicit zero (Some(0)) from unlimited (None).
-        let absent = pb::NeighborConfig::decode(&[][..]).unwrap();
-        assert_eq!(absent.max_prefixes, None);
-        let explicit_zero = pb::NeighborConfig::decode(&[0x28, 0][..]).unwrap();
-        assert_eq!(explicit_zero.max_prefixes, Some(0));
-        let bounded = pb::NeighborConfig::decode(&[0x28, 100][..]).unwrap();
-        assert_eq!(bounded.max_prefixes, Some(100));
-
-        // Renamed fields keep their wire tags: PeerGroupDefinition.md5_password_set
-        // (field 21) and BgpLsRouteEntry.raw_descriptor (field 7).
-        let group = pb::PeerGroupDefinition::decode(&[0xa8, 1, 1][..]).unwrap();
-        assert_eq!(group.md5_password_set, Some(true));
-        let bgp_ls = pb::BgpLsRouteEntry::decode(&[0x3a, 2, 0xde, 0xad][..]).unwrap();
-        assert_eq!(bgp_ls.raw_descriptor, [0xde, 0xad]);
     }
 
     #[test]

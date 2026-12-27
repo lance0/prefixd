@@ -261,7 +261,7 @@ owns the BGP sessions. The two meet at a narrow, tested boundary:
 - **Qualified versions:** prefixd needs rustbgpd v0.88.0 or later, including
   for VPN FlowSpec, and Compose pins v0.90.4. prefixd refuses to start against
   an older daemon. CI runs the lifecycle, TTL and restart suite against the
-  immutable pins of both qualified releases, v0.88.0 and v0.90.4, and checks
+  immutable pins of all three qualified releases, v0.88.0, v0.90.3 and v0.90.4, and checks
   that startup refuses v0.87.0.
 
 This qualifies the controller-to-speaker boundary on Linux amd64. It says
