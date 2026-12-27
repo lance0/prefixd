@@ -34,6 +34,9 @@ while unexpired dry-run mitigations exist for the POP until
 
 ### HTTP Server
 
+With `http.listen: "127.0.0.1:0"`, the operating system assigns a port.
+The HTTP or HTTPS startup log reports the bound address in `listen`.
+
 ```yaml
 http:
   # API listen address
