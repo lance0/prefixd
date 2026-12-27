@@ -40,9 +40,8 @@ struct Page {
 
 impl Page {
     fn new(wall: Timestamp) -> Self {
-        let mut reports = RouterReports::default();
-        reports.load(vec![], wall, Instant::now());
         let mono = Instant::now();
+        let reports = RouterReports::default().next(Some(vec![]), wall, mono);
         Self {
             reports,
             wall,
@@ -62,10 +61,14 @@ impl Page {
     }
 
     fn load(&mut self, files: &[(&str, &Value)]) {
-        let file =
-            |(name, report): &(&str, &Value)| ((*name).to_owned(), report.to_string().into_bytes());
-        let files = files.iter().map(file).collect();
-        self.reports.load(files, self.wall, self.mono);
+        let file = |(name, report): &(&str, &Value)| {
+            ((*name).to_owned(), Some(report.to_string().into_bytes()))
+        };
+        self.next(Some(files.iter().map(file).collect()));
+    }
+
+    fn next(&mut self, files: Option<Vec<(String, Option<Vec<u8>>)>>) {
+        self.reports = self.reports.next(files, self.wall, self.mono);
     }
 
     fn ask(&self, rule: &Rule) -> RouterVerdict {
@@ -74,11 +77,18 @@ impl Page {
             action_type: rule.action,
             rate_bps: rule.bps,
             created_at: rule.created,
-            first_exported_at: rule.exported,
+            first_exported: self.mono - Duration::from_secs(rule.export_age),
             peer: "198.51.100.9".parse().unwrap(),
-            session_age_seconds: rule.session_age,
+            session_started: rule.session_age.map(|age| {
+                let whole = Duration::from_secs(age.unsigned_abs());
+                if age < 0 {
+                    self.mono + whole
+                } else {
+                    self.mono - whole
+                }
+            }),
         };
-        self.reports.verdict(&rule, self.wall, self.mono)
+        verdict(self.reports.of_peer(rule.peer), &rule, self.wall, self.mono)
     }
 }
 
@@ -88,8 +98,8 @@ struct Rule {
     action: ActionType,
     bps: Option<u64>,
     created: Timestamp,
-    exported: Option<Timestamp>,
-    session_age: Option<f64>,
+    export_age: u64,
+    session_age: Option<i64>,
 }
 
 fn rule(changes: Value) -> Rule {
@@ -104,8 +114,8 @@ fn rule(changes: Value) -> Rule {
         action: ActionType::Discard,
         bps: None,
         created: at("05:00"),
-        exported: Some(at("05:01")),
-        session_age: Some(3600.0),
+        export_age: 3600,
+        session_age: Some(3600),
     }
 }
 
@@ -114,14 +124,7 @@ fn plain() -> Rule {
 }
 
 fn matching() -> RouterVerdict {
-    RouterVerdict::Matching {
-        router: name(),
-        version: JunosVersion::try_from("25.4R1.12".to_owned()).unwrap(),
-    }
-}
-
-fn name() -> RouterName {
-    RouterName::try_from("edge-1".to_owned()).unwrap()
+    RouterVerdict::Matching
 }
 
 use RouterVerdict::{NotChecked, NotSeen, Unknown};
@@ -132,8 +135,8 @@ fn an_entry_speaks_for_its_rule() {
     let ask = |row: Value| Page::of(&report(json!([row]))).ask(&plain());
     let state = |state| row("203.0.113.31/32", Some(17), Some(9001), 0, state);
     assert_eq!(ask(state("installed")), matching());
-    assert_eq!(ask(state("adding")), RouterVerdict::Adding(name()));
-    assert_eq!(ask(state("refused")), RouterVerdict::Refused(name()));
+    assert_eq!(ask(state("adding")), RouterVerdict::Adding);
+    assert_eq!(ask(state("refused")), RouterVerdict::Refused);
     let mut unclear = state("unclear");
     assert_eq!(ask(unclear.clone()), Unknown(Entry(UnclearReason::Route)));
     unclear["reason"] = json!("second_path");
@@ -146,7 +149,7 @@ fn an_entry_speaks_for_its_rule() {
     }
     assert_eq!(
         ask(row("203.0.113.31/32", Some(17), Some(9002), 0, "installed")),
-        NotSeen(name())
+        NotSeen
     );
     let twice = Page::of(&report(json!([hit(), hit()]))).ask(&plain());
     assert_eq!(twice, Unknown(Entry(UnclearReason::SecondPath)));
@@ -158,7 +161,7 @@ fn an_overlap_matters_only_when_it_cannot_be_read() {
     let page = Page::of(&report(json!([hit(), wide("installed"), wide("adding")])));
     assert_eq!(page.ask(&plain()), matching());
     let page = Page::of(&report(json!([wide("installed")])));
-    assert_eq!(page.ask(&plain()), NotSeen(name()));
+    assert_eq!(page.ask(&plain()), NotSeen);
 
     let unread = |dst: &str| json!({"dst": dst, "match": null, "rate": null, "state": "unclear", "reason": "match"});
     for (dst, hides) in [
@@ -197,10 +200,7 @@ fn an_overlapping_entry_that_cannot_be_judged_hides_the_rule() {
         let mut other = row(dst, protocol, port, 0, "unclear");
         other["reason"] = json!("action");
         other["rate"] = json!(null);
-        for (rows, otherwise) in [
-            (json!([own, other]), matching()),
-            (json!([other]), NotSeen(name())),
-        ] {
+        for (rows, otherwise) in [(json!([own, other]), matching()), (json!([other]), NotSeen)] {
             let expected = if hides {
                 Unknown(UnreadEntry)
             } else {
@@ -244,11 +244,11 @@ fn only_the_report_of_this_session_counts() {
     assert_eq!(page.ask(&plain()), Unknown(TwoReports));
     // The name inside a report is the name of its file.
     page.load(&[("edge-3", &second)]);
-    assert_eq!(page.ask(&plain()), NotChecked(NotCheckedReason::NoReport));
+    assert_eq!(page.ask(&plain()), Unknown(UnusableReport));
 }
 
 #[test]
-fn a_read_counts_only_from_after_the_rule_and_the_session() {
+fn a_read_counts_only_from_after_the_rule_the_export_and_the_session() {
     let page = Page::of(&report(json!([hit()])));
     let created = |time| Rule {
         created: at(time),
@@ -256,13 +256,27 @@ fn a_read_counts_only_from_after_the_rule_and_the_session() {
     };
     assert_eq!(page.ask(&created("09:59")), matching());
     assert_eq!(page.ask(&created("10:00")), Unknown(WaitingForRead));
+    // Seen after the export is not enough. The answer can be about a rule that was
+    // withdrawn, when the same one is made again.
+    let export = |export_age| Rule {
+        export_age,
+        ..plain()
+    };
+    let refused = row("203.0.113.31/32", Some(17), Some(9001), 0, "refused");
+    let refused = Page::of(&report(json!([refused])));
+    assert_eq!(page.ask(&export(6)), matching());
+    assert_eq!(refused.ask(&export(6)), RouterVerdict::Refused);
+    for age in [5, 1] {
+        assert_eq!(page.ask(&export(age)), Unknown(WaitingForRead));
+        assert_eq!(refused.ask(&export(age)), Unknown(WaitingForRead));
+    }
     let session = |age| Rule {
         session_age: age,
         ..plain()
     };
-    assert_eq!(page.ask(&session(Some(6.0))), matching());
-    assert_eq!(page.ask(&session(Some(5.0))), Unknown(WaitingForRead));
-    for unusable in [None, Some(f64::NAN), Some(f64::INFINITY), Some(-1.0)] {
+    assert_eq!(page.ask(&session(Some(6))), matching());
+    assert_eq!(page.ask(&session(Some(5))), Unknown(WaitingForRead));
+    for unusable in [None, Some(-1)] {
         assert_eq!(page.ask(&session(unusable)), Unknown(SessionAge));
     }
 }
@@ -270,50 +284,32 @@ fn a_read_counts_only_from_after_the_rule_and_the_session() {
 #[test]
 fn absence_needs_time_for_the_router() {
     let page = Page::of(&report(json!([])));
-    assert_eq!(page.ask(&plain()), NotSeen(name()));
+    assert_eq!(page.ask(&plain()), NotSeen);
     let base = plain();
     for (early, enough) in [
         (
             Rule {
-                created: at("09:46"),
+                export_age: 19,
                 ..base.clone()
             },
             Rule {
-                created: at("09:45"),
+                export_age: 20,
                 ..base.clone()
             },
         ),
         (
             Rule {
-                exported: Some(at("09:46")),
+                session_age: Some(19),
                 ..base.clone()
             },
             Rule {
-                exported: Some(at("09:45")),
+                session_age: Some(20),
                 ..base.clone()
             },
-        ),
-        // The session is as old as at 10:05 minus its age.
-        (
-            Rule {
-                session_age: Some(19.0),
-                ..base.clone()
-            },
-            Rule {
-                session_age: Some(20.0),
-                ..base.clone()
-            },
-        ),
-        (
-            Rule {
-                exported: None,
-                ..base.clone()
-            },
-            base.clone(),
         ),
     ] {
         assert_eq!(page.ask(&early), Unknown(WaitingForRead));
-        assert_eq!(page.ask(&enough), NotSeen(name()));
+        assert_eq!(page.ask(&enough), NotSeen);
     }
 }
 
@@ -371,7 +367,8 @@ fn a_report_expires() {
 fn a_clock_that_was_set_makes_the_report_unknown() {
     let old = report(json!([hit()]));
     let mut next = old.clone();
-    next["finished_at"] = json!(at("10:03"));
+    next["started_at"] = json!(at("11:12"));
+    next["finished_at"] = json!(at("11:14"));
     for seconds in [-60, -3, 3, 60] {
         let mut page = Page::of(&old);
         page.pass(10);
@@ -388,6 +385,7 @@ fn a_clock_that_was_set_makes_the_report_unknown() {
         page.wall -= SignedDuration::from_secs(seconds);
         page.load(&[("edge-1", &old)]);
         assert_eq!(page.ask(&plain()), Unknown(Clock), "{seconds}");
+        page.pass(70);
         page.load(&[("edge-1", &next)]);
         assert_eq!(page.ask(&plain()), matching(), "{seconds}");
     }
@@ -395,6 +393,38 @@ fn a_clock_that_was_set_makes_the_report_unknown() {
     page.wall += Duration::from_secs(2);
     page.load(&[("edge-1", &old)]);
     assert_eq!(page.ask(&plain()), matching());
+}
+
+#[test]
+fn a_clock_set_back_before_a_new_report_does_not_date_its_read_later() {
+    for (set_back, noticed) in [(3, false), (3, true), (60, true)] {
+        let mut page = Page::new(at("10:00"));
+        page.pass(6);
+        // The read ran from 10:00 to 10:02 and the export was seen at 10:02.
+        page.wall -= Duration::from_secs(set_back);
+        if noticed {
+            page.load(&[]);
+            page.pass(set_back);
+        }
+        page.load(&[("edge-1", &report(json!([hit()])))]);
+        let export_age = if noticed { 4 + set_back } else { 4 };
+        let new = Rule {
+            export_age,
+            ..plain()
+        };
+        assert_eq!(page.ask(&new), Unknown(Clock), "{set_back} {noticed}");
+        // A read from after it counts.
+        page.pass(set_back + 10);
+        let mut later = report(json!([hit()]));
+        later["started_at"] = json!(page.wall - Duration::from_secs(4));
+        later["finished_at"] = json!(page.wall - Duration::from_secs(2));
+        page.load(&[("edge-1", &later)]);
+        let new = Rule {
+            export_age: export_age + set_back + 10,
+            ..plain()
+        };
+        assert_eq!(page.ask(&new), matching(), "{set_back} {noticed}");
+    }
 }
 
 #[test]
@@ -406,17 +436,54 @@ fn a_small_step_back_does_not_put_a_rule_or_session_before_the_read() {
     page.wall -= Duration::from_secs(2);
     let new = Rule {
         created: page.wall,
-        exported: Some(page.wall),
+        export_age: 3,
         ..plain()
     };
     page.pass(3);
     assert_eq!(page.ask(&plain()), matching());
     assert_eq!(page.ask(&new), Unknown(WaitingForRead));
     let session = Rule {
-        session_age: Some(3.0),
+        session_age: Some(3),
         ..plain()
     };
     assert_eq!(page.ask(&session), Unknown(WaitingForRead));
+}
+
+#[test]
+fn a_clock_set_before_the_report_does_not_make_it_newer() {
+    // The clock goes 20 s forward between the export and the read.
+    let mut page = Page::new(at("10:00"));
+    let new = |created, export_age| Rule {
+        created,
+        export_age,
+        ..plain()
+    };
+    page.pass(1);
+    page.wall += Duration::from_secs(20);
+    page.pass(1);
+    let mut read = report(json!([]));
+    read["started_at"] = json!(at("10:21"));
+    read["finished_at"] = json!(at("10:22"));
+    page.load(&[("edge-1", &read)]);
+    assert_eq!(page.ask(&new(at("10:00"), 2)), Unknown(WaitingForRead));
+    page.pass(15);
+    read["started_at"] = json!(at("10:36"));
+    read["finished_at"] = json!(at("10:37"));
+    page.load(&[("edge-1", &read)]);
+    assert_eq!(page.ask(&new(at("10:00"), 17)), NotSeen);
+
+    // It goes back and forward again before the next load, with a new rule in between.
+    for rows in [json!([hit()]), json!([])] {
+        let old = report(rows);
+        let mut page = Page::of(&old);
+        page.wall -= Duration::from_secs(30);
+        page.pass(2);
+        let created = page.wall;
+        page.wall += Duration::from_secs(30);
+        page.pass(3);
+        page.load(&[("edge-1", &old)]);
+        assert_eq!(page.ask(&new(created, 3)), Unknown(WaitingForRead));
+    }
 }
 
 /// The session came up after the report was seen, and then the clock went back.
@@ -427,7 +494,7 @@ fn a_new_session_does_not_inherit_a_report() {
         page.pass(25);
         page.wall = at("10:05");
         let new = Rule {
-            session_age: Some(20.0),
+            session_age: Some(20),
             ..plain()
         };
         assert_eq!(page.ask(&new), Unknown(Clock));
@@ -551,4 +618,147 @@ fn only_the_measured_version_has_no_label() {
     let tested = |v: &str| JunosVersion::try_from(v.to_owned()).unwrap().is_tested();
     assert!(tested("25.4R1.12"));
     assert!(!tested("25.4R1.1"));
+}
+
+#[test]
+fn an_unusable_file_is_not_a_missing_reader() {
+    let mut page = Page::new(at("10:05"));
+    let good = report(json!([hit()])).to_string().into_bytes();
+    let mut second = report(json!([hit()]));
+    second["router"] = json!("edge-2");
+    second["local"] = json!("198.51.100.8");
+    let second = second.to_string().into_bytes();
+    let half = second[..90].to_vec();
+    let file = |name: &str, content: Option<&Vec<u8>>| (name.to_owned(), content.cloned());
+    // Two routers, one good report and one that is cut off or cannot be opened.
+    for broken in [Some(&half), None] {
+        page.next(Some(vec![
+            file("edge-1", Some(&good)),
+            file("edge-2", broken),
+        ]));
+        assert!(page.reports.has_unusable_file());
+        assert_eq!(page.ask(&plain()), matching());
+        page.next(Some(vec![
+            file("edge-1", broken),
+            file("edge-2", Some(&second)),
+        ]));
+        assert_eq!(page.ask(&plain()), Unknown(UnusableReport));
+    }
+    page.next(Some(vec![]));
+    assert!(!page.reports.has_unusable_file());
+    assert_eq!(page.ask(&plain()), NotChecked(NotCheckedReason::NoReport));
+}
+
+/// The same file is back after one pass or two that could not read it.
+#[test]
+fn an_unusable_pass_does_not_make_a_report_new() {
+    let old = report(json!([hit()]));
+    let mut next = old.clone();
+    next["finished_at"] = json!(at("10:03"));
+    let half = old.to_string().into_bytes()[..90].to_vec();
+    let edge_1 = |content| Some(vec![("edge-1".to_owned(), content)]);
+    for broken in [edge_1(None), edge_1(Some(half)), None] {
+        let unusable = |page: &mut Page| {
+            page.next(broken.clone());
+            assert!(page.reports.has_unusable_file());
+            assert_eq!(page.ask(&plain()), Unknown(UnusableReport));
+        };
+        let mut page = Page::of(&old);
+        unusable(&mut page);
+        unusable(&mut page);
+        page.load(&[("edge-1", &old)]);
+        assert_eq!(page.ask(&plain()), matching(), "{broken:?}");
+
+        // There at the start, whether the first pass could read it or not.
+        for first_pass_reads in [true, false] {
+            let mut page = Page::new(at("10:05"));
+            page.reports = RouterReports::default();
+            if first_pass_reads {
+                page.load(&[("edge-1", &old)]);
+            }
+            unusable(&mut page);
+            page.load(&[("edge-1", &old)]);
+            assert_eq!(page.ask(&plain()), Unknown(WaitingForRead), "{broken:?}");
+            page.load(&[("edge-1", &next)]);
+            assert_eq!(page.ask(&plain()), matching());
+        }
+
+        // The clock is wrong during the first unusable pass only.
+        let mut page = Page::of(&old);
+        page.wall += Duration::from_secs(60);
+        unusable(&mut page);
+        page.wall -= Duration::from_secs(60);
+        unusable(&mut page);
+        page.load(&[("edge-1", &old)]);
+        assert_eq!(page.ask(&plain()), Unknown(Clock), "{broken:?}");
+
+        // A file that is gone is forgotten.
+        let mut page = Page::of(&old);
+        unusable(&mut page);
+        page.next(Some(vec![]));
+        assert_eq!(page.ask(&plain()), NotChecked(NotCheckedReason::NoReport));
+        page.load(&[("edge-1", &old)]);
+        assert_eq!(page.ask(&plain()), matching());
+    }
+}
+
+#[test]
+fn every_reason_has_its_own_code() {
+    use ReadError::*;
+    use UnclearReason::*;
+    let reads = [
+        Key,
+        Connect,
+        Rights,
+        Version,
+        SessionDown,
+        NotCovered,
+        Timeout,
+        Size,
+        Reply,
+        Changed,
+        NotNegotiated,
+        Loading,
+        CountsDiffer,
+        TableMissing,
+        ClockSetBack,
+    ];
+    let entries = [
+        Match,
+        SecondPath,
+        OtherPeer,
+        Action,
+        NoFilterEntry,
+        FilterDiffers,
+        Route,
+    ];
+    let own = [
+        UnusableReport,
+        TwoReports,
+        WaitingForRead,
+        Clock,
+        Expired,
+        SessionAge,
+        UnreadEntry,
+        OtherRate,
+    ];
+    let unchecked = [NotCheckedReason::NoReport, NotCheckedReason::RuleKind];
+    let codes: std::collections::BTreeSet<_> = (own.into_iter())
+        .chain(reads.map(Read))
+        .chain(entries.map(Entry))
+        .map(RouterReason::Unknown)
+        .chain(unchecked.map(RouterReason::NotChecked))
+        .map(|reason| serde_json::from_value::<String>(json!(reason)).unwrap())
+        .collect();
+    let words = include_str!("../../frontend/lib/router-words.ts");
+    for code in codes.iter().filter(|code| *code != "no_report") {
+        assert!(
+            words.contains(&format!("\n  {code}: ")),
+            "{code} has no words"
+        );
+    }
+    assert_eq!(
+        codes.len(),
+        own.len() + reads.len() + entries.len() + unchecked.len()
+    );
 }

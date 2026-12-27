@@ -4,7 +4,7 @@ import { PageHeader } from "@/components/dashboard/page-header"
 import { Proof } from "@/components/dashboard/proof"
 import { ErrorState, LoadingRows, StaleState } from "@/components/dashboard/states"
 import { TimeLeft } from "@/components/dashboard/time-left"
-import type { BlackholeExportEvidence, HealthResponse, LocalFlowSpecRule, Mitigation } from "@/lib/api"
+import type { BlackholeExportEvidence, HealthResponse, LocalFlowSpecRule, Mitigation, RouterEvidence } from "@/lib/api"
 import type { RuleState, RuleStateContext } from "@/lib/rule-state"
 
 const NOW = Date.parse("2026-12-22T17:00:00Z")
@@ -116,13 +116,13 @@ describe("proof", () => {
     return Object.fromEntries([...container.querySelectorAll("tr")].map((row) => [row.querySelector("th")?.textContent, row.querySelector("td")?.textContent]))
   }
 
-  it("always has all five lines and never claims that routers apply the rule", () => {
+  it("always has all five labels", () => {
     expect(values({ ...rule, export_evidence: exported })).toEqual({
       "Saved by prefixd": "Yes",
       "Accepted by the speaker": "Not recorded",
       "Held by the speaker": HELD,
       "Exported to peers": "1 of 2, edge1",
-      "Applied by routers": "Unknown. Routers do not report it.",
+      "Reported by routers": "Not known",
     })
   })
 
@@ -153,7 +153,7 @@ describe("proof", () => {
   it("sent nothing in dry run, whatever the speaker list holds", () => {
     const shown = values({ ...rule, origin_mode: "dry-run", export_evidence: exported })
 
-    for (const label of ["Accepted by the speaker", "Held by the speaker", "Exported to peers"]) expect(shown[label]).toBe("Nothing was sent; this is a dry run")
+    for (const label of ["Accepted by the speaker", "Held by the speaker", "Exported to peers", "Reported by routers"]) expect(shown[label]).toBe("Nothing was sent; this is a dry run")
   })
 
   it.each([
@@ -207,6 +207,71 @@ describe("proof", () => {
     const shown = values({ ...rule, status: "withdrawn", export_evidence: exported })
     expect(shown["Held by the speaker"]).toBe("Not checked. This rule is not active.")
     expect(shown["Exported to peers"]).toBe("Not checked. This rule is not active.")
+  })
+
+  const seen: RouterEvidence = { peer_address: "192.0.2.1", state: "matching", reason: null, router: "edge-1", version: "25.4R1.12", version_tested: true, read_at: at(-9) }
+  const routers = (evidence: Partial<RouterEvidence>[], change: Partial<Mitigation> = {}, given = context()) => {
+    const { container, unmount } = render(<Proof mitigation={{ ...rule, router_evidence: evidence.map((one) => ({ ...seen, ...one })), ...change }} context={given} peerName={() => "the edge"} />)
+    const lines = [...container.querySelectorAll("tr")].flatMap((row) => row.querySelector("th")?.textContent === "Reported by routers" ? [row.querySelector("td")?.textContent] : [])
+    unmount()
+
+    return lines
+  }
+
+  it.each([
+    [{}, {}, "edge-1 reports a matching ruleDoes not prove that traffic is dropped."],
+    [{}, { action_type: "police", rate_bps: 5_000_000 }, "edge-1 reports a matching limit of 5\u00a0MbpsMore can pass in total."],
+    [{ version: "25.2R1.8-EVO", version_tested: false }, {}, "edge-1 reports a matching ruleDoes not prove that traffic is dropped. Junos 25.2R1.8-EVO was not tested with prefixd."],
+    [{ state: "adding" }, {}, "edge-1 is still adding it"],
+    [{ state: "refused" }, {}, "edge-1 refused it: import policy"],
+    [{ state: "not_seen" }, {}, "Not seen in the latest read of edge-1"],
+    [{ state: "unknown", reason: "expired" }, {}, "Unknown for edge-1. The latest report is too old. Check the reader."],
+    [{ state: "unknown", reason: "unusable_report", router: null }, {}, "Unknown for the edge. A router report file cannot be used."],
+    [{ state: "unknown", reason: "from_a_newer_controller" }, {}, "Unknown for edge-1. The reason is not known to this page."],
+    [{ state: "not_checked", reason: "rule_kind" }, {}, "Not checked on edge-1. This kind of rule is not compared yet."],
+    [{ state: "not_checked", reason: "no_report", router: null }, {}, "Not checked. There is no router report for this rule."],
+  ] satisfies [Partial<RouterEvidence>, Partial<Mitigation>, string][])("says what a router reports: %j %j", (evidence, change, expected) => {
+    const [line] = routers([evidence], change)
+    expect(line).toBe(expected)
+    expect(line).not.toMatch(/appl|working|block/i)
+  })
+
+  it("has one line per router", () => {
+    expect(routers([{}, { state: "not_checked", reason: "no_report", router: null }])).toEqual([
+      "edge-1 reports a matching ruleDoes not prove that traffic is dropped.",
+      "Not checked on the edge. It has no report.",
+    ])
+  })
+
+  it("claims nothing for a rule on its way out, without an export or on a stale page", () => {
+    const pending = { requested_at: at(-9) } as Mitigation["withdrawal_pending"]
+    expect(routers([{}], { withdrawal_pending: pending })).toEqual(["Not checked. This rule is being removed."])
+    expect(routers([])).toEqual(["Not checked. No current export to a router is known."])
+    expect(routers([{}], { status: "withdrawn" })).toEqual(["Not checked. This rule is not active."])
+    expect(routers([{}], { origin_mode: "dry-run" })).toEqual(["Nothing was sent; this is a dry run"])
+  })
+
+  it("is as old as the exports that it rests on", () => {
+    const earlier = ["Read earlier; unknown now"]
+    const unreported: Partial<RouterEvidence> = { state: "not_checked", reason: "no_report", router: null }
+    const pending = { requested_at: at(-9) } as Mitigation["withdrawal_pending"]
+    const base = context()
+    const stale = context([inSpeaker], "stale")
+    const silent = { ...base, speakerEvidence: { ...base.speakerEvidence, speaker: { state: "error" as const }, lastReadAt: at(-40) }, health: { ...healthWith({ historical: false }), gobgp: { status: "error" } } as HealthResponse }
+    const restarted = { ...base, health: healthWith({ historical: true }) }
+
+    for (const given of [silent, restarted, stale]) {
+      expect(values({ ...rule, export_evidence: exported, router_evidence: [seen] }, given)).toMatchObject({ "Exported to peers": earlier[0], "Reported by routers": earlier[0] })
+      expect(routers([unreported], { export_evidence: exported }, given)).toEqual(earlier)
+    }
+
+    expect(routers([{}], { export_evidence: { ...exported, historical: true } })).toEqual(earlier)
+    expect(routers([{}], { export_evidence: { ...exported, status: "error" } })).toEqual(earlier)
+    expect(routers([], {}, stale)).toEqual(earlier)
+    expect(routers([], { withdrawal_pending: pending }, stale)).toEqual(earlier)
+    // Nothing was read before, so nothing is from earlier.
+    expect(routers([], {}, silent)).toEqual(["Not checked. No current export to a router is known."])
+    expect(routers([{}], { export_evidence: exported }, { ...base, health: healthWith({ historical: false }) })).toEqual(["edge-1 reports a matching ruleDoes not prove that traffic is dropped."])
   })
 })
 

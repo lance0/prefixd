@@ -1,5 +1,5 @@
 //! `--watch`: read every router again and again, and keep one report file for
-//! each. The files are the only output. Nothing shows them yet (ADR 043).
+//! each. The files are the only output; the controller loads them (ADR 043).
 use std::{
     fs,
     io::{self, Write},

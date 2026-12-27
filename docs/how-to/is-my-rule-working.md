@@ -1,8 +1,9 @@
 # Is my rule working?
 
-prefixd shows what it sent to the speaker. It does not show whether the router
-installed the rule or whether the attack still reaches the customer. Check
-those two things separately, in steps 1 and 2, then read the table.
+prefixd shows what it sent to the speaker. It does not show whether the attack still
+reaches the customer. For Junos routers it can show whether the router
+[reports a matching rule](juniper.md#show-the-router-reports-on-the-rule-page).
+Check the traffic and the router separately, in steps 1 and 2, then read the table.
 
 ## What the results mean
 
@@ -44,6 +45,11 @@ Ignore blackhole rows: they do not use the FlowSpec filter or its counters (see
 [Optional: blackholes](juniper.md#optional-blackholes)). Ignore dry-run rows
 marked `active+`: nothing was sent. A row marked `active*` is active intent, not
 a router confirmation. A row here does not prove the router installed the rule.
+
+With the optional router reader, the rule page has a line **Reported by routers**. "A
+matching rule" there means the same as "Rule present" in the table above.
+"Not seen in the latest read" is one read only: check the router itself. "Unknown"
+and "Not checked" are "Cannot read".
 
 ### Junos
 

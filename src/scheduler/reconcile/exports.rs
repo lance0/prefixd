@@ -269,6 +269,7 @@ impl Pass<'_> {
                 Err(failed) => failed,
             };
             let mut evidence = BlackholeExportEvidence::from_read(read, self.sessions, self.at);
+            evidence.note_exports(self.sessions, std::time::Instant::now());
             if evidence.error.is_some() {
                 snapshot.errors += 1;
                 // The diagnostic log counts retained reasons as well as errors.

@@ -14,6 +14,8 @@ const CURRENT_ROUTER: &str = include_str!("../../../../../../docker-compose.rout
 const CURRENT_HTTPS: &str = include_str!("../../../../../../docker-compose.https.yml");
 const CURRENT_LAB: &str = include_str!("../../../../../../docker-compose.lab.yml");
 const CURRENT_FASTNETMON: &str = include_str!("../../../../../../docker-compose.fastnetmon.yml");
+const CURRENT_ROUTER_CHECK: &str =
+    include_str!("../../../../../../docker-compose.router-check.yml");
 // sha256sum of the unmodified files in the two published source tags.
 // v0.31.0 and v0.31.1 shipped the same template. v0.30.0 had none.
 const POSTGRES_031: &str = "e53c5e5a2f7b5a6b71d82e210803c567d0b8c8b27deb9161b1d2027238dcbe9e";
@@ -27,6 +29,7 @@ const ROUTER: &str = "docker-compose.router.yml";
 const HTTPS: &str = "docker-compose.https.yml";
 const LAB: &str = "docker-compose.lab.yml";
 const FASTNETMON: &str = "docker-compose.fastnetmon.yml";
+const ROUTER_CHECK: &str = "docker-compose.router-check.yml";
 
 const GOBGP: &str = "GoBGP installs cannot be upgraded with this command yet; follow the Compose upgrade guide instead.";
 const SHELL_OVERRIDE: &str = "Shell environment variables override Compose or Docker settings; unset them and run the command again.";
@@ -293,6 +296,7 @@ fn known_overlay_file(name: &str, bytes: &[u8]) -> bool {
         HTTPS => CURRENT_HTTPS,
         LAB => CURRENT_LAB,
         FASTNETMON => CURRENT_FASTNETMON,
+        ROUTER_CHECK => CURRENT_ROUTER_CHECK,
         _ => return false,
     };
     known_applications(bytes, template)
@@ -340,6 +344,19 @@ fn controller_mounts_ok(controller: &Value, overlays: &[&str]) -> bool {
     let Some(entries) = controller["volumes"].as_array() else {
         return false;
     };
+    // Router reports are the one volume that the controller must not write to.
+    let (reports, entries): (Vec<_>, Vec<_>) =
+        (entries.iter().cloned()).partition(|entry| entry["target"] == "/run/prefixd-router");
+    if reports.len() != usize::from(overlays.contains(&ROUTER_CHECK))
+        || (reports.iter()).any(|entry| {
+            entry["type"] != "volume"
+                || entry["source"] != "router-reports"
+                || entry["read_only"] != true
+        })
+    {
+        return false;
+    }
+    let entries = &entries[..];
     let inventory = overlays.contains(&INVENTORY);
     let config = if overlays.contains(&FASTNETMON) {
         "lab/compose/prefixd-dry-run.yaml"
@@ -538,7 +555,13 @@ fn examine_running(config: &Value, data: &[u8], preview: bool) -> Examined {
         if preview
             && matches!(
                 service.as_str(),
-                "nginx" | "prometheus" | "grafana" | "frr" | "fastnetmon" | "fastnetmon-heartbeat"
+                "nginx"
+                    | "prometheus"
+                    | "grafana"
+                    | "frr"
+                    | "fastnetmon"
+                    | "fastnetmon-heartbeat"
+                    | "router-check"
             )
         {
             examined.ignored += 1;
@@ -1122,6 +1145,10 @@ mod tests {
         assert!(known_postgres_file(CURRENT_POSTGRES.as_bytes()));
         assert!(known_overlay_file(INVENTORY, CURRENT_INVENTORY.as_bytes()));
         assert!(known_overlay_file(LAB, CURRENT_LAB.as_bytes()));
+        assert!(known_overlay_file(
+            ROUTER_CHECK,
+            CURRENT_ROUTER_CHECK.as_bytes()
+        ));
         assert!(!known_overlay_file(INVENTORY, CURRENT_LAB.as_bytes()));
         assert!(!known_overlay_file(
             ROUTER,
@@ -1243,6 +1270,27 @@ mod tests {
         let mut plan = Plan::default();
         review_layout(&inventory, &project(), "0.31.1", &mut plan);
         assert!(plan.refusals.contains(&CONTROLLER_MOUNTS));
+
+        for (source, read_only, overlays, accepted) in [
+            ("router-reports", true, vec![ROUTER_CHECK], true),
+            ("router-reports", false, vec![ROUTER_CHECK], false),
+            ("other", true, vec![ROUTER_CHECK], false),
+            ("router-reports", true, vec![], false),
+        ] {
+            let mut reader = preview_config();
+            let volumes = &mut reader["services"]["prefixd-rustbgpd"]["volumes"];
+            volumes.as_array_mut().unwrap().push(serde_json::json!({
+                "type": "volume", "source": source, "target": "/run/prefixd-router",
+                "read_only": read_only, "volume": {"nocopy": true}
+            }));
+            let mut plan = Plan::default();
+            let project = Project {
+                profile: "rustbgpd",
+                overlays,
+            };
+            review_layout(&reader, &project, "0.31.1", &mut plan);
+            assert_eq!(plan.refusals.is_empty(), accepted, "{:?}", plan.refusals);
+        }
 
         let mut lab = preview_config();
         lab["services"].as_object_mut().unwrap().insert(

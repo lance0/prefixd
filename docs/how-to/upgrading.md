@@ -91,9 +91,10 @@ with the copy. Fix the new version and resume forward, or follow the
 [one-way restore drill](#one-way-restore-drill) with the printed backup.
 After success, check the dashboard and reconciliation before removing the
 named old copy. A later `docker compose up -d` with a new Compose file can
-restart the speaker. Schedule that change for a quiet window. If you use the
-optional `router-check` reader, the upgrade leaves its container alone.
-After success, update just the reader with `docker compose up -d --no-deps router-check`.
+restart the speaker. Schedule that change for a quiet window. A running
+`router-check` container keeps its old image until `docker compose up -d`
+recreates it. To update just the reader after a successful upgrade, run
+`docker compose up -d --no-deps router-check`.
 
 ## Router session alerts and migration 047
 

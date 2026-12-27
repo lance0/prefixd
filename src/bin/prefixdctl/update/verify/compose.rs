@@ -17,6 +17,7 @@ const SHIPPED_OVERLAYS: &[&str] = &[
     "docker-compose.https.yml",
     "docker-compose.lab.yml",
     "docker-compose.fastnetmon.yml",
+    "docker-compose.router-check.yml",
 ];
 const LAYOUT: &str = "drift: unsupported Compose layout or override";
 const PROFILE: &str = "drift: expected exactly one rustbgpd or gobgp profile in .env";

@@ -144,6 +144,8 @@ pub struct AppState {
     pub export_evidence: crate::domain::ExportEvidenceStore,
     /// FlowSpec uses the same epoch-fenced snapshot contract as blackholes.
     pub flowspec_export_evidence: crate::domain::ExportEvidenceStore,
+    /// The latest reports of the router reader. Only the rule page looks at them.
+    pub(crate) router_reports: std::sync::RwLock<crate::domain::router_report::RouterReports>,
     pub(crate) observations: crate::scheduler::operations::Observations,
     pub scrubber: crate::scrubber::ScrubberController,
     /// Set only when directory sign-in is configured.
@@ -418,6 +420,7 @@ impl AppState {
             lease: None,
             export_evidence: Default::default(),
             flowspec_export_evidence: Default::default(),
+            router_reports: Default::default(),
             observations: Default::default(),
             scrubber,
             issuer,
@@ -615,6 +618,20 @@ impl AppState {
 
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// What the loaded router reports say about a rule at these peers. Reads no file.
+    pub(crate) fn router_evidence(
+        &self,
+        rule: &crate::domain::Mitigation,
+        peers: &[crate::domain::ExportedPeer],
+    ) -> Vec<crate::domain::router_report::RouterEvidence> {
+        let (wall, mono) = (self.clock.now(), Instant::now());
+        let reports = self.router_reports.read();
+        let reports = reports.unwrap_or_else(std::sync::PoisonError::into_inner);
+        (peers.iter())
+            .map(|peer| reports.evidence(rule, peer, wall, mono))
+            .collect()
     }
 
     pub fn is_dry_run(&self) -> bool {

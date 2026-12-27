@@ -135,6 +135,7 @@ mod tests {
             blackhole: None,
             upstreams: Vec::new(),
             export_evidence: None,
+            router_evidence: None,
         }
     }
 

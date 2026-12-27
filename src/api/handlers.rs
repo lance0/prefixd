@@ -543,6 +543,12 @@ pub struct MitigationResponse {
     /// enforces it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub export_evidence: Option<crate::domain::BlackholeExportEvidence>,
+    /// Detail endpoint only, on the same mitigations. What the latest router reports
+    /// say, one entry per peer that the rule is exported to. A matching entry on a
+    /// router does not prove that it drops traffic. Empty while a withdrawal is pending,
+    /// in dry run, on a standby and without a current export read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub router_evidence: Option<Vec<crate::domain::router_report::RouterEvidence>>,
 }
 
 /// The detector unban held inside the ban's hold (ADR 036). The operation ID
@@ -825,6 +831,7 @@ impl MitigationResponse {
                 })
                 .collect(),
             export_evidence: None,
+            router_evidence: None,
         }
     }
 }
@@ -5415,14 +5422,24 @@ pub async fn get_mitigation(
                 &state.flowspec_export_evidence,
             )
         };
-        response.export_evidence = Some(match observer {
+        let evidence = match observer {
             None => BlackholeExportEvidence::unobserved(ExportObservation::Unsupported),
             Some(_) => state.fence.with_observation_epoch(|epoch| {
                 store.get(id, epoch).unwrap_or_else(|| {
                     BlackholeExportEvidence::unobserved(ExportObservation::NotObserved)
                 })
             }),
+        };
+        let current = evidence.status == ExportObservation::Observed
+            && !evidence.historical
+            && withdrawal_pending.is_none()
+            && !state.is_dry_run();
+        response.router_evidence = Some(if current {
+            state.router_evidence(&mitigation, &evidence.exported)
+        } else {
+            vec![]
         });
+        response.export_evidence = Some(evidence);
     }
 
     if let Some(view) = response.policy_decision.as_deref_mut() {
@@ -8899,6 +8916,211 @@ mod tests {
             let unsupported = crate::api::create_test_router(unsupported_state);
             let (_, detail) = get(&unsupported, &path).await;
             assert_eq!(detail["export_evidence"]["status"], "unsupported");
+        }
+
+        #[tokio::test]
+        async fn router_reports_are_compared_with_the_exported_rule() {
+            use crate::bgp::{MockAnnouncer, PeerStatus, SessionState};
+            let _metrics = METRICS_TEST_LOCK.lock().await;
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(MockAnnouncer::with_peers(vec![PeerStatus {
+                name: "edge".into(),
+                address: "192.0.2.10".into(),
+                state: SessionState::Established,
+                session_age_seconds: Some(3600.0),
+                ..PeerStatus::default()
+            }]));
+            let state = state(
+                OperationMode::Enforced,
+                repo.clone(),
+                speaker.clone(),
+                AuthMode::None,
+            );
+            let reconciler = crate::scheduler::ReconciliationLoop::new(
+                repo.clone(),
+                speaker.clone(),
+                30,
+                false,
+                crate::fence::fixture::fence(),
+            )
+            .with_app_state(state.clone());
+            let app = crate::api::create_test_router(state.clone());
+            let folder = tempfile::tempdir().unwrap();
+            let load = || crate::scheduler::router_reports::load(&state, folder.path());
+            load();
+            let (status, created) = send(&app, "/v1/mitigations", None,
+                json!({"reason": "test router report", "victim_ip": "203.0.113.10", "protocol": "udp", "dst_ports": [53], "action": "discard", "ttl_seconds": 600})).await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            assert!(created.get("router_evidence").is_none(), "detail only");
+            let path = format!(
+                "/v1/mitigations/{}",
+                created["mitigation_id"].as_str().unwrap()
+            );
+            let (_, detail) = get(&app, &path).await;
+            assert_eq!(detail["router_evidence"], json!([]), "not exported yet");
+
+            reconciler.reconcile().await.unwrap();
+            let nothing = json!({"peer_address": "192.0.2.10", "state": "not_checked",
+                "reason": "no_report", "router": null, "version": null,
+                "version_tested": null, "read_at": null});
+            let (_, detail) = get(&app, &path).await;
+            assert_eq!(detail["router_evidence"], json!([nothing]));
+
+            let mut report = json!({
+                "schema": "prefixd-router-report-v1", "router": "edge-1",
+                "local": "192.0.2.10", "peer": "192.0.2.1", "version": "25.2R1.8-EVO",
+                "started_at": null, "finished_at": null, "interval_seconds": 32,
+                "families": {"ipv6": {"rows": []}, "ipv4": {"rows": [{
+                    "dst": "203.0.113.10/32", "match": {"protocol": 17, "dst_ports": [53]},
+                    "rate": 0, "state": "installed"}]}},
+            });
+            let write = |report: &Value| {
+                std::fs::write(folder.path().join("edge-1.json"), report.to_string()).unwrap();
+                load();
+            };
+            // A read that begins and ends now. Both clocks are given, so it is later than
+            // the export however little time has passed.
+            let read_now = |report: &mut Value| {
+                let now = jiff::Timestamp::now();
+                report["started_at"] = json!(now);
+                report["finished_at"] = json!(now);
+                let content = Some(report.to_string().into_bytes());
+                let files = Some(vec![("edge-1".to_owned(), content)]);
+                let mut reports = state.router_reports.write().unwrap();
+                *reports = reports.next(files, now, std::time::Instant::now());
+                drop(reports);
+                write(report);
+                now
+            };
+            let matching = |read_at| {
+                json!([{"peer_address": "192.0.2.10", "state": "matching",
+                "reason": null, "router": "edge-1", "version": "25.2R1.8-EVO",
+                "version_tested": false, "read_at": read_at}])
+            };
+            let first = read_now(&mut report);
+            let (_, detail) = get(&app, &path).await;
+            assert_eq!(detail["router_evidence"], matching(first));
+            let (_, list) = get(&app, "/v1/mitigations").await;
+            assert!(list["mitigations"][0].get("router_evidence").is_none());
+
+            state.fence.set(false);
+            let (_, detail) = get(&app, &path).await;
+            assert_eq!(
+                detail["router_evidence"],
+                json!([]),
+                "a standby claims nothing"
+            );
+            state.fence.set(true);
+            reconciler.reconcile().await.unwrap();
+            let (_, detail) = get(&app, &path).await;
+            let waiting = &detail["router_evidence"][0];
+            assert_eq!(
+                waiting["reason"], "waiting_for_read",
+                "the export is seen anew"
+            );
+            assert_eq!(waiting["read_at"], json!(first));
+            // A report that arrives now, of a read from before the export.
+            report["interval_seconds"] = json!(33);
+            write(&report);
+            let (_, detail) = get(&app, &path).await;
+            assert_eq!(
+                detail["router_evidence"][0]["reason"], "waiting_for_read",
+                "{detail}"
+            );
+            let second = read_now(&mut report);
+            let (_, detail) = get(&app, &path).await;
+            assert_eq!(detail["router_evidence"], matching(second));
+
+            // A time that cannot be trusted is not shown, nor what came with it.
+            let undated = |reason| {
+                json!([{"peer_address": "192.0.2.10", "state": "unknown", "reason": reason,
+                    "router": "edge-1", "version": null, "version_tested": null, "read_at": null}])
+            };
+            *state.router_reports.write().unwrap() = Default::default();
+            load();
+            let (_, detail) = get(&app, &path).await;
+            assert_eq!(detail["router_evidence"], undated("waiting_for_read"));
+            report["finished_at"] = json!("2099-01-01T00:00:00Z");
+            write(&report);
+            let (_, detail) = get(&app, &path).await;
+            assert_eq!(detail["router_evidence"], undated("clock"));
+
+            let id = created["mitigation_id"].as_str().unwrap();
+            let row = repo.get_mitigation(id.parse().unwrap()).await.unwrap();
+            crate::domain::request_withdrawal(
+                repo.as_ref(),
+                &row.unwrap(),
+                false,
+                "operator",
+                "alice",
+                "attack over".into(),
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+            let (_, detail) = get(&app, &path).await;
+            assert!(!detail["withdrawal_pending"].is_null(), "{detail}");
+            assert_eq!(detail["router_evidence"], json!([]));
+        }
+
+        /// Withdrawal, a ban and a whole pass finish while the reports cannot be reached.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn no_change_of_a_rule_waits_for_the_router_reports() {
+            let _metrics = METRICS_TEST_LOCK.lock().await;
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(crate::bgp::MockAnnouncer::new());
+            let state = state(
+                OperationMode::Enforced,
+                repo.clone(),
+                speaker.clone(),
+                AuthMode::None,
+            );
+            let (held, wait) = std::sync::mpsc::channel::<()>();
+            let (ready, is_held) = tokio::sync::oneshot::channel();
+            let holder = std::thread::spawn({
+                let state = state.clone();
+                move || {
+                    let _guard = state.router_reports.write().unwrap();
+                    ready.send(()).unwrap();
+                    let _ = wait.recv();
+                }
+            });
+            is_held.await.unwrap();
+            let work = tokio::spawn(async move {
+                let reconciler = crate::scheduler::ReconciliationLoop::new(
+                    repo.clone(),
+                    speaker,
+                    30,
+                    false,
+                    crate::fence::fixture::fence(),
+                )
+                .with_app_state(state.clone());
+                let app = crate::api::create_test_router(state.clone());
+                let (status, created) = send(&app, "/v1/mitigations", None,
+                    json!({"reason": "test", "victim_ip": "203.0.113.10", "protocol": "udp", "dst_ports": [53], "action": "discard", "ttl_seconds": 600})).await;
+                assert_eq!(status, StatusCode::CREATED, "{created}");
+                reconciler.reconcile().await.unwrap();
+                let path = format!(
+                    "/v1/mitigations/{}/withdraw",
+                    created["mitigation_id"].as_str().unwrap()
+                );
+                let (status, answer) = send(
+                    &app,
+                    &path,
+                    None,
+                    json!({"operator_id": "alice", "reason": "test"}),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                reconciler.reconcile().await.unwrap();
+            });
+            let result = tokio::time::timeout(std::time::Duration::from_secs(20), work).await;
+            drop(held);
+            holder.join().unwrap();
+            result
+                .expect("something waited for the router reports")
+                .unwrap();
         }
 
         // Equal warning reasons must not make a retained row look fresh.

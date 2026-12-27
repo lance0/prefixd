@@ -5,15 +5,19 @@ use std::{
     collections::HashMap,
     fmt,
     net::IpAddr,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use ipnet::IpNet;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
-use super::{ActionType, FlowSpecAction, MatchCriteria};
+use super::{ActionType, ExportedPeer, FlowSpecAction, MatchCriteria, Mitigation};
 
 /// Largest report the reader writes and the controller reads.
 pub const MAX_REPORT_BYTES: usize = 1024 * 1024;
@@ -24,12 +28,15 @@ const MAX_INTERVAL: u32 = 140;
 const MAX_FAILED_INTERVAL: u32 = 330;
 /// A rule can take some seconds to appear, so a read that begins sooner does not
 /// show that it is absent.
-const SETTLE: SignedDuration = SignedDuration::from_secs(15);
+const SETTLE: Duration = Duration::from_secs(15);
 /// Junos versions whose answers were compared with received packets.
 const TESTED_VERSIONS: [&str; 1] = ["25.4R1.12"];
 
 /// The clocks may move apart by this much before a report counts as undated.
 const CLOCKS_AGREE: SignedDuration = SignedDuration::from_secs(2);
+/// Far longer than one read and the pass after it. A clock set back by more than those
+/// makes a read from before end before it began, or end in the future.
+const LONGEST_HOLD: Duration = Duration::from_secs(600);
 /// Every rate whose answers were captured: bytes per second, programming text and
 /// filter limit. Not a general Junos rounding rule.
 pub const RATES: [(u64, &str, Option<&str>); 4] = [
@@ -314,22 +321,33 @@ struct Held {
 }
 
 impl Held {
-    /// The wall clock was set since the report was first seen. It then says nothing
-    /// about what came first, the read, the rule or the session. Setting it right
-    /// again does not cure that: a rule created in between would look older than the
-    /// read.
-    fn clock_was_set(&self, wall: Timestamp, mono: Instant) -> bool {
+    /// The standing now. When the wall clock was set since the report was first seen,
+    /// it says nothing about what came first, the read, the rule or the session.
+    /// Setting it right again does not cure that.
+    fn standing(&self, wall: Timestamp, mono: Instant) -> Standing {
         let by_mono = SignedDuration::try_from(mono.saturating_duration_since(self.first_seen));
         let by_wall = wall.duration_since(self.first_seen_at);
         let is_set = by_mono.is_ok_and(|by_mono| (by_wall - by_mono).abs() > CLOCKS_AGREE);
-        self.clock_was_set.fetch_or(is_set, Ordering::Relaxed) || is_set
+        let was_set = self.clock_was_set.fetch_or(is_set, Ordering::Relaxed);
+        match self.standing {
+            Standing::Usable if is_set || was_set => Standing::Clock,
+            standing => standing,
+        }
+    }
+
+    /// When the read began, by the clock that nobody sets. It began before the
+    /// report was seen, by as much as the wall clock says.
+    fn read_began(&self) -> Option<Instant> {
+        let before = self.first_seen_at.duration_since(self.report.started_at);
+        self.first_seen.checked_sub(before.try_into().ok()?)
     }
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Standing {
     Usable,
-    /// Already there at the first load. When it was written is not known.
+    /// Already there at the first load, or new after a pass that could not read it
+    /// or list the folder. When it was written is not known.
     FromBefore,
     /// Its times were in the future when first seen. Waiting does not cure that.
     Clock,
@@ -338,8 +356,19 @@ enum Standing {
 /// The latest report of each router. Whoever reads the files passes both clocks.
 #[derive(Default)]
 pub struct RouterReports {
-    held: HashMap<String, Held>,
+    held: HashMap<String, Arc<Held>>,
+    /// The files that could not be used in this pass, with the report from before. It
+    /// answers nothing, but what is known about it counts when the same file is back.
+    unread: HashMap<String, Option<Arc<Held>>>,
+    /// At least one file could not be used, so a router may be missing here.
+    unusable: bool,
+    /// The folder could be listed in this pass.
     loaded: bool,
+    /// Both clocks in this pass.
+    clocks: Option<(Timestamp, Instant)>,
+    /// Set after the wall clock went back: a read from before then can seem to begin
+    /// later than it did, by as much, but not later than this.
+    dated_from: Option<Instant>,
 }
 
 /// One enforced rule and one peer whose export of it is committed. A standby, a
@@ -352,36 +381,37 @@ pub struct ExportedRule<'a> {
     /// Never `updated_at`: every repeated ban and extension moves that. A new
     /// rate or action is a new row.
     pub created_at: Timestamp,
-    /// When this controller first saw the rule committed to this peer.
-    pub first_exported_at: Option<Timestamp>,
+    /// When this controller first saw the rule committed to this peer. This and the
+    /// session are by a clock that nobody sets.
+    pub first_exported: Instant,
     pub peer: IpAddr,
-    /// At the time of the question, by a clock that nobody sets.
-    pub session_age_seconds: Option<f64>,
+    pub session_started: Option<Instant>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouterVerdict {
     /// The router reports a matching entry. That does not prove dropped traffic.
-    Matching {
-        router: RouterName,
-        version: JunosVersion,
-    },
-    Adding(RouterName),
-    Refused(RouterName),
+    Matching,
+    Adding,
+    Refused,
     /// Absent from one complete read.
-    NotSeen(RouterName),
+    NotSeen,
     Unknown(UnknownReason),
     NotChecked(NotCheckedReason),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NotCheckedReason {
     NoReport,
     RuleKind,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum UnknownReason {
+    /// A report file could not be used, and it may be the one of this peer.
+    UnusableReport,
     TwoReports,
     /// No read counts for this rule yet.
     WaitingForRead,
@@ -389,155 +419,276 @@ pub enum UnknownReason {
     Clock,
     Expired,
     SessionAge,
-    Read(ReadError),
     /// An entry that could be this rule, or overlap it, could not be judged.
     UnreadEntry,
-    Entry(UnclearReason),
     OtherRate,
+    #[serde(untagged)]
+    Read(ReadError),
+    #[serde(untagged)]
+    Entry(UnclearReason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RouterState {
+    Matching,
+    Adding,
+    Refused,
+    NotSeen,
+    Unknown,
+    NotChecked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum RouterReason {
+    Unknown(UnknownReason),
+    NotChecked(NotCheckedReason),
+}
+
+/// What the latest report of one router says about a rule. It is about a matching
+/// entry on the router, not about traffic.
+#[derive(Clone, Debug, PartialEq, Serialize, ToSchema)]
+pub struct RouterEvidence {
+    /// The peer that the rule is exported to.
+    #[schema(example = "192.0.2.10")]
+    pub peer_address: String,
+    pub state: RouterState,
+    /// Why the state is `unknown` or `not_checked`; `null` for the others.
+    #[schema(value_type = Option<String>, example = "expired")]
+    pub reason: Option<RouterReason>,
+    /// Name from the settings of the reader; `null` without one report for this peer.
+    #[schema(value_type = Option<String>, example = "edge-1")]
+    pub router: Option<RouterName>,
+    /// Junos version that the router reports.
+    #[schema(value_type = Option<String>, example = "25.4R1.12")]
+    pub version: Option<JunosVersion>,
+    /// Whether the answers of this version were compared with received packets.
+    pub version_tested: Option<bool>,
+    /// When the read ended; `null`, like the version, while the time of the report
+    /// cannot be trusted.
+    pub read_at: Option<Timestamp>,
 }
 
 impl RouterReports {
-    /// Replace the held reports by the files found in one pass, by router name.
-    /// A file that cannot be used is absent.
-    pub fn load(&mut self, files: Vec<(String, Vec<u8>)>, wall: Timestamp, mono: Instant) {
-        let mut next = HashMap::with_capacity(files.len());
-        for (name, bytes) in files {
-            if let Some(same) = self.held.remove(&name).filter(|old| old.bytes == bytes) {
-                same.clock_was_set(wall, mono);
-                next.insert(name, same);
-                continue;
-            }
-            let Ok(report) = RouterReport::parse(&bytes) else {
-                continue;
-            };
-            if report.router.0 != name {
-                continue;
-            }
-            let standing = if report.finished_at > wall {
-                Standing::Clock
-            } else if !self.loaded {
-                Standing::FromBefore
-            } else {
-                Standing::Usable
-            };
-            next.insert(
-                name,
-                Held {
-                    bytes,
-                    first_seen: mono,
-                    first_seen_at: wall,
-                    report,
-                    standing,
-                    clock_was_set: AtomicBool::new(false),
-                },
-            );
-        }
-        self.held = next;
-        self.loaded = true;
-    }
-
-    pub fn verdict(
+    /// The reports after one pass over the files, by router name. `None` is a file
+    /// that could not be read, or a folder that could not be listed.
+    pub fn next(
         &self,
-        rule: &ExportedRule<'_>,
+        files: Option<Vec<(String, Option<Vec<u8>>)>>,
         wall: Timestamp,
         mono: Instant,
-    ) -> RouterVerdict {
-        use RouterVerdict::{NotChecked, Unknown};
-        let Some((host, wanted, rate)) = expected(rule) else {
-            return NotChecked(NotCheckedReason::RuleKind);
-        };
-        let mut reports = self.held.values().filter(|h| h.report.local == rule.peer);
-        let Some(held) = reports.next() else {
-            return NotChecked(NotCheckedReason::NoReport);
-        };
-        if reports.next().is_some() {
-            return Unknown(UnknownReason::TwoReports);
+    ) -> Self {
+        let set_back = self.clocks.and_then(|(old_wall, old_mono)| {
+            let by_mono = SignedDuration::try_from(mono.saturating_duration_since(old_mono));
+            let by = by_mono.ok()? - wall.duration_since(old_wall);
+            (by > CLOCKS_AGREE).then(|| mono + by.unsigned_abs().min(LONGEST_HOLD))
+        });
+        let dated_from = self.dated_from.max(set_back);
+        let clocks = Some((wall, mono));
+        let mut before = self.unread.clone();
+        before.extend((self.held.iter()).map(|(name, old)| (name.clone(), Some(old.clone()))));
+        // Notes a clock that was set, also while a file cannot be read.
+        for old in before.values().flatten() {
+            old.standing(wall, mono);
         }
-        let report = &held.report;
-        match held.standing {
-            Standing::FromBefore => return Unknown(UnknownReason::WaitingForRead),
-            Standing::Usable if !held.clock_was_set(wall, mono) => {}
-            Standing::Usable | Standing::Clock => return Unknown(UnknownReason::Clock),
-        }
-        // The monotonic clock does not know how long the file lay unseen.
-        let seen_for = mono.saturating_duration_since(held.first_seen);
-        let since_read = wall.duration_since(report.finished_at);
-        let limit = 2 * i64::from(report.interval_seconds) + 30;
-        if since_read.is_negative()
-            || since_read > SignedDuration::from_secs(limit)
-            || seen_for > Duration::from_secs(limit.unsigned_abs())
-        {
-            return Unknown(UnknownReason::Expired);
-        }
-        let (families, version) = match (&report.error, &report.families, &report.version) {
-            (None, Some(families), Some(version)) => (families, version),
-            (error, ..) => return Unknown(UnknownReason::Read(error.unwrap_or(ReadError::Reply))),
-        };
-        let Some((session_age, session_start)) = (rule.session_age_seconds)
-            .and_then(|age| Duration::try_from_secs_f64(age).ok())
-            .and_then(|age| Some((age, wall.checked_sub(age).ok()?)))
-        else {
-            return Unknown(UnknownReason::SessionAge);
-        };
-        // The tests of `seen_for` also hold when the wall clock went back a little.
-        let rule_age = wall.duration_since(rule.created_at);
-        if report.started_at <= rule.created_at
-            || report.started_at <= session_start
-            || seen_for >= session_age
-            || Duration::try_from(rule_age).is_ok_and(|age| seen_for >= age)
-            || rule_age.is_negative()
-        {
-            return Unknown(UnknownReason::WaitingForRead);
-        }
-        let family = if host.is_ipv4() {
-            &families.ipv4
-        } else {
-            &families.ipv6
-        };
-        let rows = match family {
-            ReportFamily::Rows(rows) => rows,
-            ReportFamily::Error(error) => return Unknown(UnknownReason::Read(*error)),
-        };
-        let own = |row: &&ReportRow| {
-            row.dst == IpNet::from(host) && row.matches.as_ref() == Some(&wanted)
-        };
-        // An entry that cannot be judged can be about the packets of this rule.
-        let hides = |row: &ReportRow| {
-            row.dst.contains(&host)
-                && (row.matches.as_ref())
-                    .is_none_or(|m| row.state == RowState::Unclear && m.overlaps(&wanted))
-        };
-        if rows.iter().any(|row| !own(&row) && hides(row)) {
-            return Unknown(UnknownReason::UnreadEntry);
-        }
-        let mut same = rows.iter().filter(own);
-        let Some(row) = same.next() else {
-            let ready = rule
-                .first_exported_at
-                .map(|at| at.max(rule.created_at).max(session_start))
-                .and_then(|at| at.checked_add(SETTLE).ok());
-            return match ready {
-                Some(ready) if report.started_at >= ready => {
-                    RouterVerdict::NotSeen(report.router.clone())
-                }
-                _ => Unknown(UnknownReason::WaitingForRead),
+        let Some(files) = files else {
+            return Self {
+                held: HashMap::new(),
+                unread: before,
+                unusable: true,
+                loaded: false,
+                clocks,
+                dated_from,
             };
         };
-        if same.next().is_some() {
-            return Unknown(UnknownReason::Entry(UnclearReason::SecondPath));
+        let mut unread = HashMap::new();
+        let mut held = HashMap::with_capacity(files.len());
+        for (name, bytes) in files {
+            let old = before.remove(&name).flatten();
+            if let Some(same) = old
+                .as_ref()
+                .filter(|old| Some(&old.bytes) == bytes.as_ref())
+            {
+                held.insert(name, same.clone());
+                continue;
+            }
+            let report = (bytes.as_deref()).and_then(|bytes| RouterReport::parse(bytes).ok());
+            let (Some(bytes), Some(report)) = (bytes, report.filter(|r| r.router.0 == name)) else {
+                unread.insert(name, old);
+                continue;
+            };
+            let mut new = Held {
+                bytes,
+                first_seen: mono,
+                first_seen_at: wall,
+                report,
+                standing: Standing::Usable,
+                clock_was_set: AtomicBool::new(false),
+            };
+            if new.report.finished_at > wall
+                || dated_from.is_some_and(|from| new.read_began().is_none_or(|began| began <= from))
+            {
+                new.standing = Standing::Clock;
+            } else if !self.loaded || self.unread.contains_key(&name) {
+                new.standing = Standing::FromBefore;
+            }
+            held.insert(name, Arc::new(new));
         }
-        match row.state {
-            RowState::Unclear => Unknown(UnknownReason::Entry(
-                row.reason.unwrap_or(UnclearReason::Route),
-            )),
-            _ if row.rate != Some(rate) => Unknown(UnknownReason::OtherRate),
-            RowState::Adding => RouterVerdict::Adding(report.router.clone()),
-            RowState::Refused => RouterVerdict::Refused(report.router.clone()),
-            RowState::Installed => RouterVerdict::Matching {
-                router: report.router.clone(),
-                version: version.clone(),
-            },
+        Self {
+            held,
+            unusable: !unread.is_empty(),
+            unread,
+            loaded: true,
+            clocks,
+            dated_from,
         }
+    }
+
+    pub fn has_unusable_file(&self) -> bool {
+        self.unusable
+    }
+
+    /// The only report for this peer.
+    fn of_peer(&self, peer: IpAddr) -> Result<&Held, RouterVerdict> {
+        let mut reports = self.held.values().filter(|h| h.report.local == peer);
+        match (reports.next(), reports.next()) {
+            (Some(held), None) => Ok(held),
+            (Some(_), Some(_)) => Err(RouterVerdict::Unknown(UnknownReason::TwoReports)),
+            (None, _) if self.unusable => {
+                Err(RouterVerdict::Unknown(UnknownReason::UnusableReport))
+            }
+            (None, _) => Err(RouterVerdict::NotChecked(NotCheckedReason::NoReport)),
+        }
+    }
+
+    pub fn evidence(
+        &self,
+        rule: &Mitigation,
+        peer: &ExportedPeer,
+        wall: Timestamp,
+        mono: Instant,
+    ) -> RouterEvidence {
+        let exported = ExportedRule {
+            criteria: &rule.match_criteria,
+            action_type: rule.action_type,
+            rate_bps: rule.action_params.rate_bps,
+            created_at: rule.created_at,
+            first_exported: peer.first_seen,
+            peer: peer.address,
+            session_started: peer.session_started,
+        };
+        let held = self.of_peer(peer.address);
+        let (state, reason) = match verdict(held, &exported, wall, mono) {
+            RouterVerdict::Matching => (RouterState::Matching, None),
+            RouterVerdict::Adding => (RouterState::Adding, None),
+            RouterVerdict::Refused => (RouterState::Refused, None),
+            RouterVerdict::NotSeen => (RouterState::NotSeen, None),
+            RouterVerdict::Unknown(why) => (RouterState::Unknown, Some(RouterReason::Unknown(why))),
+            RouterVerdict::NotChecked(why) => {
+                (RouterState::NotChecked, Some(RouterReason::NotChecked(why)))
+            }
+        };
+        let held = held.ok();
+        let dated = (held.filter(|held| held.standing(wall, mono) == Standing::Usable))
+            .map(|held| &held.report);
+        let version = dated.and_then(|report| report.version.clone());
+        RouterEvidence {
+            peer_address: peer.address.to_string(),
+            state,
+            reason,
+            router: held.map(|held| held.report.router.clone()),
+            version_tested: version.as_ref().map(JunosVersion::is_tested),
+            version,
+            read_at: dated.map(|report| report.finished_at),
+        }
+    }
+}
+
+fn verdict(
+    held: Result<&Held, RouterVerdict>,
+    rule: &ExportedRule<'_>,
+    wall: Timestamp,
+    mono: Instant,
+) -> RouterVerdict {
+    use RouterVerdict::{NotChecked, Unknown};
+    let Some((host, wanted, rate)) = expected(rule) else {
+        return NotChecked(NotCheckedReason::RuleKind);
+    };
+    let held = match held {
+        Ok(held) => held,
+        Err(verdict) => return verdict,
+    };
+    let report = &held.report;
+    match held.standing(wall, mono) {
+        Standing::Usable => {}
+        Standing::FromBefore => return Unknown(UnknownReason::WaitingForRead),
+        Standing::Clock => return Unknown(UnknownReason::Clock),
+    }
+    // The monotonic clock does not know how long the file lay unseen.
+    let seen_for = mono.saturating_duration_since(held.first_seen);
+    let since_read = wall.duration_since(report.finished_at);
+    let limit = 2 * i64::from(report.interval_seconds) + 30;
+    if since_read.is_negative()
+        || since_read > SignedDuration::from_secs(limit)
+        || seen_for > Duration::from_secs(limit.unsigned_abs())
+    {
+        return Unknown(UnknownReason::Expired);
+    }
+    let families = match (&report.error, &report.families) {
+        (None, Some(families)) => families,
+        (error, _) => return Unknown(UnknownReason::Read(error.unwrap_or(ReadError::Reply))),
+    };
+    let Some(session_started) = rule.session_started.filter(|start| *start <= mono) else {
+        return Unknown(UnknownReason::SessionAge);
+    };
+    // An export is seen after the rule was created. So a read from before the rule
+    // does not count, however the wall clock was set in between.
+    let latest = rule.first_exported.max(session_started);
+    let Some(read_began) =
+        (held.read_began()).filter(|began| *began > latest && report.started_at > rule.created_at)
+    else {
+        return Unknown(UnknownReason::WaitingForRead);
+    };
+    let family = if host.is_ipv4() {
+        &families.ipv4
+    } else {
+        &families.ipv6
+    };
+    let rows = match family {
+        ReportFamily::Rows(rows) => rows,
+        ReportFamily::Error(error) => return Unknown(UnknownReason::Read(*error)),
+    };
+    let own =
+        |row: &&ReportRow| row.dst == IpNet::from(host) && row.matches.as_ref() == Some(&wanted);
+    // An entry that cannot be judged can be about the packets of this rule.
+    let hides = |row: &ReportRow| {
+        row.dst.contains(&host)
+            && (row.matches.as_ref())
+                .is_none_or(|m| row.state == RowState::Unclear && m.overlaps(&wanted))
+    };
+    if rows.iter().any(|row| !own(&row) && hides(row)) {
+        return Unknown(UnknownReason::UnreadEntry);
+    }
+    let mut same = rows.iter().filter(own);
+    let Some(row) = same.next() else {
+        return if read_began.saturating_duration_since(latest) >= SETTLE {
+            RouterVerdict::NotSeen
+        } else {
+            Unknown(UnknownReason::WaitingForRead)
+        };
+    };
+    if same.next().is_some() {
+        return Unknown(UnknownReason::Entry(UnclearReason::SecondPath));
+    }
+    match row.state {
+        RowState::Unclear => Unknown(UnknownReason::Entry(
+            row.reason.unwrap_or(UnclearReason::Route),
+        )),
+        _ if row.rate != Some(rate) => Unknown(UnknownReason::OtherRate),
+        RowState::Adding => RouterVerdict::Adding,
+        RowState::Refused => RouterVerdict::Refused,
+        RowState::Installed => RouterVerdict::Matching,
     }
 }
 

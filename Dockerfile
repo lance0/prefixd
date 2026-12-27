@@ -42,6 +42,7 @@ FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y \
     ca-certificates \
     libssl3 \
+    openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -49,6 +50,7 @@ WORKDIR /app
 # Copy binaries
 COPY --from=builder /app/target/release/prefixd /usr/local/bin/
 COPY --from=builder /app/target/release/prefixdctl /usr/local/bin/
+COPY --from=builder /app/target/release/prefixd-router-check /usr/local/bin/
 
 # Copy migrations (needed for postgres)
 COPY --from=builder /app/migrations ./migrations
@@ -56,6 +58,7 @@ COPY --from=builder /app/migrations ./migrations
 # Named volumes are initialized by a short-lived root service; the daemon is unprivileged.
 RUN groupadd --system --gid 999 prefixd \
     && useradd --system --uid 999 --gid 999 --home-dir /data --shell /usr/sbin/nologin prefixd \
+    && useradd --system --uid 998 --gid 999 --home-dir /nonexistent --shell /usr/sbin/nologin prefixd-router \
     && mkdir -p /data /etc/prefixd /run/rustbgpd \
     && chown 999:999 /data /etc/prefixd /run/rustbgpd
 
