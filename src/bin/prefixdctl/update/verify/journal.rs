@@ -173,11 +173,17 @@ fn render(text: &str, images: &[String; 2]) -> Result<String> {
             let value = rest.trim_start_matches([' ', '\t']);
             let end = if let Some(quote @ ('\'' | '"')) = value.chars().next() {
                 value[1..].find(quote).ok_or(CHANGED)? + 2
+            } else if value.starts_with('#') {
+                0
             } else {
                 value.find(char::is_whitespace).unwrap_or(value.len())
             };
             out.push_str(&line[..line.len() - value.len()]);
             out.push_str(&images[i]);
+            // Without a space Compose reads the comment as part of the value.
+            if value[end..].starts_with('#') {
+                out.push(' ');
+            }
             out.push_str(&value[end..]);
         } else {
             out.push_str(line);
@@ -287,6 +293,20 @@ mod tests {
         assert!(!serde_json::to_string(&pins).unwrap().contains("seeded"));
         assert!(pins.classify(&next.replace("seeded", "changed")).is_err());
         assert!(render(&format!("{text}PREFIXD_IMAGE=x"), &refs).is_err());
+    }
+
+    #[test]
+    fn a_comment_never_joins_the_image_reference() {
+        let refs = ["a@sha256:1".into(), "b@sha256:2".into()];
+        let back = ["c@sha256:3".into(), "d@sha256:4".into()];
+        let text = "PREFIXD_IMAGE=\"old\"# pin\nPREFIXD_DASHBOARD_IMAGE= # release default\n";
+        let next = render(text, &refs).unwrap();
+        assert_eq!(
+            next,
+            "PREFIXD_IMAGE=a@sha256:1 # pin\nPREFIXD_DASHBOARD_IMAGE= b@sha256:2 # release default\n"
+        );
+        // Going back must reach the same text that the old pins were hashed from.
+        assert_eq!(render(&next, &back).unwrap(), render(text, &back).unwrap());
     }
 
     #[cfg(unix)]
