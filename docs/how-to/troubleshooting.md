@@ -944,11 +944,18 @@ to reannounce eligible desired rules.
 
 ### Stop All New Mitigations
 
-Pause detector input. Before changing an enforced deployment to `mode: dry-run`,
-withdraw active intent, drain pending cleanup on the original speaker and verify
-its local state. Dry-run does not delete previously enforced rules or acknowledge
-their pending deletions. Follow the [mode-change guidance](upgrading.md#pending-withdrawals-and-rollback),
-then restart the selected controller after updating its main configuration.
+Pause automatic mitigations at this POP as an Admin in **Settings → System →
+Pause automation** or with `prefixdctl automation pause --reason "..."` (see
+[Automatic Mitigations Are Paused](#automatic-mitigations-are-paused) and
+[The way back](way-back.md)). That stops new detector rules and automatic TTL
+extensions without restarting or dropping active rules.
+
+Before changing an enforced deployment to `mode: dry-run`, withdraw active
+intent, drain pending cleanup on the original speaker and verify its local
+state. Dry-run does not delete previously enforced rules or acknowledge their
+pending deletions, and on rustbgpd leased rules lapse within one lease. Follow
+the [mode-change guidance](upgrading.md#pending-withdrawals-and-rollback), then
+restart the selected controller after updating its main configuration.
 
 ### Force Database Reconnection
 
@@ -967,7 +974,7 @@ docker compose --profile rustbgpd restart prefixd-rustbgpd
 4. **Audit log** - Complete history of all actions
 5. **GitHub Issues** - Report bugs with:
    - prefixd version
-   - GoBGP version
+   - Speaker backend and version (rustbgpd or GoBGP)
    - Router vendor/version
    - Relevant logs
    - Steps to reproduce
