@@ -296,3 +296,84 @@ row and couples both classes on one optimistic write guard.
   keys by `incident_id`. Generic webhooks and PagerDuty/Opsgenie details add
   `incident_kind`; chat keeps its format per class. Prometheus metrics and
   PromQL rules do not change.
+
+## Amendment 2026-12-26: Router session down without an active rule
+
+When a router loses its BGP session while no attack runs, only the dashboard
+and health detail show it, so operators learn of the outage during the next
+attack. Add `router_session_down` to the POP's `controller` operations
+incident. A session outage can prevent the next rule from reaching that router,
+but it is not evidence about installed rules. Do not gate on the active rule
+count, change `/v1/ready`, alter health/doctor checks, or trigger a routing
+action. No new configuration setting is added.
+
+### Peers, arming and persistence
+
+Evaluate each complete `PeerObserver::session_status` result already passed
+from reconciliation (`src/scheduler/reconcile.rs`) to `operations::speaker`,
+without polling health, reading metrics, or using the truncated health `down`
+list. Classify peers with `PeerStatus::{is_admin_disabled,is_up}` and
+`PeerAdminState::down_state_name`:
+on rustbgpd, max-prefix and crash latches count as down; on GoBGP, `pfx_ct`
+counts as down. Store `down_state` only for those latch/limit states and `NULL`
+for ordinary BGP FSM states (`active`, `connect`, `idle`, `opensent`,
+`openconfirm`), so state churn during an outage causes no database writes or
+WebSocket frames; live FSM state stays in `router_sessions`. An unrecognized
+admin state (`AdminStateUnknown`) gives no reliable up/down evidence.
+
+Arm a peer only after observing it enabled and Established. Neither speaker
+can distinguish a new misconfigured neighbor from an unused example by FSM
+alone; a never-up peer stays visible in health and doctor without paging. Do
+not special-case any IP address. Persist armed peers and confirmed outages in
+PostgreSQL keyed by `(pop, target_id, peer_address)` (migration 047), writing
+only when state changes so an unchanged pass writes nothing. A peer seen up
+before a controller restart or takeover still counts.
+
+### Timers, blind reads and fencing
+
+- Confirm each armed peer independently on successive fresh down observations
+  spanning at least `max(60 s, 2 × reconciliation_interval_seconds)`, using
+  monotonic sample times rather than five-second evaluator ticks over one
+  snapshot. A brief restart or flap does not open an incident; an up sample
+  resets onset.
+- A failed, partial, stale or unsupported read is neither down nor recovered:
+  reset unconfirmed onset, recovery and retirement holds while retaining armed
+  membership, confirmed outages and any open cause. `speaker_observation`
+  continues to report unreadable sessions under its existing rules. Planned
+  restarts have no exemption, and pausing automation is not a mute.
+- Clear each confirmed outage only after the same hold of fresh up samples; a
+  flap resets recovery, not the incident ID. A disabled peer or one absent from
+  complete successful inventories (including empty) for that hold retires
+  instead and forgets its armed state, so a re-added neighbor must establish
+  again.
+- Only the active fence epoch evaluates and writes; a standby sends nothing and
+  stale epochs are rejected. On takeover, adopt the open incident and persisted
+  peers and restart all holds from new samples. A peer row counts as confirmed
+  down only together with an open controller incident carrying
+  `router_session_down`; an orphaned `confirmed_down` row (for example after a
+  drained speaker target transfer away and back) is treated as armed and not
+  down and cleared on the next commit without resetting running holds on
+  periodic rereads. Commit peer state changes and
+  incident transitions in one transaction; after an uncertain write, reread
+  both before notifying.
+
+### Operator output
+
+Reuse `IncidentSignals`, `ClassSlot`, `decide_kind` and the existing operations
+alert and WebSocket path in `src/scheduler/operations.rs`. Migration 047
+extends both `operations_incidents` cause constraints to allow
+`router_session_down` in `controller`, adds an optional `detail` text column,
+and creates `router_session_peers`. One cause covers all confirmed peers. Show
+the count and up to 32 sorted peer addresses (with escaped descriptions when
+present) plus any latch state (`max_prefix_latched`, `session_crash_latched`,
+`pfx_ct`), omitting ordinary BGP FSM states (for example: `Router sessions at
+east: 2 down (192.0.2.1 (edge-1), 192.0.2.2: max_prefix_latched)`); update
+incident detail without paging on membership or latch changes. Only clearing the last confirmed peer removes `router_session_down`,
+sending `operations.degraded` if another controller cause remains and
+`operations.recovered` on resolution. Resolution text distinguishes peers that
+established again from disabled or removed peers (for example: `Router sessions
+at east: 2 established again; 1 disabled, 1 removed.`) and never calls a
+retired peer healthy or claims router enforcement. If `router_session_down`
+clears on a speaker target that tracks none of the earlier confirmed-down peers
+(for example after a target transfer), resolution text states that no down
+sessions are tracked on this speaker target and recovery is not confirmed.

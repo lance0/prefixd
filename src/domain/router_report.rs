@@ -5,7 +5,10 @@ use std::{
     collections::HashMap,
     fmt,
     net::IpAddr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -303,7 +306,6 @@ impl RouterReport {
 
 /// A report as the controller holds it. `bytes` tell a new report from one it
 /// already judged.
-#[derive(Clone)]
 struct Held {
     bytes: Vec<u8>,
     first_seen: Instant,
@@ -311,17 +313,21 @@ struct Held {
     first_seen_at: Timestamp,
     report: RouterReport,
     standing: Standing,
+    /// Once found, also after the clock was set right again.
+    clock_was_set: AtomicBool,
 }
 
 impl Held {
     /// The standing now. When the wall clock was set since the report was first seen,
     /// it says nothing about what came first, the read, the rule or the session.
+    /// Setting it right again does not cure that.
     fn standing(&self, wall: Timestamp, mono: Instant) -> Standing {
         let by_mono = SignedDuration::try_from(mono.saturating_duration_since(self.first_seen));
         let by_wall = wall.duration_since(self.first_seen_at);
-        let was_set = by_mono.is_ok_and(|by_mono| (by_wall - by_mono).abs() > CLOCKS_AGREE);
+        let is_set = by_mono.is_ok_and(|by_mono| (by_wall - by_mono).abs() > CLOCKS_AGREE);
+        let was_set = self.clock_was_set.fetch_or(is_set, Ordering::Relaxed);
         match self.standing {
-            Standing::Usable if was_set => Standing::Clock,
+            Standing::Usable if is_set || was_set => Standing::Clock,
             standing => standing,
         }
     }
@@ -339,9 +345,7 @@ enum Standing {
     Usable,
     /// Already there at the first load. When it was written is not known.
     FromBefore,
-    /// Its times were in the future when first seen, or a clock was set since.
-    /// Waiting does not cure that: a rule created in between would look older than
-    /// the read.
+    /// Its times were in the future when first seen. Waiting does not cure that.
     Clock,
 }
 
@@ -468,12 +472,8 @@ impl RouterReports {
             if let Some(same) =
                 (self.held.get(&name)).filter(|old| Some(&old.bytes) == bytes.as_ref())
             {
-                let mut same = same.clone();
-                let standing = same.standing(wall, mono);
-                if standing != same.standing {
-                    Arc::make_mut(&mut same).standing = standing;
-                }
-                held.insert(name, same);
+                same.standing(wall, mono);
+                held.insert(name, same.clone());
                 continue;
             }
             let report = (bytes.as_deref()).and_then(|bytes| RouterReport::parse(bytes).ok());
@@ -494,6 +494,7 @@ impl RouterReports {
                 first_seen_at: wall,
                 report,
                 standing,
+                clock_was_set: AtomicBool::new(false),
             };
             held.insert(name, Arc::new(new));
         }

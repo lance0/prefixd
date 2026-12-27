@@ -946,6 +946,26 @@ pub trait RepositoryTrait: Send + Sync {
     /// Open operations incidents for this POP (at most one per class), ordered
     /// `controller` then `detector`.
     async fn open_operations_incidents(&self, pop: &str) -> Result<Vec<OperationsIncident>>;
+    /// Open operations incidents and, when bound, the armed and confirmed-down
+    /// router peers for one POP and speaker target, read from one snapshot.
+    async fn operations_state(
+        &self,
+        pop: &str,
+        target_id: Option<Uuid>,
+    ) -> Result<(
+        Vec<OperationsIncident>,
+        Option<Vec<crate::domain::RouterSessionPeer>>,
+    )>;
+    /// Commit controller router-peer state changes and/or a controller incident
+    /// transition in one fenced transaction. On a stale or missing episode,
+    /// neither peers nor the incident are modified.
+    async fn commit_controller_operations(
+        &self,
+        pop: &str,
+        commit: &crate::domain::ControllerOperationsCommit<'_>,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+        stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<crate::domain::ControllerOperationsCommitResult>;
     /// Delete at most `limit` of this POP's resolved incidents older than `cutoff`.
     async fn delete_resolved_operations_incidents(
         &self,

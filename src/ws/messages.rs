@@ -26,6 +26,7 @@ pub enum OperationsIncidentCause {
     WithdrawalPending,
     SpeakerObservation,
     ReconciliationFailing,
+    RouterSessionDown,
     DetectorSilent,
     DetectorTrafficStale,
 }
@@ -40,6 +41,8 @@ pub struct OperationsIncidentEvent {
     pub status: String,
     #[schema(value_type = Vec<OperationsIncidentCause>)]
     pub causes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     pub opened_at: Timestamp,
     pub updated_at: Timestamp,
     pub resolved_at: Option<Timestamp>,
@@ -192,6 +195,7 @@ mod tests {
             kind: crate::domain::OperationsIncidentKind::Controller,
             status: "open".into(),
             causes: vec!["speaker_observation".into()],
+            detail: None,
             opened_at: Timestamp::now(),
             updated_at: Timestamp::now(),
             resolved_at: None,
@@ -299,6 +303,7 @@ mod tests {
                 "withdrawal_pending",
                 "speaker_observation",
                 "reconciliation_failing",
+                "router_session_down",
                 "detector_silent",
                 "detector_traffic_stale"
             ])
@@ -332,6 +337,7 @@ mod tests {
                 kind: crate::domain::OperationsIncidentKind::Controller,
                 status: "open".into(),
                 causes: vec!["speaker_observation".into()],
+                detail: None,
                 opened_at: now,
                 updated_at: now,
                 resolved_at: None,

@@ -83,7 +83,7 @@ There is no `profile`: every Junos version is read. The reader also refuses to
 start with two files for one `router` or one `local` address.
 
 The report folder must hold reports only. At the start the reader removes the
-ones an earlier reader left. It recognizes them by their content. With any other
+ones an earlier reader left. It recognizes them by their name and content. With any other
 file or a link in the folder it removes nothing and does not start. It writes
 `NAME.json` (mode 0640) after each read, and removes it on SIGTERM or SIGINT, or
 when a write fails.

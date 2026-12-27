@@ -125,6 +125,7 @@ function Health({ health }: { health: HealthResponse }) {
         <dl key={incident.incident_id} className="border-t px-4 py-2.5" aria-label={`Open ${incident.kind} incident`}>
           <Fact icon={Activity} label="Class">{operationsKindLabel(incident.kind)}</Fact>
           <Fact icon={Zap} label="Causes">{operationsCauseText(incident.causes)}</Fact>
+          {incident.detail ? <Fact icon={RadioTower} label="Detail">{incident.detail}</Fact> : null}
           <Fact icon={CalendarClock} label="Opened"><time dateTime={incident.opened_at}>{formatTime(incident.opened_at)}</time> <span className="text-muted-foreground">(<Ago at={incident.opened_at} />)</span></Fact>
           <Fact icon={CalendarClock} label="Last change"><time dateTime={incident.updated_at}>{formatTime(incident.updated_at)}</time> <span className="text-muted-foreground">(<Ago at={incident.updated_at} />)</span></Fact>
           <Fact icon={Hash} label="Incident"><Id name="the incident ID">{incident.incident_id}</Id></Fact>
