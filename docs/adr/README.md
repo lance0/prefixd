@@ -60,5 +60,6 @@ Format follows [Michael Nygard's template](https://cognitect.com/blog/2011/11/15
 | [050](050-outgoing-attacks.md) | Record which customer address sent an attack | Accepted | 2026-12-25 |
 | [051](051-guided-compose-upgrade.md) | Upgrade a Compose install with one command | Accepted | 2026-12-25 |
 | [052](052-built-in-retention.md) | Built-in retention for events and audit rows | Proposed (design only) | 2026-12-26 |
+| [053](053-alert-outbox.md) | Durable alert delivery in PostgreSQL | Proposed (design only) | 2026-12-26 |
 
 ADRs are numbered sequentially as written. Retroactive ADRs (009-013) were documented on 2026-02-18 but dated to when the decision was originally made.
