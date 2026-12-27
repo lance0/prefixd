@@ -55,7 +55,6 @@ fn pop_error(category: ExitCategory, cause: impl std::fmt::Display) -> CliError 
 }
 
 async fn fetch_controller_pop(client: &Client) -> Result<String, CliError> {
-    let redirects = client.redirect_count();
     let response = client
         .request(reqwest::Method::GET, "/v1/config/settings")
         .timeout(PAGE_TIMEOUT)
@@ -68,7 +67,7 @@ async fn fetch_controller_pop(client: &Client) -> Result<String, CliError> {
                     format!("timed out after {}s", PAGE_TIMEOUT.as_secs()),
                 )
             } else {
-                let failed = client.request_failed(err, redirects);
+                let failed = client.request_failed(err);
                 pop_error(failed.category, failed)
             }
         })?;
@@ -112,7 +111,6 @@ async fn fetch_all_active(client: &Client, pop: &str) -> Result<Vec<MitigationRe
             Some(token) => format!("{base}&cursor={}", urlencoding::encode(token)),
             None => base.clone(),
         };
-        let redirects = client.redirect_count();
         let response = client
             .request(reqwest::Method::GET, &path)
             .timeout(PAGE_TIMEOUT)
@@ -125,7 +123,7 @@ async fn fetch_all_active(client: &Client, pop: &str) -> Result<Vec<MitigationRe
                         format!("timed out after {}s", PAGE_TIMEOUT.as_secs()),
                     )
                 } else {
-                    let failed = client.request_failed(err, redirects);
+                    let failed = client.request_failed(err);
                     list_error(failed.category, failed)
                 }
             })?;

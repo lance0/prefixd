@@ -8,7 +8,7 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[path = "prefixdctl/automation.rs"]
 mod automation;
@@ -1786,10 +1786,9 @@ struct Client {
     /// only plain HTTP works.
     no_https: Option<String>,
     session_cookie: Option<String>,
-    /// Counts redirects followed by the normal client. A connect error after
-    /// one is not proof that nothing was sent: the first request reached a
-    /// server. Custom builders that refuse redirects leave this `None`.
-    redirects: Option<Arc<AtomicU64>>,
+    /// Set by the first redirect. A connect error is then no proof that nothing
+    /// was sent: a request reached a server before.
+    redirected: Arc<AtomicBool>,
 }
 
 impl Client {
@@ -1797,16 +1796,15 @@ impl Client {
     /// does not need one, so fall back to a client that trusts none. It still
     /// checks certificates, so every HTTPS request fails.
     fn new(base_url: String, token: Option<String>) -> Result<Self, String> {
-        let redirects = Arc::new(AtomicU64::new(0));
-        let counted = Arc::clone(&redirects);
+        let redirected = Arc::new(AtomicBool::new(false));
         let mut client = Self::with_builder(base_url, token, READ_TIMEOUT, || {
-            let counted = Arc::clone(&counted);
+            let redirected = Arc::clone(&redirected);
             reqwest::Client::builder().redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                counted.fetch_add(1, Ordering::Relaxed);
+                redirected.store(true, Ordering::Relaxed);
                 reqwest::redirect::Policy::default().redirect(attempt)
             }))
         })?;
-        client.redirects = Some(redirects);
+        client.redirected = redirected;
         Ok(client)
     }
 
@@ -1833,18 +1831,12 @@ impl Client {
             http,
             no_https,
             session_cookie: None,
-            redirects: None,
+            redirected: Arc::default(),
         })
     }
 
-    fn redirect_count(&self) -> u64 {
-        self.redirects
-            .as_ref()
-            .map_or(0, |count| count.load(Ordering::Relaxed))
-    }
-
     /// Not based on the URL: after a redirect, the error keeps the first one.
-    fn request_failed(&self, error: reqwest::Error, redirects_before: u64) -> CliError {
+    fn request_failed(&self, error: reqwest::Error) -> CliError {
         let tls_error = prefixd::auth::oidc::tls_error(&error).is_some();
         let message = match &self.no_https {
             Some(cause) if tls_error => format!(
@@ -1863,14 +1855,9 @@ impl Client {
         } else {
             ExitCategory::Connection
         };
-        // hyper-util reports Connect only for connector and pool-checkout
-        // failures, before try_send_request writes bytes; post-checkout send
-        // failures are SendRequest or Canceled. A reused connection is retried
-        // only when take_message returns the request unsent. A redirect is not
-        // covered by that signal: reqwest returns the second hop's inner error
-        // unchanged after the first request was already sent, so a redirect
-        // forbids calling this nothing-sent.
-        let not_sent = error.is_connect() && self.redirect_count() == redirects_before;
+        // A connect error means that no request bytes were written, unless an
+        // earlier request of a redirect was.
+        let not_sent = error.is_connect() && !self.redirected.load(Ordering::Relaxed);
         CliError {
             category,
             message,
@@ -1902,12 +1889,11 @@ impl Client {
     }
 
     async fn get<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, CliError> {
-        let redirects = self.redirect_count();
         let resp = self
             .request(reqwest::Method::GET, path)
             .send()
             .await
-            .map_err(|e| self.request_failed(e, redirects))?;
+            .map_err(|e| self.request_failed(e))?;
 
         if !resp.status().is_success() {
             return Err(response_error(resp, self.credential()).await);
@@ -1921,12 +1907,11 @@ impl Client {
         path: &str,
         body: &impl Serialize,
     ) -> Result<reqwest::Response, CliError> {
-        let redirects = self.redirect_count();
         self.request(reqwest::Method::POST, path)
             .json(body)
             .send()
             .await
-            .map_err(|e| self.request_failed(e, redirects))
+            .map_err(|e| self.request_failed(e))
     }
 
     async fn post<T: for<'de> Deserialize<'de>>(
@@ -1951,12 +1936,11 @@ impl Client {
         path: &str,
         body: &impl Serialize,
     ) -> Result<reqwest::Response, CliError> {
-        let redirects = self.redirect_count();
         self.change_request(reqwest::Method::POST, path)
             .json(body)
             .send()
             .await
-            .map_err(|e| self.request_failed(e, redirects))
+            .map_err(|e| self.request_failed(e))
     }
 
     async fn post_change<T: for<'de> Deserialize<'de>>(
@@ -1972,11 +1956,10 @@ impl Client {
     }
 
     async fn delete_change_response(&self, path: &str) -> Result<reqwest::Response, CliError> {
-        let redirects = self.redirect_count();
         self.change_request(reqwest::Method::DELETE, path)
             .send()
             .await
-            .map_err(|e| self.request_failed(e, redirects))
+            .map_err(|e| self.request_failed(e))
     }
 }
 

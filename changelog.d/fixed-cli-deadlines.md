@@ -1,2 +1,9 @@
 ### Fixed
-- `prefixdctl` now gives every request a deadline: 15 seconds for reads and 180 seconds for changes, so a silent controller or proxy no longer hangs it. Timed-out changes report an unknown outcome and the command to check, and bulk `mitigations withdraw` still prints its withdrawn, unknown and not sent counts.
+
+- **`prefixdctl` no longer hangs on a controller or proxy that does not answer.**
+  Reads stop after 15 seconds and changes after 180. A change that timed out
+  reports an unknown outcome with the command to check, and a bulk withdrawal
+  still prints its counts ([deadlines](../docs/reference/cli.md#request-deadlines)).
+- A `prefixdctl` change that cannot connect says `cannot reach the controller,
+  nothing was sent` instead of an unknown outcome. A bulk withdrawal counts those
+  rules as not sent.

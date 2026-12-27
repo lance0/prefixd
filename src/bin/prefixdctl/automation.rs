@@ -252,12 +252,11 @@ async fn get_json(
     action: &str,
     format: Option<OutputFormat>,
 ) -> Result<Value, CliError> {
-    let redirects = client.redirect_count();
     let response = client
         .request(reqwest::Method::GET, path)
         .send()
         .await
-        .map_err(|err| client.request_failed(err, redirects))?;
+        .map_err(|err| client.request_failed(err))?;
     let status = response.status();
     if !status.is_success() {
         let body = response.json::<Value>().await.unwrap_or_default();

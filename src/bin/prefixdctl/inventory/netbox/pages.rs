@@ -123,11 +123,10 @@ impl Reader<'_> {
             .client
             .request(Method::GET, request_path)
             .header(ACCEPT, "application/json");
-        let redirects = self.client.redirect_count();
         let mut response = request
             .send()
             .await
-            .map_err(|e| self.client.request_failed(e, redirects).to_string())?;
+            .map_err(|e| self.client.request_failed(e).to_string())?;
         let status = response.status();
         if status != StatusCode::OK {
             return Err(bad(endpoint, &format!("HTTP {}", status.as_u16())));
