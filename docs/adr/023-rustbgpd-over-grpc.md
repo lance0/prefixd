@@ -2,6 +2,10 @@
 
 ## Status
 
+**Amendment, 2026-12-26 (0.90.4).** Compose ships rustbgpd 0.90.4; the minimum
+stays 0.88.0, and 0.88.0, 0.90.3 and 0.90.4 are qualified. See
+[the amendment](#amendment-ship-rustbgpd-0904-keep-the-0880-minimum).
+
 **Amendment, 2026-12-26.** Compose ships rustbgpd 0.90.3; the minimum stays
 0.88.0, and 0.88.0 and 0.90.3 are qualified. See
 [the amendment](#amendment-ship-rustbgpd-0903-keep-the-0880-minimum).
@@ -415,3 +419,23 @@ restart. `rustbgpd.proto` differs from 0.90.1 only in comments. Compose, the CI
 labs and the second CI speaker lane move from 0.90.1 to 0.90.3, so 0.88.0 and
 0.90.3 are the qualified releases. prefixd still accepts 0.90.0, 0.90.1 and
 0.90.2.
+
+## Amendment: ship rustbgpd 0.90.4, keep the 0.88.0 minimum
+
+**Status:** Accepted 2026-12-26. It replaces the shipped release named in the
+0.90.3 amendment above; the rest of that decision stands, including the 0.88.0
+minimum and the vendored 0.88.0 proto.
+
+rustbgpd 0.90.4 fixes a case where a slow-reading client receiving its first
+table in pages could keep a withdrawn FlowSpec rule while other routes kept
+changing. Compose and the CI labs move from 0.90.3 to 0.90.4 (the last
+qualified entry), while CI runs three speaker lanes so 0.88.0, 0.90.3 and
+0.90.4 are all qualified releases. 0.90.3 stays qualified because `prefixdctl
+update apply` in 0.33.0 replaces only the controller and dashboard and leaves
+rustbgpd 0.90.3 running until the speaker is moved in a quiet window; most
+upgraded installs run the new controller against 0.90.3, so that pair is
+tested rather than merely accepted. prefixd still accepts 0.90.0, 0.90.1 and
+0.90.2.
+
+The stubs keep following 0.88.0; two unused fields have new names in the 0.90.4
+file, with the same numbers, so nothing changes on the wire.
