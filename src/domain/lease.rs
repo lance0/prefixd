@@ -1569,27 +1569,17 @@ mod tests {
     /// runtime wording about a missing database read would be wrong.
     #[tokio::test(start_paused = true)]
     async fn startup_stop_logs_the_startup_reason() {
-        #[derive(Clone, Default)]
-        struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Logs {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
+        use crate::test_support::{CapturedLogs, capture};
+
         const STARTUP: &str = "injection lease renewal stopped at startup";
         const RUNTIME: &str = "no successful database read refreshed leased intent";
         const LAPSE: &str = "this controller stopped renewing; leased routes lapse within one \
                              lease unless another controller renews them";
         for startup in [true, false] {
-            let logs = Logs::default();
-            let writer = logs.clone();
-            let _guard = tracing::subscriber::set_default(
+            let logs = CapturedLogs::default();
+            let _guard = capture(
                 tracing_subscriber::fmt()
-                    .with_writer(move || writer.clone())
+                    .with_writer(logs.clone())
                     .with_ansi(false)
                     .finish(),
             );
@@ -1608,7 +1598,7 @@ mod tests {
             }
             keeper.renew_once(&speaker).await;
             assert_eq!(speaker.renewals.load(SeqCst), 0, "startup={startup}");
-            let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            let logs = logs.text();
             assert_eq!(logs.contains(STARTUP), startup, "{logs}");
             assert_eq!(logs.contains(RUNTIME), !startup, "{logs}");
             assert!(logs.contains(LAPSE), "{logs}");
