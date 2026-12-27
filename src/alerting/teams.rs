@@ -22,8 +22,20 @@ pub async fn send(
     Ok(())
 }
 
+fn escape_markdown(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if r"\`*_{}[]()<>#+-.!|~@&/".contains(ch) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
 /// Build an Adaptive Card payload for Power Automate / Teams Workflows webhook
 pub fn build_payload(alert: &Alert) -> serde_json::Value {
+    let message = alert.message_with_escaped_descriptions(escape_markdown);
     let mut facts = vec![
         serde_json::json!({"title": "Severity", "value": alert.severity.label()}),
         serde_json::json!({"title": "Event", "value": alert.event_type.to_string()}),
@@ -33,13 +45,7 @@ pub fn build_payload(alert: &Alert) -> serde_json::Value {
         use std::fmt::Write;
         // Fact values parse Markdown. Escape link delimiters, including bare
         // addresses, as well as backslashes supplied by the sender.
-        let mut value = String::with_capacity(name.len() + kind.len() + 3);
-        for ch in name.chars() {
-            if r"\`*_{}[]()<>#+-.!|~@&/".contains(ch) {
-                value.push('\\');
-            }
-            value.push(ch);
-        }
+        let mut value = escape_markdown(name);
         write!(value, " ({kind})").unwrap();
         facts.push(serde_json::json!({"title": "By", "value": value}));
     }
@@ -88,7 +94,7 @@ pub fn build_payload(alert: &Alert) -> serde_json::Value {
                     },
                     {
                         "type": "TextBlock",
-                        "text": alert.message,
+                        "text": message,
                         "wrap": true
                     },
                     {

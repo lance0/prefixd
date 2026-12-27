@@ -316,6 +316,10 @@ pub struct MockRepository {
     /// POP, pause revision and event of each ban a pause refused.
     paused_events: Mutex<Vec<(String, i64, Uuid)>>,
     operations_incidents: Mutex<Vec<crate::domain::OperationsIncident>>,
+    router_session_peers:
+        Mutex<std::collections::BTreeMap<(String, Uuid, String), crate::domain::RouterSessionPeer>>,
+    #[cfg(test)]
+    pub operations_write_count: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
@@ -1091,6 +1095,9 @@ impl MockRepository {
             automation: Default::default(),
             paused_events: Default::default(),
             operations_incidents: Mutex::new(Vec::new()),
+            router_session_peers: Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(test)]
+            operations_write_count: Default::default(),
         }
     }
 
@@ -1166,6 +1173,20 @@ impl MockRepository {
             .iter()
             .filter(|row| row.pop == pop)
             .count()
+    }
+
+    /// Seed or overwrite one persisted `router_session_peers` row directly.
+    #[cfg(test)]
+    pub fn seed_router_session_peer(
+        &self,
+        pop: &str,
+        target_id: Uuid,
+        peer: crate::domain::RouterSessionPeer,
+    ) {
+        self.router_session_peers.lock().unwrap().insert(
+            (pop.to_string(), target_id, peer.peer_address.clone()),
+            peer,
+        );
     }
 
     fn detector_event_ids(&self) -> std::collections::HashSet<Uuid> {
@@ -3230,6 +3251,7 @@ impl RepositoryTrait for MockRepository {
                     incident: row.clone(),
                     opened: false,
                     updated: false,
+                    detail_updated: false,
                     stale: true,
                 });
             }
@@ -3252,6 +3274,7 @@ impl RepositoryTrait for MockRepository {
                 incident,
                 opened: false,
                 updated,
+                detail_updated: false,
                 stale: false,
             });
         }
@@ -3270,6 +3293,7 @@ impl RepositoryTrait for MockRepository {
                 incident: row,
                 opened: false,
                 updated: false,
+                detail_updated: false,
                 stale: true,
             });
         }
@@ -3278,6 +3302,7 @@ impl RepositoryTrait for MockRepository {
             pop: pop.into(),
             kind,
             causes,
+            detail: None,
             opened_at: now,
             updated_at: now,
             resolved_at: None,
@@ -3304,6 +3329,7 @@ impl RepositoryTrait for MockRepository {
             incident: row,
             opened: true,
             updated: false,
+            detail_updated: false,
             stale: false,
         })
     }
@@ -3388,6 +3414,247 @@ impl RepositoryTrait for MockRepository {
                 .then_with(|| left.incident_id.cmp(&right.incident_id))
         });
         Ok(open)
+    }
+
+    async fn operations_state(
+        &self,
+        pop: &str,
+        target_id: Option<Uuid>,
+    ) -> Result<(
+        Vec<crate::domain::OperationsIncident>,
+        Option<Vec<crate::domain::RouterSessionPeer>>,
+    )> {
+        let open = self.open_operations_incidents(pop).await?;
+        let peers = target_id.map(|target_id| {
+            self.router_session_peers
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|((row_pop, row_target, _), _)| row_pop == pop && *row_target == target_id)
+                .map(|(_, peer)| peer.clone())
+                .collect()
+        });
+        Ok((open, peers))
+    }
+
+    async fn commit_controller_operations(
+        &self,
+        pop: &str,
+        commit: &crate::domain::ControllerOperationsCommit<'_>,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+        stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<crate::domain::ControllerOperationsCommitResult> {
+        use crate::domain::{
+            ControllerIncidentWrite, ControllerOperationsCommitResult, OperationsIncidentKind,
+        };
+        #[cfg(test)]
+        self.operations_write_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(test)]
+        if self
+            .fail_operations_writes
+            .load(std::sync::atomic::Ordering::SeqCst)
+            || *self.fail_operations_write_kind.lock().unwrap()
+                == Some(OperationsIncidentKind::Controller)
+        {
+            return Err(crate::error::PrefixdError::StorageUnavailable);
+        }
+        if stop.is_some_and(|stop| *stop.borrow()) {
+            return Err(crate::error::PrefixdError::ShuttingDown);
+        }
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
+        let apply_peers = |changes: Option<&crate::domain::RouterSessionPeerChanges>| {
+            let Some(changes) = changes.filter(|changes| !changes.is_empty()) else {
+                return;
+            };
+            let mut peers = self.router_session_peers.lock().unwrap();
+            for peer in &changes.upserts {
+                peers.insert(
+                    (
+                        pop.to_string(),
+                        changes.target_id,
+                        peer.peer_address.clone(),
+                    ),
+                    peer.clone(),
+                );
+            }
+            for address in &changes.deletes {
+                peers.remove(&(pop.to_string(), changes.target_id, address.clone()));
+            }
+        };
+        match &commit.incident {
+            ControllerIncidentWrite::None => {
+                apply_peers(commit.peer_changes);
+                #[cfg(test)]
+                if self
+                    .lose_operations_upsert_ack
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(crate::error::PrefixdError::StorageUnavailable);
+                }
+                Ok(ControllerOperationsCommitResult::PeersOnly)
+            }
+            ControllerIncidentWrite::Upsert {
+                causes,
+                detail,
+                expected,
+            } => {
+                let raw: Vec<&str> = causes.iter().map(String::as_str).collect();
+                let causes = crate::domain::normalize_operations_causes_for_kind(
+                    OperationsIncidentKind::Controller,
+                    &raw,
+                )
+                .ok_or_else(|| {
+                    crate::error::PrefixdError::Config("invalid operations incident cause".into())
+                })?;
+                let mut incidents = self.operations_incidents.lock().unwrap();
+                let now = Timestamp::now();
+                if let Some(row) = incidents.iter_mut().find(|row| {
+                    row.pop == pop
+                        && row.kind == OperationsIncidentKind::Controller
+                        && row.is_open()
+                }) {
+                    if !crate::domain::operations_episode_matches(row, *expected) {
+                        return Ok(ControllerOperationsCommitResult::Upsert(
+                            crate::domain::OperationsIncidentTransition {
+                                incident: row.clone(),
+                                opened: false,
+                                updated: false,
+                                detail_updated: false,
+                                stale: true,
+                            },
+                        ));
+                    }
+                    apply_peers(commit.peer_changes);
+                    let causes_changed = row.causes != causes;
+                    let detail_changed = row.detail.as_deref() != *detail;
+                    if causes_changed || detail_changed {
+                        row.causes = causes;
+                        row.detail = detail.map(str::to_owned);
+                        row.updated_at = now;
+                    }
+                    let incident = row.clone();
+                    drop(incidents);
+                    #[cfg(test)]
+                    if (causes_changed || detail_changed)
+                        && self
+                            .lose_operations_upsert_ack
+                            .swap(false, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return Err(crate::error::PrefixdError::StorageUnavailable);
+                    }
+                    return Ok(ControllerOperationsCommitResult::Upsert(
+                        crate::domain::OperationsIncidentTransition {
+                            incident,
+                            opened: false,
+                            updated: causes_changed,
+                            detail_updated: !causes_changed && detail_changed,
+                            stale: false,
+                        },
+                    ));
+                }
+                if let Some((closed, _)) = expected {
+                    let row = incidents
+                        .iter()
+                        .find(|row| {
+                            row.pop == pop
+                                && row.kind == OperationsIncidentKind::Controller
+                                && row.incident_id == *closed
+                        })
+                        .cloned()
+                        .ok_or_else(|| {
+                            crate::error::PrefixdError::conflict(
+                                crate::error::ConflictCause::OperationsIncident,
+                                "operations incident episode not found",
+                            )
+                        })?;
+                    return Ok(ControllerOperationsCommitResult::Upsert(
+                        crate::domain::OperationsIncidentTransition {
+                            incident: row,
+                            opened: false,
+                            updated: false,
+                            detail_updated: false,
+                            stale: true,
+                        },
+                    ));
+                }
+                apply_peers(commit.peer_changes);
+                let row = crate::domain::OperationsIncident {
+                    incident_id: Uuid::new_v4(),
+                    pop: pop.into(),
+                    kind: OperationsIncidentKind::Controller,
+                    causes,
+                    detail: detail.map(str::to_owned),
+                    opened_at: now,
+                    updated_at: now,
+                    resolved_at: None,
+                };
+                incidents.push(row.clone());
+                drop(incidents);
+                #[cfg(test)]
+                if let Some((_, hook)) = self
+                    .on_operations_write
+                    .lock()
+                    .unwrap()
+                    .take_if(|(expected, _)| *expected == OperationsIncidentKind::Controller)
+                {
+                    hook();
+                }
+                #[cfg(test)]
+                if self
+                    .lose_operations_upsert_ack
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(crate::error::PrefixdError::StorageUnavailable);
+                }
+                Ok(ControllerOperationsCommitResult::Upsert(
+                    crate::domain::OperationsIncidentTransition {
+                        incident: row,
+                        opened: true,
+                        updated: false,
+                        detail_updated: false,
+                        stale: false,
+                    },
+                ))
+            }
+            ControllerIncidentWrite::Resolve {
+                incident_id,
+                causes,
+                detail,
+            } => {
+                let mut incidents = self.operations_incidents.lock().unwrap();
+                let Some(row) = incidents.iter_mut().find(|row| {
+                    row.pop == pop
+                        && row.kind == OperationsIncidentKind::Controller
+                        && row.is_open()
+                        && crate::domain::operations_episode_matches(
+                            row,
+                            Some((*incident_id, causes)),
+                        )
+                }) else {
+                    return Ok(ControllerOperationsCommitResult::Resolved(None));
+                };
+                apply_peers(commit.peer_changes);
+                let now = Timestamp::now();
+                row.resolved_at = Some(now);
+                row.updated_at = now;
+                if let Some(detail) = detail {
+                    row.detail = Some((*detail).to_owned());
+                }
+                let incident = row.clone();
+                drop(incidents);
+                #[cfg(test)]
+                if self
+                    .lose_operations_resolve_ack
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(crate::error::PrefixdError::StorageUnavailable);
+                }
+                Ok(ControllerOperationsCommitResult::Resolved(Some(incident)))
+            }
+        }
     }
 
     async fn delete_resolved_operations_incidents(

@@ -22,6 +22,21 @@ pub async fn send(
     Ok(())
 }
 
+fn escape_discord(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch == '`' {
+            escaped.push('ˋ');
+        } else {
+            if r"\*_~|[]()<>@".contains(ch) {
+                escaped.push('\\');
+            }
+            escaped.push(ch);
+        }
+    }
+    escaped
+}
+
 pub fn build_payload(alert: &Alert) -> serde_json::Value {
     let clipped = |text: String, limit: usize| super::clip_to_limit(&text, limit).to_owned();
     let mut fields = Vec::new();
@@ -105,7 +120,8 @@ pub fn build_payload(alert: &Alert) -> serde_json::Value {
         used += text_chars(field, "name") + text_chars(field, "value");
     }
     let description_limit = 4096.min(6000usize.saturating_sub(used));
-    let description = clipped(alert.message.clone(), description_limit);
+    let message = alert.message_with_escaped_descriptions(escape_discord);
+    let description = clipped(message.into_owned(), description_limit);
 
     let embed = serde_json::json!({
         "title": title,
@@ -120,7 +136,7 @@ pub fn build_payload(alert: &Alert) -> serde_json::Value {
         "username": "prefixd",
         "embeds": [embed],
     });
-    if alert.actor().is_some() {
+    if alert.has_untrusted_text() {
         payload["allowed_mentions"] = serde_json::json!({"parse": []});
     }
     payload
