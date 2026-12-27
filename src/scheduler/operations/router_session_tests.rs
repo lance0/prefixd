@@ -182,7 +182,7 @@ async fn armed_peer_opens_after_hold_while_never_up_and_single_snapshot_do_not()
         bound_controller(repo.clone(), "east", OperationMode::Enforced, 30).await;
 
     // Pause automation: pausing is not a mute for router session alerts.
-    repo.set_automation("east", true, "ops", Some("maintenance"), None)
+    repo.set_automation("east", true, "ops", Some("maintenance"), None, None)
         .await
         .unwrap();
 

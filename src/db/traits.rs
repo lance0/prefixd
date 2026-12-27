@@ -484,13 +484,16 @@ pub trait RepositoryTrait: Send + Sync {
     async fn automation_control(&self, pop: &str) -> Result<AutomationControl>;
     /// Pause (`reason` required) or resume one POP with its audit entry in the
     /// same fenced transaction. Returns the row and whether it changed; a repeat
-    /// writes nothing and keeps the first pause's actor, time and reason.
+    /// writes nothing and keeps the first pause's actor, time and reason. With
+    /// `expected_revision`, a row whose revision differs refuses atomically with
+    /// `ConflictAutomationRevision`; nothing is written or audited.
     async fn set_automation(
         &self,
         pop: &str,
         paused: bool,
         actor: &str,
         reason: Option<&str>,
+        expected_revision: Option<i64>,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<(AutomationControl, bool)>;
     /// How many events this pause revision refused, and the newest `limit`.

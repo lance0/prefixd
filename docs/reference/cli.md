@@ -371,7 +371,8 @@ queue prints `0 (oldest: none)`.
 `Automatic mitigations` is `active`, `paused since <time>` with the actor and
 reason if your role can read them, or `unknown` when the state could not be
 read. It is absent with a controller that predates the pause. Pause and resume
-through the [API](api.md#automation-pause).
+with `prefixdctl automation pause` or `automation resume`, or through the
+[API](api.md#automation-pause).
 
 `Schema` compares the highest migration recorded in PostgreSQL with the
 version the running controller expects, not the CLI's version. If the
@@ -1246,16 +1247,18 @@ prefixdctl automation resume --yes --reason "detector fixed"
   `local_drain` is `unknown`, it prints the saved pause on stdout, warns on
   stderr and exits 9. It exits 1 when the change is not confirmed (`503`), 3 on
   transport error, 4 on `401`/`403` (Admin required) and 6 on `400`/`422`.
+  Pause sends no revision, so an emergency pause is never refused.
 - `automation resume [--reason TEXT] [--yes]` always reads and displays
   `GET /v1/automation/review` before resuming; it never skips the review.
   Without `--yes` it prompts on a terminal in table format and exits 2 without
   a terminal; with `-f json` and no `--yes` it prints the review JSON and exits
-  2 without prompting (even on a terminal). Immediately before
-  `POST /v1/automation/resume`, it reads the review again and checks that it is
-  still the same pause (state and revision): if someone else already resumed,
-  it prints that automation is active and exits 0 without posting; if another
-  pause replaced it, it refuses with exit 1. If the counts grew during the same
-  pause, it prints the updated counts in one line and continues.
+  2 without prompting (even on a terminal). It reads the review once and sends
+  that pause's revision with `POST /v1/automation/resume`; the controller
+  decides whether it is still the same pause. If another pause replaced it,
+  the answer is `409 conflict_automation_revision` and nothing is written. The
+  CLI then reads `GET /v1/automation` once to show that the pause is another
+  one, who started it and when; if that read fails or answers `unknown`, it
+  names `prefixdctl automation status`. That refusal exits 1.
 
 All three subcommands support `-f json` and redact configured credentials from
 both stdout and stderr.

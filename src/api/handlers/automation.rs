@@ -92,6 +92,10 @@ impl AutomationStatus {
 pub struct PauseAutomationRequest {
     /// Why. Nonblank, at most 1,024 UTF-8 bytes; stored in the audit log.
     pub reason: String,
+    /// Optional revision from `GET /v1/automation`. A different stored revision
+    /// answers `409 conflict_automation_revision` and changes nothing.
+    #[serde(default)]
+    pub expected_revision: Option<i64>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -100,6 +104,10 @@ pub struct ResumeAutomationRequest {
     /// Optional, but nonblank when present; stored in the audit log.
     #[serde(default)]
     pub reason: Option<String>,
+    /// Optional revision from `GET /v1/automation`. A different stored revision
+    /// answers `409 conflict_automation_revision` and changes nothing.
+    #[serde(default)]
+    pub expected_revision: Option<i64>,
 }
 
 /// Whether the work this controller had already started is finished.
@@ -264,7 +272,9 @@ pub async fn get_automation(
 ///
 /// Detector bans at this controller's POP are recorded as `paused` and create or
 /// extend nothing until resume. Everything else continues: detector unbans,
-/// holds, expiry, reconciliation, lease renewal and manual actions.
+/// holds, expiry, reconciliation, lease renewal and manual actions. With
+/// `expected_revision`, a different stored revision answers `409` and changes
+/// nothing.
 #[utoipa::path(
     post,
     path = "/v1/automation/pause",
@@ -275,6 +285,7 @@ pub async fn get_automation(
         (status = 400, description = "Blank or overlong reason, or a reason with NUL"),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Admin role required"),
+        (status = 409, description = "The stored revision differs from `expected_revision`; nothing was written or audited (code `conflict_automation_revision`)"),
         (status = 415, description = "The body is not JSON"),
         (status = 422, description = "No reason, or an unknown field such as `pop`"),
         (status = 503, description = "Standby controller or lost fence, or the change could not be confirmed; read GET /v1/automation, then repeat")
@@ -285,23 +296,33 @@ pub async fn pause_automation(
     principal: AuthPrincipal,
     Json(request): Json<PauseAutomationRequest>,
 ) -> Result<Response, StatusCode> {
-    change(&state, &principal, true, Some(request.reason)).await
+    change(
+        &state,
+        &principal,
+        true,
+        Some(request.reason),
+        request.expected_revision,
+    )
+    .await
 }
 
 /// Resume automatic mitigations
 ///
 /// New detector events act again. Events recorded as `paused` stay used up; read
-/// GET /v1/automation/review first. The body is optional.
+/// GET /v1/automation/review first. The body is optional. With
+/// `expected_revision`, a different stored revision answers `409` and changes
+/// nothing.
 #[utoipa::path(
     post,
     path = "/v1/automation/resume",
     tag = "automation",
-    request_body(content = ResumeAutomationRequest, description = "Optional; omit it, or send JSON with an optional reason"),
+    request_body(content = ResumeAutomationRequest, description = "Optional; omit it, or send JSON with an optional reason and expected_revision"),
     responses(
         (status = 200, description = "Resumed and committed, or already active", body = AutomationChangeResponse),
         (status = 400, description = "Blank or overlong reason, a reason with NUL, or `Content-Type: application/json` with an empty or malformed body"),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Admin role required"),
+        (status = 409, description = "The stored revision differs from `expected_revision`; nothing was written or audited (code `conflict_automation_revision`)"),
         (status = 415, description = "A body without a JSON content type; omit the body or send JSON"),
         (status = 422, description = "An unknown field"),
         (status = 503, description = "Standby controller or lost fence, or the change could not be confirmed; read GET /v1/automation, then repeat")
@@ -325,17 +346,17 @@ pub async fn resume_automation(
         Ok(bytes) => bytes,
         Err(rejection) => return Ok(rejection.into_response()),
     };
-    let reason =
+    let (reason, expected_revision) =
         if bytes.is_empty() && !parts.headers.contains_key(axum::http::header::CONTENT_TYPE) {
-            None
+            (None, None)
         } else {
             let request = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
             match Json::<ResumeAutomationRequest>::from_request(request, &()).await {
-                Ok(Json(request)) => request.reason,
+                Ok(Json(request)) => (request.reason, request.expected_revision),
                 Err(rejection) => return Ok(rejection.into_response()),
             }
         };
-    change(&state, &principal, false, reason).await
+    change(&state, &principal, false, reason, expected_revision).await
 }
 
 async fn change(
@@ -343,9 +364,10 @@ async fn change(
     principal: &AuthPrincipal,
     paused: bool,
     reason: Option<String>,
+    expected_revision: Option<i64>,
 ) -> Result<Response, StatusCode> {
     let actor = require_role(principal, OperatorRole::Admin)?.username;
-    match set(state, paused, &actor, reason.as_deref()).await {
+    match set(state, paused, &actor, reason.as_deref(), expected_revision).await {
         Ok((control, changed, local_drain)) => Ok(Json(AutomationChangeResponse {
             automation: AutomationStatus::new(control, principal),
             changed,
@@ -362,6 +384,7 @@ async fn set(
     paused: bool,
     actor: &str,
     reason: Option<&str>,
+    expected_revision: Option<i64>,
 ) -> crate::error::Result<(AutomationControl, bool, Option<LocalDrain>)> {
     validate_string_len(actor, "operator_id", MAX_USERNAME_LEN)?;
     if let Some(reason) = reason {
@@ -379,7 +402,14 @@ async fn set(
         .repo
         .clone()
         .for_lifecycle(crate::db::DbBudget::new(None, Duration::ZERO))?
-        .set_automation(&state.settings.pop, paused, actor, reason, Some(turn.held()))
+        .set_automation(
+            &state.settings.pop,
+            paused,
+            actor,
+            reason,
+            expected_revision,
+            Some(turn.held()),
+        )
         .await
         .map_err(|error| match error {
             error @ (PrefixdError::Database(_) | PrefixdError::DatabaseBudgetExceeded) => {

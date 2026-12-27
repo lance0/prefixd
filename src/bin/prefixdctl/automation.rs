@@ -2,8 +2,7 @@
 
 use super::{
     CliError, Client, ExitCategory, HttpFailure, OutputFormat, cannot_reach_controller,
-    confirm_prompt, diagnostic, format_http_error, human_text, parse_reason, println_redacted,
-    response_body,
+    confirm_prompt, format_http_error, human_text, parse_reason, println_redacted, response_body,
 };
 use clap::Subcommand;
 use reqwest::StatusCode;
@@ -107,6 +106,66 @@ fn revision_suffix(value: &Value) -> String {
     value["revision"]
         .as_i64()
         .map_or_else(String::new, |revision| format!(" (revision {revision})"))
+}
+
+/// The controller refused a stale revision, so this request changed nothing.
+/// Read the current state once to name who started the other pause and when;
+/// if that read fails or times out, the refusal itself still stands.
+async fn conflict_refusal(
+    client: &Client,
+    status: StatusCode,
+    body: &Value,
+    action: &str,
+) -> CliError {
+    let detail = body["error"]
+        .as_str()
+        .map(human_text)
+        .map(|text| text.strip_prefix("conflict: ").unwrap_or(&text).to_string())
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or_else(|| "automation revision changed".into());
+    let detail = detail.trim_end_matches('.');
+    let subject = if action == "resume" {
+        "the pause is another one than the one shown"
+    } else {
+        "the state is another one than the one shown"
+    };
+    let state = match get_json(client, "/v1/automation", "read automation status", None).await {
+        Ok(state) if state["state"] == "paused" => {
+            let started_by = state["paused_by"]
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .map(human_text)
+                .unwrap_or_else(|| "unknown actor".into());
+            let since = state["paused_at"]
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .map(human_text)
+                .unwrap_or_else(|| "unknown time".into());
+            let reason = state["reason"]
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .map(human_text)
+                .map_or_else(String::new, |text| format!(": {text}"));
+            format!(
+                "It was started by {started_by} at {since}{reason}{}.",
+                revision_suffix(&state)
+            )
+        }
+        Ok(state) if state["state"] == "active" => {
+            return CliError::failure(format!(
+                "{status}: {detail}. Nothing was changed. Automation is already active{}.",
+                revision_suffix(&state)
+            ));
+        }
+        _ => {
+            return CliError::failure(format!(
+                "{status}: {detail}. Nothing was changed; {subject}. The current state could not be read; run `prefixdctl automation status` before retrying."
+            ));
+        }
+    };
+    CliError::failure(format!(
+        "{status}: {detail}. Nothing was changed; {subject}. {state} {STATUS_CHECK_HINT}"
+    ))
 }
 
 pub(super) fn role_error(
@@ -387,6 +446,11 @@ async fn send_mutation(
     let status = response.status();
     if !status.is_success() {
         let error_body = response.json::<Value>().await.unwrap_or_default();
+        if status == StatusCode::CONFLICT
+            && error_body["code"].as_str() == Some("conflict_automation_revision")
+        {
+            return Err(conflict_refusal(client, status, &error_body, action).await);
+        }
         if matches!(status.as_u16(), 400 | 401 | 403 | 404 | 422) {
             return Err(role_error(
                 status,
@@ -484,15 +548,11 @@ async fn cmd_pause(client: &Client, reason: String, format: OutputFormat) -> Res
     Ok(())
 }
 
-fn emit_already_active(review: &Value, updated_review: Option<&Value>, format: OutputFormat) {
+fn emit_already_active(review: &Value, format: OutputFormat) {
     if matches!(format, OutputFormat::Json) {
-        let mut body = json!({ "review": review, "changed": false });
-        if let Some(updated) = updated_review {
-            body["updated_review"] = updated.clone();
-        }
-        print_json(&body);
+        print_json(&json!({ "review": review, "changed": false }));
     } else {
-        let revision = revision_suffix(updated_review.unwrap_or(review));
+        let revision = revision_suffix(review);
         println_redacted(&format!("Automation is already active{revision}."));
     }
 }
@@ -506,15 +566,18 @@ async fn cmd_resume(
     let is_json = matches!(format, OutputFormat::Json);
     let review = fetch_review(client).await?;
     if review["state"] == "active" {
-        emit_already_active(&review, None, format);
+        emit_already_active(&review, format);
         return Ok(());
     }
-    if review["state"] != "paused" || review["revision"].as_i64().is_none() {
+    let Some(revision) = review["revision"]
+        .as_i64()
+        .filter(|_| review["state"] == "paused")
+    else {
         return Err(CliError::failure(format!(
             "automation state is unknown ({}); refusing to resume",
             text_field(&review, "state")
         )));
-    }
+    };
     if is_json {
         if !yes {
             print_json(&json!({ "review": review }));
@@ -531,44 +594,11 @@ async fn cmd_resume(
         "resume canceled; automation stays paused",
     )?;
 
-    // Re-read review right before POST: check it is still the same pause (state and revision).
-    let fresh = fetch_review(client).await?;
-    if fresh["state"] == "active" {
-        emit_already_active(&review, Some(&fresh), format);
-        return Ok(());
-    }
-    if fresh["state"] != "paused" || fresh["revision"] != review["revision"] {
-        if is_json {
-            print_json(&json!({ "review": review, "updated_review": fresh }));
-        }
-        return Err(CliError::failure(format!(
-            "automation pause changed before resume (state={}, revision {} -> {}); review again",
-            text_field(&fresh, "state"),
-            review["revision"],
-            fresh["revision"]
-        )));
-    }
-    let updated = review_counts(&fresh);
-    if updated != review_counts(&review) {
-        let line = format!(
-            "Updated since review: {} held events, {} unprotected attacks, {} active ({} expiring soon, {} deferred unbans).",
-            updated.paused_events,
-            updated.unprotected_attacks,
-            updated.active_mitigations,
-            updated.expiring_soon,
-            updated.deferred_unbans,
-        );
-        if is_json {
-            let _ = diagnostic(&line);
-        } else {
-            println_redacted(&line);
-        }
-    }
-
-    let body = reason.map_or_else(|| json!({}), |text| json!({ "reason": text }));
+    let mut body = reason.map_or_else(|| json!({}), |text| json!({ "reason": text }));
+    body["expected_revision"] = json!(revision);
     let result = send_mutation(client, "/v1/automation/resume", &body, "resume", "active").await?;
     if is_json {
-        print_json(&json!({ "review": fresh, "result": result }));
+        print_json(&json!({ "review": review, "result": result }));
     } else {
         let verb = if result["changed"] == true {
             "resumed"
@@ -595,6 +625,75 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn conflict_refusal_survives_a_state_read_that_fails_or_times_out() {
+        use axum::{Json, Router, routing::get};
+        use std::time::Duration;
+        let error_body = json!({
+            "code": "conflict_automation_revision",
+            "error": "conflict: automation revision is 3, not the expected 2; read GET /v1/automation and repeat"
+        });
+        for stall in [false, true] {
+            let app = Router::new().route(
+                "/v1/automation",
+                get(move || async move {
+                    if stall {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"state": "unknown"})),
+                    )
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = Client::with_builder(
+                base,
+                None,
+                Duration::from_millis(150),
+                reqwest::Client::builder,
+            )
+            .unwrap();
+            let error =
+                conflict_refusal(&client, StatusCode::CONFLICT, &error_body, "resume").await;
+            server.abort();
+            let _ = server.await;
+            let message = error.to_string();
+            assert_eq!(error.code(), 1, "stall={stall}: {message}");
+            assert!(message.contains("409 Conflict"), "stall={stall}: {message}");
+            assert!(
+                message.contains("automation revision is 3, not the expected 2"),
+                "stall={stall}: {message}"
+            );
+            assert!(
+                message.contains("Nothing was changed"),
+                "stall={stall}: {message}"
+            );
+            assert!(
+                message.contains("the pause is another one than the one shown"),
+                "stall={stall}: {message}"
+            );
+            assert!(
+                message.contains("current state could not be read"),
+                "stall={stall}: {message}"
+            );
+            assert!(
+                message.contains("prefixdctl automation status"),
+                "stall={stall}: {message}"
+            );
+            assert!(
+                !message.contains("conflict: conflict"),
+                "stall={stall}: {message}"
+            );
+            assert!(
+                !message.contains("outcome unknown"),
+                "stall={stall}: {message}"
+            );
+        }
+    }
 
     #[test]
     fn json_output_never_prompts_even_on_a_terminal() {
