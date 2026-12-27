@@ -41,7 +41,7 @@ struct Page {
 impl Page {
     fn new(wall: Timestamp) -> Self {
         let mono = Instant::now();
-        let reports = RouterReports::default().next(vec![], wall, mono);
+        let reports = RouterReports::default().next(Some(vec![]), wall, mono);
         Self {
             reports,
             wall,
@@ -64,10 +64,10 @@ impl Page {
         let file = |(name, report): &(&str, &Value)| {
             ((*name).to_owned(), Some(report.to_string().into_bytes()))
         };
-        self.next(files.iter().map(file).collect());
+        self.next(Some(files.iter().map(file).collect()));
     }
 
-    fn next(&mut self, files: Vec<(String, Option<Vec<u8>>)>) {
+    fn next(&mut self, files: Option<Vec<(String, Option<Vec<u8>>)>>) {
         self.reports = self.reports.next(files, self.wall, self.mono);
     }
 
@@ -248,7 +248,7 @@ fn only_the_report_of_this_session_counts() {
 }
 
 #[test]
-fn a_read_counts_only_from_after_the_rule_and_the_session() {
+fn a_read_counts_only_from_after_the_rule_the_export_and_the_session() {
     let page = Page::of(&report(json!([hit()])));
     let created = |time| Rule {
         created: at(time),
@@ -256,6 +256,20 @@ fn a_read_counts_only_from_after_the_rule_and_the_session() {
     };
     assert_eq!(page.ask(&created("09:59")), matching());
     assert_eq!(page.ask(&created("10:00")), Unknown(WaitingForRead));
+    // Seen after the export is not enough. The answer can be about a rule that was
+    // withdrawn, when the same one is made again.
+    let export = |export_age| Rule {
+        export_age,
+        ..plain()
+    };
+    let refused = row("203.0.113.31/32", Some(17), Some(9001), 0, "refused");
+    let refused = Page::of(&report(json!([refused])));
+    assert_eq!(page.ask(&export(6)), matching());
+    assert_eq!(refused.ask(&export(6)), RouterVerdict::Refused);
+    for age in [5, 1] {
+        assert_eq!(page.ask(&export(age)), Unknown(WaitingForRead));
+        assert_eq!(refused.ask(&export(age)), Unknown(WaitingForRead));
+    }
     let session = |age| Rule {
         session_age: age,
         ..plain()
@@ -584,15 +598,73 @@ fn an_unusable_file_is_not_a_missing_reader() {
     let file = |name: &str, content: Option<&Vec<u8>>| (name.to_owned(), content.cloned());
     // Two routers, one good report and one that is cut off or cannot be opened.
     for broken in [Some(&half), None] {
-        page.next(vec![file("edge-1", Some(&good)), file("edge-2", broken)]);
+        page.next(Some(vec![
+            file("edge-1", Some(&good)),
+            file("edge-2", broken),
+        ]));
         assert!(page.reports.has_unusable_file());
         assert_eq!(page.ask(&plain()), matching());
-        page.next(vec![file("edge-1", broken), file("edge-2", Some(&second))]);
+        page.next(Some(vec![
+            file("edge-1", broken),
+            file("edge-2", Some(&second)),
+        ]));
         assert_eq!(page.ask(&plain()), Unknown(UnusableReport));
     }
-    page.next(vec![]);
+    page.next(Some(vec![]));
     assert!(!page.reports.has_unusable_file());
     assert_eq!(page.ask(&plain()), NotChecked(NotCheckedReason::NoReport));
+}
+
+/// The same file is back after one pass or two that could not read it.
+#[test]
+fn an_unusable_pass_does_not_make_a_report_new() {
+    let old = report(json!([hit()]));
+    let mut next = old.clone();
+    next["finished_at"] = json!(at("10:03"));
+    let half = old.to_string().into_bytes()[..90].to_vec();
+    let edge_1 = |content| Some(vec![("edge-1".to_owned(), content)]);
+    for broken in [edge_1(None), edge_1(Some(half)), None] {
+        let unusable = |page: &mut Page| {
+            page.next(broken.clone());
+            assert!(page.reports.has_unusable_file());
+            assert_eq!(page.ask(&plain()), Unknown(UnusableReport));
+        };
+        let mut page = Page::of(&old);
+        unusable(&mut page);
+        unusable(&mut page);
+        page.load(&[("edge-1", &old)]);
+        assert_eq!(page.ask(&plain()), matching(), "{broken:?}");
+
+        // There at the start, whether the first pass could read it or not.
+        for first_pass_reads in [true, false] {
+            let mut page = Page::new(at("10:05"));
+            page.reports = RouterReports::default();
+            if first_pass_reads {
+                page.load(&[("edge-1", &old)]);
+            }
+            unusable(&mut page);
+            page.load(&[("edge-1", &old)]);
+            assert_eq!(page.ask(&plain()), Unknown(WaitingForRead), "{broken:?}");
+            page.load(&[("edge-1", &next)]);
+            assert_eq!(page.ask(&plain()), matching());
+        }
+
+        // The clock is wrong during the first unusable pass only.
+        let mut page = Page::of(&old);
+        page.wall += Duration::from_secs(60);
+        unusable(&mut page);
+        page.wall -= Duration::from_secs(60);
+        unusable(&mut page);
+        page.load(&[("edge-1", &old)]);
+        assert_eq!(page.ask(&plain()), Unknown(Clock), "{broken:?}");
+
+        // A file that is gone is forgotten.
+        unusable(&mut page);
+        page.next(Some(vec![]));
+        assert_eq!(page.ask(&plain()), NotChecked(NotCheckedReason::NoReport));
+        page.load(&[("edge-1", &old)]);
+        assert_eq!(page.ask(&plain()), matching());
+    }
 }
 
 #[test]

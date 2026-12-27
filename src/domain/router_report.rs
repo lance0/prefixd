@@ -343,7 +343,8 @@ impl Held {
 #[derive(Clone, Copy, PartialEq)]
 enum Standing {
     Usable,
-    /// Already there at the first load. When it was written is not known.
+    /// Already there at the first load, or new after a pass that could not read it
+    /// or list the folder. When it was written is not known.
     FromBefore,
     /// Its times were in the future when first seen. Waiting does not cure that.
     Clock,
@@ -353,8 +354,12 @@ enum Standing {
 #[derive(Default)]
 pub struct RouterReports {
     held: HashMap<String, Arc<Held>>,
+    /// The files that could not be used in this pass, with the report from before. It
+    /// answers nothing, but what is known about it counts when the same file is back.
+    unread: HashMap<String, Option<Arc<Held>>>,
     /// At least one file could not be used, so a router may be missing here.
     unusable: bool,
+    /// The folder could be listed in this pass.
     loaded: bool,
 }
 
@@ -459,31 +464,46 @@ pub struct RouterEvidence {
 
 impl RouterReports {
     /// The reports after one pass over the files, by router name. `None` is a file
-    /// that could not be read.
+    /// that could not be read, or a folder that could not be listed.
     pub fn next(
         &self,
-        files: Vec<(String, Option<Vec<u8>>)>,
+        files: Option<Vec<(String, Option<Vec<u8>>)>>,
         wall: Timestamp,
         mono: Instant,
     ) -> Self {
+        let mut before = self.unread.clone();
+        before.extend((self.held.iter()).map(|(name, old)| (name.clone(), Some(old.clone()))));
+        // Notes a clock that was set, also while a file cannot be read.
+        for old in before.values().flatten() {
+            old.standing(wall, mono);
+        }
+        let Some(files) = files else {
+            return Self {
+                held: HashMap::new(),
+                unread: before,
+                unusable: true,
+                loaded: false,
+            };
+        };
+        let mut unread = HashMap::new();
         let mut held = HashMap::with_capacity(files.len());
-        let mut unusable = false;
         for (name, bytes) in files {
-            if let Some(same) =
-                (self.held.get(&name)).filter(|old| Some(&old.bytes) == bytes.as_ref())
+            let old = before.remove(&name).flatten();
+            if let Some(same) = old
+                .as_ref()
+                .filter(|old| Some(&old.bytes) == bytes.as_ref())
             {
-                same.standing(wall, mono);
                 held.insert(name, same.clone());
                 continue;
             }
             let report = (bytes.as_deref()).and_then(|bytes| RouterReport::parse(bytes).ok());
             let (Some(bytes), Some(report)) = (bytes, report.filter(|r| r.router.0 == name)) else {
-                unusable = true;
+                unread.insert(name, old);
                 continue;
             };
             let standing = if report.finished_at > wall {
                 Standing::Clock
-            } else if !self.loaded {
+            } else if !self.loaded || self.unread.contains_key(&name) {
                 Standing::FromBefore
             } else {
                 Standing::Usable
@@ -500,7 +520,8 @@ impl RouterReports {
         }
         Self {
             held,
-            unusable,
+            unusable: !unread.is_empty(),
+            unread,
             loaded: true,
         }
     }
@@ -602,13 +623,12 @@ fn verdict(
     let Some(session_started) = rule.session_started.filter(|start| *start <= mono) else {
         return Unknown(UnknownReason::SessionAge);
     };
-    // An export is seen after the rule was created. So a report from before the rule
+    // An export is seen after the rule was created. So a read from before the rule
     // does not count, however the wall clock was set in between.
-    let Some(read_began) = (held.read_began()).filter(|began| {
-        *began > session_started
-            && held.first_seen > rule.first_exported
-            && report.started_at > rule.created_at
-    }) else {
+    let latest = rule.first_exported.max(session_started);
+    let Some(read_began) =
+        (held.read_began()).filter(|began| *began > latest && report.started_at > rule.created_at)
+    else {
         return Unknown(UnknownReason::WaitingForRead);
     };
     let family = if host.is_ipv4() {
@@ -633,7 +653,6 @@ fn verdict(
     }
     let mut same = rows.iter().filter(own);
     let Some(row) = same.next() else {
-        let latest = rule.first_exported.max(session_started);
         return if read_began.saturating_duration_since(latest) >= SETTLE {
             RouterVerdict::NotSeen
         } else {

@@ -262,7 +262,8 @@ impl BlackholeExportEvidence {
     }
 
     /// Note the committed peers once the read has ended. `sessions` are from before
-    /// it, so a session start can only come out too late.
+    /// it, so a session start comes out a little late. When the session restarts in
+    /// between, it is the start of the old session until the next pass.
     pub(crate) fn note_exports(&mut self, sessions: Option<&[PeerStatus]>, mono: Instant) {
         let started = |address: &str| {
             let sessions = sessions.unwrap_or_default();

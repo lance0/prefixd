@@ -8966,11 +8966,10 @@ mod tests {
             let (_, detail) = get(&app, &path).await;
             assert_eq!(detail["router_evidence"], json!([nothing]));
 
-            let now = jiff::Timestamp::now();
             let mut report = json!({
                 "schema": "prefixd-router-report-v1", "router": "edge-1",
                 "local": "192.0.2.10", "peer": "192.0.2.1", "version": "25.2R1.8-EVO",
-                "started_at": now, "finished_at": now, "interval_seconds": 32,
+                "started_at": null, "finished_at": null, "interval_seconds": 32,
                 "families": {"ipv6": {"rows": []}, "ipv4": {"rows": [{
                     "dst": "203.0.113.10/32", "match": {"protocol": 17, "dst_ports": [53]},
                     "rate": 0, "state": "installed"}]}},
@@ -8979,12 +8978,28 @@ mod tests {
                 std::fs::write(folder.path().join("edge-1.json"), report.to_string()).unwrap();
                 load();
             };
-            write(&report);
-            let (_, detail) = get(&app, &path).await;
-            let matching = json!({"peer_address": "192.0.2.10", "state": "matching",
+            // A read that begins and ends now. Both clocks are given, so it is later than
+            // the export however little time has passed.
+            let read_now = |report: &mut Value| {
+                let now = jiff::Timestamp::now();
+                report["started_at"] = json!(now);
+                report["finished_at"] = json!(now);
+                let content = Some(report.to_string().into_bytes());
+                let files = Some(vec![("edge-1".to_owned(), content)]);
+                let mut reports = state.router_reports.write().unwrap();
+                *reports = reports.next(files, now, std::time::Instant::now());
+                drop(reports);
+                write(report);
+                now
+            };
+            let matching = |read_at| {
+                json!([{"peer_address": "192.0.2.10", "state": "matching",
                 "reason": null, "router": "edge-1", "version": "25.2R1.8-EVO",
-                "version_tested": false, "read_at": now});
-            assert_eq!(detail["router_evidence"], json!([matching]));
+                "version_tested": false, "read_at": read_at}])
+            };
+            let first = read_now(&mut report);
+            let (_, detail) = get(&app, &path).await;
+            assert_eq!(detail["router_evidence"], matching(first));
             let (_, list) = get(&app, "/v1/mitigations").await;
             assert!(list["mitigations"][0].get("router_evidence").is_none());
 
@@ -9003,11 +9018,18 @@ mod tests {
                 waiting["reason"], "waiting_for_read",
                 "the export is seen anew"
             );
-            assert_eq!(waiting["read_at"], json!(now));
+            assert_eq!(waiting["read_at"], json!(first));
+            // A report that arrives now, of a read from before the export.
             report["interval_seconds"] = json!(33);
             write(&report);
             let (_, detail) = get(&app, &path).await;
-            assert_eq!(detail["router_evidence"], json!([matching]));
+            assert_eq!(
+                detail["router_evidence"][0]["reason"], "waiting_for_read",
+                "{detail}"
+            );
+            let second = read_now(&mut report);
+            let (_, detail) = get(&app, &path).await;
+            assert_eq!(detail["router_evidence"], matching(second));
 
             // A time that cannot be trusted is not shown, nor what came with it.
             let undated = |reason| {
