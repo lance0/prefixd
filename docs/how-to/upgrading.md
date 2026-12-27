@@ -4939,7 +4939,49 @@ route has `tcp_flags`, and `prefixdctl mitigations list` and `get` show such rul
 without their flags, so they look wider than they are. Use a current
 `prefixdctl` until no TCP flags rules remain.
 
-Verify the speaker's local FlowSpec intent holds no rule with a TCP flags
+ Verify the speaker's local FlowSpec intent holds no rule with a TCP flags
+ component, then follow [rollback](#rollback). Do not delete rows to bypass
+ cleanup. Completed rows can also fail history reads on the older binary; retain
+ a backup and verify the rollback binary against a restored copy first.
+
+## ICMP type and code matches and downgrade
+
+Releases after 0.32.0 add optional `icmp_type` and `icmp_code` matches to manual
+FlowSpec rules. No migration is required. `guardrails.allow_icmp_type_code_match`
+defaults to `false`. Rules without ICMP selectors retain their stored JSON and
+rule identities, and `0` is stored as a value.
+
+Controllers before this change refuse the `icmp_type` and `icmp_code` keys, so
+they cannot load such rows or their pending withdrawals. Those controllers also
+ignore unknown request fields in the generic manual FlowSpec path: a newer
+client must require authenticated `speaker.capabilities.flowspec_match.icmp_type`
+and `icmp_code` before sending either field, and must not rely on an older
+controller to reject them.
+
+Before downgrading, pause manual creation, withdraw every live ICMP type/code
+rule with the current release, and drain the withdrawals on the original
+speaker target. Both queries must return no rows:
+
+```sql
+SELECT mitigation_id, pop, victim_ip
+FROM mitigations
+WHERE status IN ('active', 'escalated')
+  AND match_json::jsonb ?| array['icmp_type', 'icmp_code'];
+
+SELECT pop, count(*) AS pending
+FROM withdrawal_requests
+WHERE completed_at IS NULL
+  AND rule_json::jsonb -> 'nlri' ?| array['icmp_type', 'icmp_code']
+GROUP BY pop;
+```
+
+Older `prefixdctl` binaries are also affected while any rule carries ICMP type
+or code. `prefixdctl speaker list-routes` fails to parse the inventory once any
+route has `icmp_type` or `icmp_code`, and `prefixdctl mitigations list` and `get`
+show such rules without their ICMP selector, so they look wider than they are.
+Use a current `prefixdctl` until no ICMP type/code rules remain.
+
+Verify the speaker's local FlowSpec intent holds no rule with a type 7 or type 8
 component, then follow [rollback](#rollback). Do not delete rows to bypass
 cleanup. Completed rows can also fail history reads on the older binary; retain
 a backup and verify the rollback binary against a restored copy first.

@@ -63,25 +63,36 @@ and [amplification](../adr/028-amplification-matches.md) components the adapter
 encodes: a same-family source CIDR (type 2), UDP
 source ports (type 6), a non-first
 fragment (type 12, bit `0x02` with the match bit), one packet-length range
-(type 10) and TCP flags (type 9). The default is none. rustbgpd, GoBGP and the
-mock report all five in both families. TCP flags encode as ANDed bitmask terms
+(type 10), TCP flags (type 9), and exact ICMP type and code values (types 7 and
+8). The default is none. rustbgpd, GoBGP and the mock report all seven in both
+families. TCP flags encode as ANDed bitmask terms
 with the match bit: one term for the `set` flags when there are any, then one
 negated single-bit term per `not_set` flag in bit order. rustbgpd renders them,
-for example, as `0x0002/match & !0x0010/match`. Before any speaker RPC, and before persistence in dry-run
+for example, as `0x0002/match & !0x0010/match`. ICMP type and code encode as one
+exact one-byte equality term each, in ascending type order; rustbgpd injects
+`=N` and reads back `==N`, while GoBGP injects one `0x01` item and reads back
+one item with `op & !0x30 == 0x81`. rustbgpd v0.88.0 and v0.90.3 both accept
+types 7 and 8, and GoBGP 4.10.0 exposes the generic component and its read-back
+operator. The decoders reject ranges, inequality,
+lists, multiple items, values over 255 and duplicate or unordered components
+instead of treating another form as an empty result. Before any speaker RPC, and before persistence in dry-run
 and enforced modes, the controller refuses a rule with a component the
 selected speaker does not encode. It never drops the component, because that
 would widen the rule. Both adapters emit components in ascending type order and
 decode only the forms they emit: any other operator, term or bit fails the
 whole read. IPv6 source prefixes support offset zero only; a nonzero offset
 fails the inventory read. Manual requests can select a source CIDR behind
-`guardrails.allow_src_prefix_match`; playbooks and detectors do not. Source
+`guardrails.allow_src_prefix_match`; ICMP type and code behind
+`guardrails.allow_icmp_type_code_match`; playbooks and detectors do not select
+either ICMP field. Source
 prefixes alone have no UDP restriction. Existing amplification rules keep
 their UDP invariants.
 
 Health detail adds `speaker.backend` and availability booleans under
 `speaker.capabilities`: `rule_reader`, `peer_observer`, `daemon_health`,
 `blackhole`, `blackhole_lease`, `blackhole_export`, `flowspec_export` and the `flowspec_match`
-object (`source_prefix`, `source_ports`, `fragment`, `packet_length`, `tcp_flags`). The export
+object (`source_prefix`, `source_ports`, `icmp_type`, `icmp_code`, `fragment`,
+`packet_length`, `tcp_flags`). The export
 booleans are true when the adapter reads per-peer [export evidence](#export-evidence)
 for that kind, which only rustbgpd does. `blackhole_lease` reports backend
 support, even when leases are disabled. It is false for GoBGP. The legacy
@@ -1204,7 +1215,7 @@ prefix and `path_id` 0. Active, unexpired FlowSpec rules of this POP, excluding
 those recorded as dry-run, use `BatchListFlowSpecExportDispositions`. A walk
 can mix global and VPN rules of either IP family. Each key uses the exact
 `AddFlowSpec` family and canonical components, including source prefixes and
-ports, plus the RD for VPN rules. An untagged legacy `origin_mode: null` remains
+ports, ICMP type and code, and TCP flags, plus the RD for VPN rules. An untagged legacy `origin_mode: null` remains
 unknown; export observation does not infer the rule's admission mode. A
 controller running in dry-run still observes these retained rules: its current
 mode cannot prove earlier speaker state is absent. Observation announces,

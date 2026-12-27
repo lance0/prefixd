@@ -34,6 +34,7 @@ control-plane evidence.
 | **Source port matching** | Verified on vJunos & cJunosEvolved ([receipt](qualification/junos-import-recipe-2026-12-20.md)) | Expected | Expected | Expected | Verified, at most 5 ports per rule ([receipt](qualification/amplification-frr-2026-10-19.md)) |
 | **Packet length matching** | Expected | Expected (needs a TCAM length field) | Expected | Expected | Verified ([receipt](qualification/amplification-frr-2026-10-19.md)) |
 | **Non-first fragment matching** | Expected (enhanced-ip MPCs) | Expected (IPv4 only) | Untested | Expected | Verified, IPv4 and IPv6 ([receipt](qualification/amplification-frr-2026-10-19.md)) |
+| **ICMP type/code matching** | Documented, not qualified by prefixd: `icmp-type`/`icmp-code`, IPv6 `icmp6-type`/`icmp6-code`; `icmp-code` requires `icmp-type` | Documented, not qualified by prefixd: single values; ports or TCP flags with ICMP type/code are infeasible | Documented, not qualified by prefixd: types 7 and 8, single value only | Documented, not qualified by prefixd: types 7 and 8, single value only | Documented, not qualified by prefixd: parsed and prepared only; no filter installed |
 
 The IOS XR column lists test expectations, not verified capabilities. We have
 not tested IOS XR. See the [release-specific checks](#cisco-ios-xr--import-checklist-no-tested-recipe).
@@ -56,6 +57,15 @@ rustbgpd 0.78.0 and GoBGP 4.10.0, in both families. FRR accepts at most five
 values per component: a rule with more makes it reset the session, so keep
 `guardrails.max_ports` at 5 or lower toward FRR. FRR installed none of these
 rules as a filter.
+
+The ICMP type/code row comes from vendor documentation, not a dated prefixd
+receipt. The existing Junos qualification receipt did not test ICMP types, and
+FRR's result is control-plane receipt without filter installation. Junos
+documents the dependency of `icmp-code` on `icmp-type`, EOS documents ICMP
+type/code with ports or TCP flags as infeasible, IOS XR and SR OS document a
+single value only, and FRR recognizes type/code in its parser, validator and
+PBR preparation. Requalify each router family with a dated receipt before
+claiming support.
 prefixd keeps source-port and fragment matches in separate rules, which EOS
 requires, and matches only IsF (non-first fragments). Expect EOS to reject or
 ignore the IPv6 fragment rule.
@@ -72,6 +82,7 @@ The Nokia column is SR OS, which is untested. SR Linux does not support FlowSpec
 - **Verified** — Has a dated receipt under [`docs/reference/qualification/`](qualification/) (scoped to the exact speaker, router and topology in each receipt)
 - **Reported (GoBGP, no receipt)** — Historical GoBGP lab or community report without a qualification receipt under `docs/reference/qualification/`
 - **Expected** — Vendor documentation indicates support; not yet tested
+- **Documented, not qualified by prefixd** — Vendor documentation describes the capability and its limits; no dated prefixd receipt covers it
 - **Not working** — Tested but not functioning; investigation ongoing
 - **Not supported** — Vendor/platform does not support this feature
 

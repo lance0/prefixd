@@ -515,6 +515,7 @@ guardrails:
   
   # FlowSpec match opt-ins (default false)
   allow_fragment_match: false
+  allow_icmp_type_code_match: false
   allow_packet_length_match: false
   allow_src_prefix_match: false
   allow_tcp_flags_match: false
@@ -646,6 +647,23 @@ set; a violation returns `422` and counts as `reason="InvalidMatch"`.
 Detectors and playbooks do not select TCP flags. See
 [TCP flags matches](api.md#tcp-flags-matches) and the
 [downgrade procedure](../how-to/upgrading.md#tcp-flags-matches-and-downgrade).
+
+`allow_icmp_type_code_match` enables optional exact `icmp_type` and `icmp_code`
+matches on manual discard, police, VPN mark and source-only rules. It defaults
+to `false`; a request carrying either field then returns `422` before persistence
+or speaker RPC, including in dry run, and creation increments
+`prefixd_guardrail_rejections_total{reason="IcmpTypeCodeMatchNotAllowed"}`.
+Disabling the flag prevents new admissions and refuses lifetime extension of
+existing ICMP type/code rules with the same `422`. It does not remove them:
+reconciliation keeps re-announcing each one until it expires or is withdrawn, so
+withdraw them explicitly. Values are one exact byte from 0 through 255; `0` is a
+value, not absence. `icmp_code` requires `icmp_type`, and either field requires
+protocol `icmp` on IPv4 (protocol 1) or `icmpv6` on IPv6 (protocol 58). Neither
+field may share a rule with `dst_ports`, `src_ports`, `tcp_flags`, `fragment` or
+`packet_length`; `src_prefix` is allowed. Invariant failures return `422` and
+count as `reason="InvalidMatch"`. Detectors and playbooks do not select ICMP type
+or code. See [ICMP type and code matches](api.md#icmp-type-and-code-matches) and
+the [downgrade procedure](../how-to/upgrading.md#icmp-type-and-code-matches-and-downgrade).
 
 ### Quotas
 

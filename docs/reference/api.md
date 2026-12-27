@@ -2150,6 +2150,8 @@ could take for a formula has a `'` in front of it.
       "fragment": null,
       "packet_length": null,
       "tcp_flags": null,
+      "icmp_type": null,
+      "icmp_code": null,
       "created_at": "2026-01-18T10:30:00Z",
       "updated_at": "2026-01-18T10:30:00Z",
       "expires_at": "2026-01-18T10:32:00Z",
@@ -2191,6 +2193,11 @@ components.
 `tcp_flags` is the [TCP flags match](#tcp-flags-matches), for example
 `{"set": ["syn"], "not_set": ["ack"]}`, otherwise `null`. Older controllers
 omit it, which means no TCP flags component.
+
+`icmp_type` and `icmp_code` are the
+[ICMP type and code match](#icmp-type-and-code-matches), exact values from 0 to
+255, otherwise `null`. A present `0` is a value, not absence. Older controllers
+omit both fields, which means no ICMP selector.
 
 `origin_mode` records the operation mode that admitted the mitigation:
 `dry-run` for a simulation that prefixd never announced, or `enforced`. It is
@@ -2399,6 +2406,8 @@ event, so the rule is audited under the operator who submitted it.
 | `fragment` | string | no | `"non_first"` matches non-first IP fragments. Discard, police and VPN `mark`; refused for `blackhole` |
 | `packet_length` | object | no | `{"min": N, "max": M}`, an inclusive total IP packet length. Discard, police and VPN `mark`; refused for `blackhole` |
 | `tcp_flags` | object | no | `{"set": [...], "not_set": [...]}`; needs `"protocol": "tcp"` and `guardrails.allow_tcp_flags_match`. See [TCP flags matches](#tcp-flags-matches) |
+| `icmp_type` | integer | no | Exact ICMP type 0-255; needs `"protocol": "icmp"` on IPv4 or `"icmpv6"` on IPv6 and `guardrails.allow_icmp_type_code_match`. Cannot share a rule with `dst_ports`, `src_ports`, `tcp_flags`, `fragment` or `packet_length`. See [ICMP type and code matches](#icmp-type-and-code-matches) |
+| `icmp_code` | integer | no | Exact ICMP code 0-255; requires `icmp_type` and the same protocol, conflict and guardrail rules. See [ICMP type and code matches](#icmp-type-and-code-matches) |
 | `action` | string | yes | `"discard"`, `"police"` or `"blackhole"` (Admin only, see [manual blackhole](#manual-blackhole)) |
 | `confirm_victim_ip` | string | conditional | Required for `"blackhole"`: must exactly equal `victim_ip` |
 | `upstreams` | array | no | Names of transit providers (default `[]`, a local blackhole). A nonempty list is refused for other actions; see [blackhole at transit providers](#blackhole-at-transit-providers) |
@@ -2625,6 +2634,46 @@ type 9 component in any other form fails the inventory read; it is never
 treated as a prefixd rule. Speaker acceptance does not prove router
 installation; qualify your platform first.
 
+#### ICMP type and code matches
+
+`icmp_type` ([RFC 8955 type 7](https://www.rfc-editor.org/rfc/rfc8955.html#section-4.2.2.7))
+and `icmp_code` ([RFC 8955 type 8](https://www.rfc-editor.org/rfc/rfc8955.html#section-4.2.2.8))
+match one exact ICMP type or code value from 0 through 255. Zero is a value:
+`icmp_type: 0` differs from no type, and `icmp_type: 8, icmp_code: 0` differs
+from `icmp_type: 8` alone.
+
+- `icmp_code` requires `icmp_type`; `icmp_type` alone matches every code.
+- Values require `"protocol": "icmp"` on IPv4 (protocol 1) or `"protocol":
+  "icmpv6"` on IPv6 (protocol 58). Any other protocol or address family is
+  refused.
+- Neither field can share a rule with `dst_ports`, `src_ports`, `tcp_flags`,
+  `fragment` or `packet_length`. `src_prefix` is allowed and matches normally.
+- `guardrails.allow_icmp_type_code_match: true` is required. Otherwise preview
+  and creation return `422` with code `icmp_type_code_match_not_allowed` before
+  saving intent or calling the speaker, in either operation mode, and creation
+  increments `prefixd_guardrail_rejections_total` with `reason`
+  `IcmpTypeCodeMatchNotAllowed`. Invariant failures return `422` with code
+  `invalid_match`, counted under `reason` `InvalidMatch`.
+- Values outside 0-255, non-integers and malformed JSON are refused before
+  persistence or speaker RPC.
+
+The fields are available on manual discard, police, VPN `mark` and source-only
+rules. Blackholes and scrubber diversions refuse them with `400`; a diversion's
+return leg never takes them from the request. Detector reports and playbooks
+cannot set them, and an event body carrying `icmp_type` or `icmp_code` behaves as
+before. Both bundled speakers encode the components and report
+`flowspec_match.icmp_type` and `flowspec_match.icmp_code`; a speaker that cannot
+encode either returns `400`. rustbgpd renders an exact value on read-back as
+`==N`, and GoBGP carries one equality item; a local rule with a type 7 or 8
+component in any other form fails the inventory read and is never treated as a
+prefixd rule. Speaker acceptance does not prove router installation; qualify
+your platform first. Older controllers ignore unknown request fields in the
+generic manual FlowSpec path, so a client must confirm authenticated
+`speaker.capabilities.flowspec_match.icmp_type` and `icmp_code` before sending
+either field. Follow the
+[downgrade procedure](../how-to/upgrading.md#icmp-type-and-code-matches-and-downgrade)
+before running an older controller against these rules.
+
 **Response (201 Created):**
 
 Returns the full mitigation object (same shape as [Get Mitigation](#get-mitigation)).
@@ -2652,7 +2701,7 @@ while the controller is stopped.
 | 401 | Authentication required |
 | 403 | A blackhole was requested without the Admin role, including by an operator or ingest token |
 | 409 | Scope already has an active canonical owner or pending withdrawal, or an untracked local route holds a blackhole's prefix, or another injection owner, or none, holds a FlowSpec rule's match |
-| 422 | Guardrail rejection (safelist, quotas, new mitigation rate, prefix length, amplification match invariants and opt-ins, blackhole disabled, victim, TTL and quota checks, etc.) |
+| 422 | Guardrail rejection (safelist, quotas, new mitigation rate, prefix length, amplification and ICMP match invariants and opt-ins, blackhole disabled, victim, TTL and quota checks, etc.) |
 | 500 | Database work timed out before commit (nothing was saved or sent), or retiring a saved mitigation failed after an ownership refusal (the error names it); refresh the mitigation and audit before retrying |
 | 503 | `creation_unknown`: the database did not confirm the save, so the mitigation may exist and be active. Look for it in the mitigations and the audit log before you retry. `standby` and `fence_lost`: see [standby](#standby-controller) |
 
@@ -2705,7 +2754,8 @@ than FlowSpec:
   returns `400` without saving a row or audit entry.
 - **Host route only.** Omit `protocol` (or send `"any"` or `""`),
   `dst_ports`, `src_prefix`, `src_ports`, `fragment`, `packet_length`, `tcp_flags`,
-  `rate_bps` and `expires_at_cap`; any of them returns `400`. The
+  `icmp_type`, `icmp_code`, `rate_bps` and `expires_at_cap`; any of them returns
+  `400`. The
   route is the victim's `/32` or `/128`.
 - **Guardrails.** `blackhole.enabled` must be true, the victim must be owned in
   inventory and pass the [blackhole victim checks](configuration.md#blackhole),
@@ -5416,6 +5466,8 @@ unchanged.
       "flowspec_match": {
         "source_prefix": true,
         "source_ports": true,
+        "icmp_type": true,
+        "icmp_code": true,
         "fragment": true,
         "packet_length": true,
         "tcp_flags": true
@@ -5660,8 +5712,9 @@ rule delivery. `blackhole` reports the unicast blackhole adapter and
 `blackhole_lease` its owner-scoped injection lease
 ([ADR 027](../adr/027-blackhole-mitigations.md)); both are false when absent.
 `flowspec_match` reports which match components the speaker encodes: source
-prefixes and the [amplification matches](../adr/028-amplification-matches.md).
-Each is false when absent. Manual requests can select all these components;
+prefixes, the [amplification matches](../adr/028-amplification-matches.md), TCP
+flags and exact ICMP type and code values. Each is false when absent. Manual
+requests can select all these components;
 playbooks select amplification components only. `detector_unleased` is true
 when enforced detector blackholes run without the injection lease
 (`blackhole.enabled`, a nonempty `blackhole.detector_sources` and either
@@ -7214,8 +7267,9 @@ Every metrics scrape refreshes capabilities from local adapter state without a
 speaker RPC. Capability values match health detail's `speaker.capabilities`:
 `rule_reader`, `peer_observer`, `daemon_health`, `blackhole`, `blackhole_lease`,
 `blackhole_export`, `flowspec_export`, `flowspec_source_prefix`, `flowspec_source_ports`,
-`flowspec_fragment`, `flowspec_packet_length` and `flowspec_tcp_flags` (the last five
-correspond to `flowspec_match` fields). Lease capability identifies backend
+`flowspec_icmp_type`, `flowspec_icmp_code`, `flowspec_fragment`,
+`flowspec_packet_length` and `flowspec_tcp_flags` (the last seven correspond to
+`flowspec_match` fields). Lease capability identifies backend
 support even when leases are disabled. GoBGP reports `0`.
 Capability is availability, not current health, a live lease, export or router
 installation; use the separate lease-state and export series for those stages.
@@ -7643,6 +7697,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `fragment_match_not_allowed` | 422 | Fragment matching is disabled |
 | `packet_length_match_not_allowed` | 422 | Packet-length matching is disabled |
 | `tcp_flags_match_not_allowed` | 422 | TCP flags matching is disabled |
+| `icmp_type_code_match_not_allowed` | 422 | ICMP type and code matching is disabled |
 | `quota_exceeded` | 422 | Active mitigation quota is full |
 | `new_mitigation_rate_exceeded` | 422 | Creation-rate limit is exceeded |
 | `src_prefix_not_allowed` | 422 | Source-prefix matching is disabled |
@@ -8118,7 +8173,9 @@ The wire match's optional `scope` holds identity only; RTs remain attributes.
 
 `POST /v1/vpn/source-rules/preview` and `/v1/vpn/source-rules` accept `scope`,
 `src_prefix`, `protocol`, `action`, optional `rate_bps`, explicit `ttl_seconds`
-and `reason`; creation also requires the Administrator role and
+and `reason`, plus optional `icmp_type` and `icmp_code` under the
+[ICMP match rules](#icmp-type-and-code-matches); creation also requires the
+Administrator role and
 `confirm_destination_any: true`. Destination
 fields are refused. A preview acknowledges `destination: "any"` and `vpn_scope`.
 Source-only supports discard/police with the configured source safeguards,
