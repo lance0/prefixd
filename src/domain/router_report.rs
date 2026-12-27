@@ -34,6 +34,9 @@ const TESTED_VERSIONS: [&str; 1] = ["25.4R1.12"];
 
 /// The clocks may move apart by this much before a report counts as undated.
 const CLOCKS_AGREE: SignedDuration = SignedDuration::from_secs(2);
+/// Far longer than one read and the pass after it. A clock set back by more than those
+/// makes a read from before end before it began, or end in the future.
+const LONGEST_HOLD: Duration = Duration::from_secs(600);
 /// Every rate whose answers were captured: bytes per second, programming text and
 /// filter limit. Not a general Junos rounding rule.
 pub const RATES: [(u64, &str, Option<&str>); 4] = [
@@ -361,6 +364,11 @@ pub struct RouterReports {
     unusable: bool,
     /// The folder could be listed in this pass.
     loaded: bool,
+    /// Both clocks in this pass.
+    clocks: Option<(Timestamp, Instant)>,
+    /// Set after the wall clock went back: a read from before then can seem to begin
+    /// later than it did, by as much, but not later than this.
+    dated_from: Option<Instant>,
 }
 
 /// One enforced rule and one peer whose export of it is committed. A standby, a
@@ -471,6 +479,13 @@ impl RouterReports {
         wall: Timestamp,
         mono: Instant,
     ) -> Self {
+        let set_back = self.clocks.and_then(|(old_wall, old_mono)| {
+            let by_mono = SignedDuration::try_from(mono.saturating_duration_since(old_mono));
+            let by = by_mono.ok()? - wall.duration_since(old_wall);
+            (by > CLOCKS_AGREE).then(|| mono + by.unsigned_abs().min(LONGEST_HOLD))
+        });
+        let dated_from = self.dated_from.max(set_back);
+        let clocks = Some((wall, mono));
         let mut before = self.unread.clone();
         before.extend((self.held.iter()).map(|(name, old)| (name.clone(), Some(old.clone()))));
         // Notes a clock that was set, also while a file cannot be read.
@@ -483,6 +498,8 @@ impl RouterReports {
                 unread: before,
                 unusable: true,
                 loaded: false,
+                clocks,
+                dated_from,
             };
         };
         let mut unread = HashMap::new();
@@ -501,21 +518,21 @@ impl RouterReports {
                 unread.insert(name, old);
                 continue;
             };
-            let standing = if report.finished_at > wall {
-                Standing::Clock
-            } else if !self.loaded || self.unread.contains_key(&name) {
-                Standing::FromBefore
-            } else {
-                Standing::Usable
-            };
-            let new = Held {
+            let mut new = Held {
                 bytes,
                 first_seen: mono,
                 first_seen_at: wall,
                 report,
-                standing,
+                standing: Standing::Usable,
                 clock_was_set: AtomicBool::new(false),
             };
+            if new.report.finished_at > wall
+                || dated_from.is_some_and(|from| new.read_began().is_none_or(|began| began <= from))
+            {
+                new.standing = Standing::Clock;
+            } else if !self.loaded || self.unread.contains_key(&name) {
+                new.standing = Standing::FromBefore;
+            }
             held.insert(name, Arc::new(new));
         }
         Self {
@@ -523,6 +540,8 @@ impl RouterReports {
             unusable: !unread.is_empty(),
             unread,
             loaded: true,
+            clocks,
+            dated_from,
         }
     }
 

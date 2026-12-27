@@ -367,7 +367,8 @@ fn a_report_expires() {
 fn a_clock_that_was_set_makes_the_report_unknown() {
     let old = report(json!([hit()]));
     let mut next = old.clone();
-    next["finished_at"] = json!(at("10:03"));
+    next["started_at"] = json!(at("11:12"));
+    next["finished_at"] = json!(at("11:14"));
     for seconds in [-60, -3, 3, 60] {
         let mut page = Page::of(&old);
         page.pass(10);
@@ -384,6 +385,7 @@ fn a_clock_that_was_set_makes_the_report_unknown() {
         page.wall -= SignedDuration::from_secs(seconds);
         page.load(&[("edge-1", &old)]);
         assert_eq!(page.ask(&plain()), Unknown(Clock), "{seconds}");
+        page.pass(70);
         page.load(&[("edge-1", &next)]);
         assert_eq!(page.ask(&plain()), matching(), "{seconds}");
     }
@@ -391,6 +393,38 @@ fn a_clock_that_was_set_makes_the_report_unknown() {
     page.wall += Duration::from_secs(2);
     page.load(&[("edge-1", &old)]);
     assert_eq!(page.ask(&plain()), matching());
+}
+
+#[test]
+fn a_clock_set_back_before_a_new_report_does_not_date_its_read_later() {
+    for (set_back, noticed) in [(3, false), (3, true), (60, true)] {
+        let mut page = Page::new(at("10:00"));
+        page.pass(6);
+        // The read ran from 10:00 to 10:02 and the export was seen at 10:02.
+        page.wall -= Duration::from_secs(set_back);
+        if noticed {
+            page.load(&[]);
+            page.pass(set_back);
+        }
+        page.load(&[("edge-1", &report(json!([hit()])))]);
+        let export_age = if noticed { 4 + set_back } else { 4 };
+        let new = Rule {
+            export_age,
+            ..plain()
+        };
+        assert_eq!(page.ask(&new), Unknown(Clock), "{set_back} {noticed}");
+        // A read from after it counts.
+        page.pass(set_back + 10);
+        let mut later = report(json!([hit()]));
+        later["started_at"] = json!(page.wall - Duration::from_secs(4));
+        later["finished_at"] = json!(page.wall - Duration::from_secs(2));
+        page.load(&[("edge-1", &later)]);
+        let new = Rule {
+            export_age: export_age + set_back + 10,
+            ..plain()
+        };
+        assert_eq!(page.ask(&new), matching(), "{set_back} {noticed}");
+    }
 }
 
 #[test]
@@ -659,6 +693,7 @@ fn an_unusable_pass_does_not_make_a_report_new() {
         assert_eq!(page.ask(&plain()), Unknown(Clock), "{broken:?}");
 
         // A file that is gone is forgotten.
+        let mut page = Page::of(&old);
         unusable(&mut page);
         page.next(Some(vec![]));
         assert_eq!(page.ask(&plain()), NotChecked(NotCheckedReason::NoReport));

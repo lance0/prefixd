@@ -160,7 +160,9 @@ operator test stays the [test with a receiver](../how-to/router-test-junos.md).
   rule does not count for the same rule made again. The session, the export and the
   15 seconds are measured by the controller's monotonic clock.
 - A report from the future when first seen is rejected for good. So is one when the
-  wall clock and the monotonic clock moved apart by more than 2 seconds since. One
+  wall clock and the monotonic clock moved apart by more than 2 seconds since. After
+  the wall clock went back, a new report counts only when its read must have begun
+  later: that takes as long as the step, at most 10 minutes. One
   already there when the controller starts does not count until the next one replaces it.
   A pass that cannot read the file or list the folder answers "unknown" and changes
   none of this. A report that is new after such a pass waits for the next one too.
