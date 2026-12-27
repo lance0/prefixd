@@ -363,6 +363,33 @@ class Profiles(unittest.TestCase):
                 ["host_ip:", "127.0.0.1", "target:", "50051", "published:", '"1179"'],
             )
 
+    def test_router_check_overlay_keeps_the_key_and_the_database_apart(self):
+        base = self.model("rustbgpd")["services"]
+        model = self.model("rustbgpd", overlay="docker-compose.router-check.yml")
+        services = model["services"]
+        reader = services.pop("router-check")
+        controller = services["prefixd-rustbgpd"]
+        reports = controller["volumes"].pop()
+        self.assertEqual(services, base)
+        self.assertTrue(reports.pop("read_only"))
+        self.assertEqual(reader["image"], controller["image"])
+        settings, shared = reader["volumes"]
+        self.assertEqual(shared, reports)
+        self.assertEqual(settings["target"], "/etc/prefixd-router")
+        self.assertTrue(settings["read_only"])
+        # The reader has no way to the database, the API or their passwords.
+        self.assertEqual(list(reader["networks"]), ["router-check"])
+        self.assertTrue(all("router-check" not in s.get("networks", {}) for s in services.values()))
+        self.assertNotIn("environment", reader)
+        self.assertNotIn("ports", reader)
+        self.assertEqual((reader["user"], reader["cap_drop"]), ("998:999", ["ALL"]))
+        # The reports end with the containers.
+        self.assertEqual(model["volumes"]["router-reports"]["driver_opts"]["type"], "tmpfs")
+        self.assertNotIn(
+            "router-check",
+            self.model("gobgp", overlay="docker-compose.router-check.yml")["services"],
+        )
+
     def test_lab_overlay_adds_frr_without_publishing_bgp_ports(self):
         frr_image = (
             "quay.io/frrouting/frr:10.7.1"

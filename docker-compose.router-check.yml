@@ -1,0 +1,53 @@
+# Optional reader for Junos routers: the rule page then shows which rules each
+# router reports. Enable alongside docker-compose.yml; see
+# docs/how-to/juniper.md#show-the-router-reports-on-the-rule-page.
+# rustbgpd profile only. The reader is not in the network of PostgreSQL and the
+# controller. The controller cannot see the key. They share one folder in memory,
+# which the controller cannot write to.
+services:
+  router-check:
+    # Only for the image, so that the reader always has the controller's version.
+    extends:
+      file: docker-compose.yml
+      service: init
+    profiles: !override [rustbgpd]
+    user: "998:999"
+    entrypoint: ["prefixd-router-check"]
+    command: ["--watch", "--config-dir", "/etc/prefixd-router", "--out-dir", "/run/prefixd-router"]
+    networks: [router-check]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes: !override
+      - type: bind
+        source: ./.prefixd/routers
+        target: /etc/prefixd-router
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: router-reports
+        target: /run/prefixd-router
+        volume:
+          nocopy: true
+    restart: unless-stopped
+
+  prefixd-rustbgpd:
+    volumes:
+      - type: volume
+        source: router-reports
+        target: /run/prefixd-router
+        read_only: true
+        volume:
+          nocopy: true
+
+networks:
+  router-check:
+
+volumes:
+  router-reports:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=32m,uid=998,gid=999,mode=0750

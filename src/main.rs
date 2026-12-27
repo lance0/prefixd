@@ -370,6 +370,10 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(prefixd::scheduler::run_withdrawal_observer(state.clone()));
     tokio::spawn(prefixd::api::handlers::run_observer(state.clone()));
     tokio::spawn(prefixd::scheduler::run_incident_evaluator(state.clone()));
+    tokio::spawn(prefixd::scheduler::run_router_reports(
+        state.clone(),
+        "/run/prefixd-router".into(),
+    ));
     let attacks = tokio::spawn(prefixd::scheduler::run_open_attacks(state.clone()));
     let renewals = tokio::spawn(prefixd::scheduler::run_attack_renewals(state.clone()));
 

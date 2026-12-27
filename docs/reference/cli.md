@@ -66,9 +66,9 @@ before acting.
 ### Repeated reads with --watch
 
 `prefixd-router-check --watch --config-dir DIR --out-dir DIR` reads up to 16
-routers again and again and keeps one report file for each. **Nothing shows
-these reports yet**: the controller and the dashboard do not read them. See
-[setup](../how-to/juniper.md#keep-reading-routers-with---watch).
+routers again and again and keeps one report file for each. The controller loads
+the files in `/run/prefixd-router` and shows what they say on the rule page. See
+[setup](../how-to/juniper.md#show-the-router-reports-on-the-rule-page).
 
 Each file `NAME.json` in the settings folder describes one router. `NAME` has 1
 to 32 lowercase letters, digits or hyphens. Other fields stop the start:

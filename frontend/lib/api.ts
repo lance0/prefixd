@@ -731,6 +731,18 @@ export interface BlackholeExportEvidence {
   error: string | null
 }
 
+/** What the latest report of one router says about a rule: a matching entry, not dropped traffic. */
+export interface RouterEvidence {
+  peer_address: string
+  state: "matching" | "adding" | "refused" | "not_seen" | "unknown" | "not_checked"
+  /** Code for `unknown` and `not_checked`, in words in lib/router-words.ts. */
+  reason: string | null
+  router: string | null
+  version: string | null
+  version_tested: boolean | null
+  read_at: string | null
+}
+
 export type FragmentMatch = "non_first"
 
 export interface PacketLengthRange {
@@ -815,6 +827,8 @@ export interface Mitigation {
   upstreams?: UpstreamLine[]
   /** Detail endpoint only, on active mitigations excluding those recorded as dry-run. */
   export_evidence?: BlackholeExportEvidence | null
+  /** Detail endpoint only: one entry per peer that the rule is exported to now. */
+  router_evidence?: RouterEvidence[] | null
 }
 
 /** What prefixd knows about a route to one transit provider. None of them says that the provider drops anything. */

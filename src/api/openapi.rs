@@ -222,6 +222,8 @@ use crate::error::ApiErrorCode;
             crate::domain::DispositionCounts,
             crate::domain::NotEstablishedPeer,
             crate::domain::UnexportedBlackhole,
+            crate::domain::router_report::RouterEvidence,
+            crate::domain::router_report::RouterState,
             crate::bgp::PeerExport,
             crate::bgp::ExportDisposition,
             crate::domain::LeaseState,
