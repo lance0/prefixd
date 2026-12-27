@@ -476,8 +476,9 @@ does not answer, the line says "Unknown" and everything else goes on.
 
 It uses the account, the key and the pinned host key from above. Only this container
 gets the key. It is not in the network of PostgreSQL and the controller, and the
-controller can only read its reports. In the prefixd folder, create one settings file
-per router. The file name names the router on the page:
+controller can only read its reports. It can still reach ports that the host publishes,
+such as the dashboard, but has no login for them. In the prefixd folder, create one
+settings file per router. The file name names the router on the page:
 
 ```bash
 mkdir -p .prefixd/routers
@@ -535,8 +536,8 @@ Without Compose, run `prefixd-router-check --watch` yourself. See
 [fields, codes and waits](../reference/cli.md#repeated-reads-with---watch).
 
 One external BGP session per router over IPv4 is covered, in the main routing
-instance. Junos Evolved leaves the filter empty, so its accepted rules are never
-`installed`.
+instance. Junos Evolved leaves the filter empty, so its accepted rules stay "Unknown". See
+the [lab run](../reference/qualification/junos-router-reports-2026-12-27.md).
 
 If the router logs commands, each read adds 11 lines, up to 30,000 a day. This
 leaves out the lines that name the account. Four of the 11 do not name it and
