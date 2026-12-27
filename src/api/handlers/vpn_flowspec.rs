@@ -49,6 +49,14 @@ pub struct SourceOnlyVpnRequest {
     pub reason: String,
     #[serde(default)]
     pub confirm_destination_any: bool,
+    /// Optional ICMP type (0-255) for a source-only `icmp` or `icmpv6` rule.
+    #[schema(minimum = 0, maximum = 255)]
+    #[serde(default)]
+    pub icmp_type: Option<u8>,
+    /// Optional ICMP code (0-255); requires `icmp_type`.
+    #[schema(minimum = 0, maximum = 255)]
+    #[serde(default)]
+    pub icmp_code: Option<u8>,
 }
 
 impl SourceOnlyVpnRequest {
@@ -73,6 +81,8 @@ impl SourceOnlyVpnRequest {
             fragment: None,
             packet_length: None,
             tcp_flags: None,
+            icmp_type: self.icmp_type,
+            icmp_code: self.icmp_code,
             action: self.action,
             confirm_victim_ip: None,
             rate_bps: self.rate_bps,

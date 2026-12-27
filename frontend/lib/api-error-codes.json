@@ -37,6 +37,7 @@
   "fence_lost": 503,
   "forbidden": 403,
   "fragment_match_not_allowed": 422,
+  "icmp_type_code_match_not_allowed": 422,
   "ingest_token_forbidden": 403,
   "internal_error": 500,
   "invalid_action": 422,

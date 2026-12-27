@@ -917,6 +917,11 @@ struct MitigationResponse {
     packet_length: Option<PacketLength>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tcp_flags: Option<prefixd::domain::TcpFlagsMatch>,
+    /// ICMP selectors; absent from controllers that predate them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icmp_type: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icmp_code: Option<u8>,
     created_at: String,
     /// When the row last changed; absent from older controllers.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1161,6 +1166,8 @@ impl MitigationResponse {
                 .as_ref()
                 .map(|length| (length.min, length.max)),
             self.tcp_flags.as_ref(),
+            self.icmp_type,
+            self.icmp_code,
         );
         match &self.vpn_scope {
             Some(scope) => format!(
@@ -1453,6 +1460,10 @@ fn vpn_scope_summary(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one summary argument per match component"
+)]
 fn match_summary(
     protocol: Option<u8>,
     src_prefix: Option<&str>,
@@ -1461,6 +1472,8 @@ fn match_summary(
     fragment: Option<&str>,
     packet_length: Option<(u16, u16)>,
     tcp_flags: Option<&prefixd::domain::TcpFlagsMatch>,
+    icmp_type: Option<u8>,
+    icmp_code: Option<u8>,
 ) -> String {
     let join = |ports: &[u16]| {
         ports
@@ -1497,6 +1510,17 @@ fn match_summary(
     }
     if let Some(flags) = tcp_flags {
         parts.push(format!("flags {flags}"));
+    }
+    if let Some(icmp_type) = icmp_type {
+        let icmp = match icmp_code {
+            Some(code) => format!("type {icmp_type} code {code}"),
+            None => format!("type {icmp_type}"),
+        };
+        if matches!(protocol, Some(1 | 58)) {
+            parts[0].push_str(&format!(" {icmp}"));
+        } else {
+            parts.push(format!("icmp {icmp}"));
+        }
     }
     parts.join(" ")
 }
@@ -3834,6 +3858,8 @@ async fn cmd_speaker_routes(client: &Client, format: OutputFormat) -> Result<(),
                     }),
                     nlri.packet_length.map(|length| (length.min, length.max)),
                     nlri.tcp_flags.as_ref(),
+                    nlri.icmp_type,
+                    nlri.icmp_code,
                 );
                 let actions = rule
                     .actions
@@ -7384,6 +7410,20 @@ mod tests {
                 "tcp_flags": { "set": ["syn", "ack"] }
             })),
             "tcp from 203.0.113.1/32 flags SYN+ACK"
+        );
+        assert_eq!(
+            summary(serde_json::json!({ "protocol": 1, "dst_ports": [], "icmp_type": 8 })),
+            "icmp type 8"
+        );
+        assert_eq!(
+            summary(serde_json::json!({
+                "protocol": 1, "dst_ports": [], "icmp_type": 8, "icmp_code": 0
+            })),
+            "icmp type 8 code 0"
+        );
+        assert_eq!(
+            summary(serde_json::json!({ "protocol": 58, "dst_ports": [], "icmp_type": 0 })),
+            "icmpv6 type 0"
         );
     }
 

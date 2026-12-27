@@ -1318,7 +1318,7 @@ const refusalStatus = {
   ttl_out_of_bounds: 422, attack_age_exceeded: 422, lifetime_cap_exceeded: 422, prefix_length_violation: 422,
   safelisted: 422, not_owned: 422, too_many_ports: 422, too_many_source_ports: 422,
   invalid_match: 422, fragment_match_not_allowed: 422, packet_length_match_not_allowed: 422,
-  tcp_flags_match_not_allowed: 422, quota_exceeded: 422, new_mitigation_rate_exceeded: 422,
+  tcp_flags_match_not_allowed: 422, icmp_type_code_match_not_allowed: 422, quota_exceeded: 422, new_mitigation_rate_exceeded: 422,
   src_prefix_not_allowed: 422, detector_prefix_not_allowed: 422, detector_prefix_source_not_allowed: 422,
   prefix_match_requires_ports: 422, prefix_blackhole_not_allowed: 422, no_allowed_ports: 422,
   destination_ports_required: 422, blackhole_disabled: 422, invalid_blackhole: 422,

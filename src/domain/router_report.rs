@@ -551,6 +551,8 @@ fn expected(rule: &ExportedRule<'_>) -> Option<(IpAddr, RowMatch, u64)> {
         || c.fragment.is_some()
         || c.packet_length.is_some()
         || c.tcp_flags.is_some()
+        || c.icmp_type.is_some()
+        || c.icmp_code.is_some()
     {
         return None;
     }

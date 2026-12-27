@@ -491,6 +491,10 @@ pub struct MitigationResponse {
     /// TCP flags (RFC 8955 type 9); otherwise null
     #[schema(example = json!({"set": ["syn"], "not_set": ["ack"]}))]
     pub tcp_flags: Option<TcpFlagsMatch>,
+    /// ICMP type (0-255) for a manual ICMP rule; otherwise null. `0` is a value.
+    pub icmp_type: Option<u8>,
+    /// ICMP code (0-255) for a manual ICMP rule; otherwise null. `0` is a value.
+    pub icmp_code: Option<u8>,
     /// When the mitigation was created
     pub created_at: String,
     /// When the mitigation was last updated
@@ -780,6 +784,8 @@ impl MitigationResponse {
             fragment: m.match_criteria.fragment,
             packet_length: m.match_criteria.packet_length,
             tcp_flags: m.match_criteria.tcp_flags.clone(),
+            icmp_type: m.match_criteria.icmp_type,
+            icmp_code: m.match_criteria.icmp_code,
             created_at: crate::time::rfc3339(m.created_at),
             updated_at: crate::time::rfc3339(m.updated_at),
             expires_at: crate::time::rfc3339(m.expires_at),
@@ -1240,6 +1246,19 @@ pub struct CreateMitigationRequest {
     #[schema(example = json!({"set": ["syn", "ack"]}))]
     #[serde(default)]
     tcp_flags: Option<TcpFlagsMatch>,
+    /// ICMP type (RFC 8955 type 7, RFC 8956 section 3.4), an exact value 0-255.
+    /// Needs protocol `icmp` on IPv4 or `icmpv6` on IPv6,
+    /// no ports, TCP flags, fragment or packet_length, and
+    /// `guardrails.allow_icmp_type_code_match`. Discard, police and VPN mark.
+    #[serde(default)]
+    #[schema(minimum = 0, maximum = 255)]
+    icmp_type: Option<u8>,
+    /// ICMP code (RFC 8955 type 8, RFC 8956 section 3.5), an exact value 0-255.
+    /// Requires `icmp_type` and the same protocol,
+    /// conflict and guardrail rules as `icmp_type`.
+    #[serde(default)]
+    #[schema(minimum = 0, maximum = 255)]
+    icmp_code: Option<u8>,
     /// discard, police, mark (VPN destination only), or blackhole. A blackhole drops all traffic to the victim
     /// and requires the Admin role, a nonempty reason and `confirm_victim_ip`.
     #[schema(value_type = ActionType)]
@@ -5474,7 +5493,7 @@ pub async fn get_mitigation(
         (status = 400, description = "Invalid input, including a NUL in reason, malformed or unaligned destination CIDRs, ambiguous or incomplete subnet ownership, an unsupported action/rate, protocol/address-family mismatch, a match component the selected speaker cannot encode, a blackhole whose confirmation differs or that carries match fields, an unknown field or an unknown provider, or `untested_provider_confirmation_required`"),
         (status = 403, description = "A blackhole requires the Admin role; operator tokens map to Operator"),
         (status = 409, description = "Conflicting owner, pending withdrawal, an untracked local blackhole route at the prefix, or a FlowSpec match held at the speaker by another injection owner or by none"),
-        (status = 422, description = "Guardrail rejection, including destination prefix bounds, any safelist overlap, match invariants, source-prefix/fragment/packet-length opt-ins, port-list limits, blackhole eligibility, TTL and quota checks"),
+        (status = 422, description = "Guardrail rejection, including destination prefix bounds, any safelist overlap, match invariants, source-prefix/fragment/packet-length/TCP-flags/ICMP opt-ins, port-list limits, blackhole eligibility, TTL and quota checks"),
         (status = 500, description = "Database work timed out; a timeout before commit saved and sent nothing, while a later failure names the mitigation that was saved and may be active. Refresh the mitigation and audit before retrying"),
         (status = 503, description = "`creation_unknown`: the database did not confirm the save, so the mitigation may exist and be active; look for it in the mitigations and the audit log before you retry. Or the controller is in standby or lost its fence"),
     )
@@ -5705,12 +5724,14 @@ async fn create_blackhole(
         || req.fragment.is_some()
         || req.packet_length.is_some()
         || req.tcp_flags.is_some()
+        || req.icmp_type.is_some()
+        || req.icmp_code.is_some()
         || req.rate_bps.is_some()
         || req.dscp.is_some()
         || req.expires_at_cap.is_some()
     {
         return AppError(PrefixdError::InvalidRequest(
-            "a blackhole takes no protocol, dst_ports, src_prefix, src_ports, fragment, packet_length, tcp_flags, rate_bps, dscp or expires_at_cap".into(),
+            "a blackhole takes no protocol, dst_ports, src_prefix, src_ports, fragment, packet_length, tcp_flags, icmp_type, icmp_code, rate_bps, dscp or expires_at_cap".into(),
         )).into_response();
     }
     if let Err(error) = upstreams::validate_lengths(&operator_id, &req.reason) {

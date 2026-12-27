@@ -2271,6 +2271,21 @@ playbooks:
         assert!(error.contains("unknown field `detector`"), "{error}");
     }
 
+    #[test]
+    fn playbook_rules_cannot_select_icmp_type_or_code() {
+        for field in ["icmp_type: 8", "icmp_code: 0"] {
+            let yaml = format!(
+                "playbooks:\n  - name: amp\n    match: {{vector: udp_amplification}}\n    steps:\n      - ttl_seconds: 300\n        rules:\n          - match: {{src_ports: [53], {field}}}\n            action: discard\n"
+            );
+            let error = Playbooks::from_yaml(&yaml).unwrap_err().to_string();
+            let name = field.split(':').next().unwrap();
+            assert!(
+                error.contains(&format!("unknown field `{name}`")),
+                "{field}: {error}"
+            );
+        }
+    }
+
     /// A blackhole drops all traffic, so it never combines with `rules` or an
     /// amplification playbook, on load, validation and save.
     #[test]

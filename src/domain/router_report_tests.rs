@@ -471,6 +471,8 @@ fn other_kinds_of_rules_are_not_checked() {
         json!({"fragment": "non_first"}),
         json!({"packet_length": {"min": 104, "max": 1500}}),
         json!({"tcp_flags": {"set": ["syn"]}, "protocol": 6}),
+        json!({"protocol": 1, "dst_ports": [], "icmp_type": 8}),
+        json!({"protocol": 58, "dst_ports": [], "icmp_type": 128, "icmp_code": 0}),
     ]
     .map(rule)
     .into();

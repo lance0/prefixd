@@ -378,6 +378,8 @@ pub(super) async fn prepare_manual_flowspec(
                 fragment: req.fragment,
                 packet_length: req.packet_length,
                 tcp_flags: req.tcp_flags,
+                icmp_type: req.icmp_type,
+                icmp_code: req.icmp_code,
             },
             action_type,
             action_params: ActionParams {
@@ -2234,6 +2236,329 @@ mod tests {
             entry.details.get("destination_owned").is_none(),
             "{:?}",
             entry.details
+        );
+    }
+
+    fn icmp_body(
+        victim: &str,
+        protocol: &str,
+        icmp_type: Option<u8>,
+        icmp_code: Option<u8>,
+    ) -> Value {
+        let mut body = json!({
+            "victim_ip": victim, "protocol": protocol, "dst_ports": [],
+            "action": "discard", "ttl_seconds": 300, "reason": "operator icmp"
+        });
+        if let Some(value) = icmp_type {
+            body["icmp_type"] = json!(value);
+        }
+        if let Some(value) = icmp_code {
+            body["icmp_code"] = json!(value);
+        }
+        body
+    }
+
+    #[tokio::test]
+    async fn icmp_type_code_preview_create_and_zero_values() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        for (victim, protocol, icmp_type, icmp_code, source) in [
+            ("203.0.113.10", "icmp", 0, None, None),
+            ("203.0.113.10", "icmp", 8, Some(0), None),
+            ("203.0.113.10", "icmp", 8, Some(1), Some("198.51.100.9/24")),
+            ("2001:0DB8::10", "icmpv6", 128, Some(0), None),
+        ] {
+            let mut settings = Fixture::settings();
+            settings.guardrails.allow_icmp_type_code_match = true;
+            let fixture = Fixture::new(settings, FlowSpecMatchSupport::ALL);
+            let mut body = icmp_body(victim, protocol, Some(icmp_type), icmp_code);
+            if let Some(source) = source {
+                body["src_prefix"] = json!(source);
+            }
+            let (status, preview) = fixture.post("/v1/mitigations/preview", &body).await;
+            assert_eq!(status, StatusCode::OK, "{preview}");
+            assert_eq!(preview["outcome"], "admissible");
+            assert_eq!(preview["candidate"]["scope"]["icmp_type"], json!(icmp_type));
+            match icmp_code {
+                Some(code) => {
+                    assert_eq!(preview["candidate"]["scope"]["icmp_code"], json!(code))
+                }
+                None => assert!(preview["candidate"]["scope"].get("icmp_code").is_none()),
+            }
+            fixture.assert_no_mutations().await;
+            let (status, created) = fixture.post("/v1/mitigations", &body).await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            assert_eq!(created["icmp_type"], json!(icmp_type));
+            assert_eq!(created["icmp_code"], json!(icmp_code));
+            let saved = fixture
+                .repo
+                .active_mitigations_for_pop(&fixture.state.settings.pop)
+                .await
+                .unwrap()
+                .remove(0);
+            assert_eq!(saved.match_criteria.icmp_type, Some(icmp_type));
+            assert_eq!(saved.match_criteria.icmp_code, icmp_code);
+            assert_eq!(
+                saved.match_criteria.protocol,
+                Some(if protocol == "icmp" { 1 } else { 58 })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn icmp_type_code_refusals_never_mutate() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        let valid = icmp_body("203.0.113.10", "icmp", Some(8), Some(0));
+        let fixture = Fixture::new(Fixture::settings(), FlowSpecMatchSupport::ALL);
+        for path in ["/v1/mitigations/preview", "/v1/mitigations"] {
+            let (status, body) = fixture.post(path, &valid).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert_eq!(body["code"], "icmp_type_code_match_not_allowed");
+        }
+        fixture.assert_no_mutations().await;
+        let rejections = crate::observability::metrics::GUARDRAIL_REJECTIONS
+            .with_label_values(&["IcmpTypeCodeMatchNotAllowed"]);
+        let before = rejections.get();
+        let (status, body) = fixture.post("/v1/mitigations", &valid).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(rejections.get(), before + 1.0);
+
+        let mut settings = Fixture::settings();
+        settings.guardrails.allow_icmp_type_code_match = true;
+        let cases = [
+            (
+                icmp_body("203.0.113.10", "icmp", None, Some(0)),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_match",
+                "requires an ICMP type match",
+            ),
+            (
+                json!({"victim_ip":"203.0.113.10","protocol":"udp","dst_ports":[53],
+                    "icmp_type":8,"action":"discard","ttl_seconds":300,"reason":"icmp udp"}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_match",
+                "require protocol 1 (ICMP) on IPv4",
+            ),
+            (
+                icmp_body("2001:db8::10", "icmp", Some(8), None),
+                StatusCode::BAD_REQUEST,
+                "validation_failed",
+                "does not match victim IP address family",
+            ),
+            (
+                icmp_body("203.0.113.10", "icmpv6", Some(8), None),
+                StatusCode::BAD_REQUEST,
+                "validation_failed",
+                "does not match victim IP address family",
+            ),
+            (
+                {
+                    let mut body = icmp_body("203.0.113.10", "icmp", Some(8), None);
+                    body["src_ports"] = json!([123]);
+                    body
+                },
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_match",
+                "cannot share a rule with source ports",
+            ),
+            (
+                {
+                    let mut body = icmp_body("203.0.113.10", "icmp", Some(8), None);
+                    body["fragment"] = json!("non_first");
+                    body
+                },
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_match",
+                "cannot share a rule with fragment match",
+            ),
+            (
+                {
+                    let mut body = icmp_body("203.0.113.10", "icmp", Some(8), None);
+                    body["packet_length"] = json!({"min": 100, "max": 200});
+                    body
+                },
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_match",
+                "cannot share a rule with packet length",
+            ),
+            (
+                {
+                    let mut body = icmp_body("203.0.113.10", "icmp", Some(8), None);
+                    body["tcp_flags"] = json!({"set": ["syn"]});
+                    body
+                },
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_match",
+                "TCP flags match requires protocol 6",
+            ),
+            (
+                {
+                    let mut body = icmp_body("203.0.113.10", "icmp", Some(8), None);
+                    body["dst_ports"] = json!([80]);
+                    body
+                },
+                StatusCode::BAD_REQUEST,
+                "validation_failed",
+                "cannot be combined with dst_ports",
+            ),
+        ];
+        for (body, expected_status, expected_code, expected_error) in cases {
+            let fixture = Fixture::new(settings.clone(), FlowSpecMatchSupport::ALL);
+            for path in ["/v1/mitigations/preview", "/v1/mitigations"] {
+                let (status, response) = fixture.post(path, &body).await;
+                assert_eq!(status, expected_status, "{path} {body}: {response}");
+                if path.ends_with("/preview") {
+                    assert_eq!(response["code"], expected_code, "{response}");
+                    assert!(
+                        response["reason"]
+                            .as_str()
+                            .is_some_and(|reason| reason.contains(expected_error)),
+                        "{response}"
+                    );
+                } else {
+                    assert_eq!(response["code"], expected_code, "{response}");
+                    assert!(
+                        response["error"]
+                            .as_str()
+                            .is_some_and(|error| error.contains(expected_error)),
+                        "{response}"
+                    );
+                }
+                fixture.assert_no_mutations().await;
+            }
+        }
+        for body in [
+            {
+                let mut body = icmp_body("203.0.113.10", "icmp", Some(8), None);
+                body["icmp_type"] = json!(256);
+                body
+            },
+            {
+                let mut body = icmp_body("203.0.113.10", "icmp", Some(8), None);
+                body["icmp_type"] = json!("8");
+                body
+            },
+            {
+                let mut body = icmp_body("203.0.113.10", "icmp", Some(8), Some(0));
+                body["icmp_code"] = json!(-1);
+                body
+            },
+        ] {
+            let fixture = Fixture::new(settings.clone(), FlowSpecMatchSupport::ALL);
+            for path in ["/v1/mitigations/preview", "/v1/mitigations"] {
+                let (status, response) = fixture.post(path, &body).await;
+                assert_eq!(
+                    status,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{path} {response}"
+                );
+                fixture.assert_no_mutations().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn icmp_capability_refusal_precedes_persistence_and_rpc() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        let mut settings = Fixture::settings();
+        settings.guardrails.allow_icmp_type_code_match = true;
+        for (support, icmp_code, component) in [
+            (
+                FlowSpecMatchSupport {
+                    icmp_type: false,
+                    ..FlowSpecMatchSupport::ALL
+                },
+                None,
+                "ICMP type",
+            ),
+            (
+                FlowSpecMatchSupport {
+                    icmp_code: false,
+                    ..FlowSpecMatchSupport::ALL
+                },
+                Some(0),
+                "ICMP code",
+            ),
+        ] {
+            let fixture = Fixture::new(settings.clone(), support);
+            let body = icmp_body("203.0.113.10", "icmp", Some(8), icmp_code);
+            for path in ["/v1/mitigations/preview", "/v1/mitigations"] {
+                let (status, response) = fixture.post(path, &body).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {response}");
+                let text = response["error"]
+                    .as_str()
+                    .or_else(|| response["reason"].as_str())
+                    .unwrap();
+                assert!(
+                    text.contains(&format!(
+                        "the selected speaker cannot encode the {component} match"
+                    )),
+                    "{response}"
+                );
+                fixture.assert_no_mutations().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn icmp_type_code_vpn_mark_and_source_only_paths() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        let mut settings = vpn_settings();
+        settings.guardrails.allow_icmp_type_code_match = true;
+        let fixture = Fixture::new(settings.clone(), FlowSpecMatchSupport::ALL);
+        let mark = json!({"scope":"TRANSIT","rule":{
+            "victim_ip":"203.0.113.10","protocol":"icmp","dst_ports":[],
+            "icmp_type":8,"icmp_code":0,"action":"mark","dscp":46,
+            "ttl_seconds":60,"reason":"mark icmp echo"}});
+        let (status, preview) = fixture.post("/v1/vpn/mitigations/preview", &mark).await;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(preview["candidate"]["scope"]["icmp_type"], 8);
+        assert_eq!(preview["candidate"]["scope"]["icmp_code"], 0);
+        fixture.assert_no_mutations().await;
+        let (status, created) = fixture.post("/v1/vpn/mitigations", &mark).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["action_type"], "mark");
+        assert_eq!(created["dscp"], 46);
+        assert_eq!(created["icmp_type"], 8);
+        assert_eq!(created["icmp_code"], 0);
+
+        let fixture = Fixture::new(settings, FlowSpecMatchSupport::ALL);
+        let source = json!({
+            "scope":"TRANSIT6","src_prefix":"2001:db9::7/64","protocol":"icmpv6",
+            "icmp_type":128,"icmp_code":0,"action":"discard","ttl_seconds":60,
+            "reason":"block icmpv6 source","confirm_destination_any":true});
+        let (status, preview) = fixture.post("/v1/vpn/source-rules/preview", &source).await;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(preview["candidate"]["destination"], "any");
+        assert_eq!(preview["candidate"]["scope"]["icmp_type"], 128);
+        assert_eq!(preview["candidate"]["scope"]["icmp_code"], 0);
+        fixture.assert_no_mutations().await;
+        let (status, created) = fixture.post("/v1/vpn/source-rules", &source).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["protocol"], 58);
+        assert_eq!(created["icmp_type"], 128);
+        assert_eq!(created["icmp_code"], 0);
+
+        let mut invalid = source;
+        invalid.as_object_mut().unwrap().remove("icmp_type");
+        let (status, response) = fixture.post("/v1/vpn/source-rules/preview", &invalid).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
+        assert_eq!(response["code"], "invalid_match");
+        assert_eq!(
+            fixture
+                .repo
+                .active_mitigations_for_pop(&fixture.state.settings.pop)
+                .await
+                .unwrap()
+                .len(),
+            1
         );
     }
 }

@@ -1475,6 +1475,91 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn icmp_withdrawal_keeps_its_stored_rule_through_a_timed_out_retry() {
+        use crate::bgp::GUARDED_RPC_DEADLINE;
+        let repo = MockRepository::new();
+        let mut mitigation = mitigation("192.0.2.10/32");
+        mitigation.match_criteria = MatchCriteria {
+            dst_prefix: "192.0.2.10/32".into(),
+            protocol: Some(1),
+            dst_ports: Vec::new(),
+            icmp_type: Some(8),
+            icmp_code: Some(0),
+            ..Default::default()
+        };
+        mitigation.scope_hash = mitigation.match_criteria.compute_scope_hash();
+        repo.insert_mitigation(&mitigation).await.unwrap();
+        let request = request_withdrawal(
+            &repo,
+            &mitigation,
+            false,
+            "operator",
+            "alice",
+            "ICMP echo request".into(),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        let frozen = request.flowspec_rule().unwrap();
+        assert_eq!(frozen.nlri.icmp_type, Some(8));
+        assert_eq!(frozen.nlri.icmp_code, Some(0));
+        assert!(request.rule_json.contains(r#""icmp_type":8"#));
+        assert!(request.rule_json.contains(r#""icmp_code":0"#));
+        let started = tokio::time::Instant::now();
+        let error = execute_withdrawal(
+            &repo,
+            &mute(),
+            false,
+            &request,
+            None,
+            RetryPolicy::Bounded,
+            crate::fence::fixture::turn(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, PrefixdError::BgpWithdrawalFailed(_)),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() <= GUARDED_RPC_DEADLINE + std::time::Duration::from_millis(10),
+            "{:?}",
+            started.elapsed()
+        );
+        let pending = repo
+            .pending_withdrawal(request.operation_id, &request.pop)
+            .await
+            .unwrap()
+            .expect("a timed-out ICMP delete stays pending");
+        assert_eq!(pending.nlri_hash, request.nlri_hash);
+        assert!(pending.rule_json.contains(r#""icmp_type":8"#));
+        assert!(pending.rule_json.contains(r#""icmp_code":0"#));
+
+        let speaker = MockAnnouncer::new();
+        speaker
+            .announce(
+                &mitigation_rule(&mitigation).unwrap(),
+                crate::fence::fixture::auth(),
+            )
+            .await
+            .unwrap();
+        execute_withdrawal(
+            &repo,
+            &speaker,
+            false,
+            &request,
+            None,
+            RetryPolicy::Durable,
+            crate::fence::fixture::turn(),
+        )
+        .await
+        .unwrap();
+        assert!(speaker.list_active().await.unwrap().is_empty());
+        assert!(repo.pending_withdrawals(None).await.unwrap().is_empty());
+    }
+
     /// Completing one request must not read every pending request: the lookup is
     /// by operation ID, so the cost does not grow with the pending set.
     #[tokio::test]
@@ -2124,6 +2209,77 @@ mod tests {
         }
     }
 
+    /// ICMP values are exact: zero is a value, and type-only differs from
+    /// type with code 0 and from another code. Computed independently from the
+    /// documented extended identity byte layout.
+    #[test]
+    fn icmp_identity_is_pinned_and_distinguishes_type_and_code() {
+        let mut v4_type = amplification_criteria("192.0.2.10/32");
+        v4_type.protocol = Some(1);
+        v4_type.icmp_type = Some(8);
+        let mut v4_type_zero = amplification_criteria("192.0.2.10/32");
+        v4_type_zero.protocol = Some(1);
+        v4_type_zero.icmp_type = Some(0);
+        let mut v4_code_zero = v4_type.clone();
+        v4_code_zero.icmp_code = Some(0);
+        let mut v4_code_one = v4_type.clone();
+        v4_code_one.icmp_code = Some(1);
+        let mut v4_code_two = v4_type.clone();
+        v4_code_two.icmp_code = Some(2);
+        let mut v6_both = amplification_criteria("2001:db8::1/128");
+        v6_both.protocol = Some(58);
+        v6_both.icmp_type = Some(128);
+        v6_both.icmp_code = Some(0);
+        let mut v4_source = v4_code_zero.clone();
+        v4_source.src_prefix = Some("198.51.100.0/24".into());
+        let mut vpn_v4 = v4_code_zero.clone();
+        vpn_v4.scope = Some(
+            super::super::VpnScopeSnapshot::new(
+                "TRANSIT",
+                super::super::VpnFlowSpecIdentity::new(
+                    super::super::VpnFlowSpecFamily::Ipv4,
+                    "64500:40",
+                )
+                .unwrap(),
+                &["64500:777".into()],
+            )
+            .unwrap(),
+        );
+        let mut vpn_v6 = v6_both.clone();
+        vpn_v6.scope = Some(
+            super::super::VpnScopeSnapshot::new(
+                "TRANSIT",
+                super::super::VpnFlowSpecIdentity::new(
+                    super::super::VpnFlowSpecFamily::Ipv6,
+                    "64500:41",
+                )
+                .unwrap(),
+                &["64500:778".into()],
+            )
+            .unwrap(),
+        );
+        for (criteria, pinned) in [
+            (v4_type, "4192d9be9c9afbd59adc209fc91e9b65"),
+            (v4_type_zero, "4239ebccc378e99546d3312c8f8f9be7"),
+            (v4_code_zero, "67f1dfe7b401e83d2f8285efa984ab71"),
+            (v4_code_one, "13dd8f38de492d10015fc0306196c44c"),
+            (v4_code_two, "917124fcc6b497e2fa739231ebd1fad7"),
+            (v6_both, "b12ad5e4093284326aecbd9eb226a1d4"),
+            (v4_source, "bc38e0e388f6673a5a6aa141ebb4483e"),
+            (vpn_v4, "fde5696b5ab6fc6f4e8ffb2925d02918"),
+            (vpn_v6, "e1e5449fa45ad88792ebcad06077c569"),
+        ] {
+            FlowSpecNlri::from(&criteria).validate().unwrap();
+            assert_eq!(criteria.compute_scope_hash(), pinned);
+            let rule =
+                MitigationRoute::new(ActionType::Discard, &criteria, &ActionParams::default())
+                    .into_flowspec()
+                    .unwrap();
+            assert_eq!(rule.nlri_hash(), pinned);
+            assert_eq!(ownership_key(&rule), pinned);
+        }
+    }
+
     #[tokio::test]
     async fn source_prefix_identity_ownership_and_withdrawal_are_exact() {
         let repo = MockRepository::new();
@@ -2204,6 +2360,74 @@ mod tests {
             }
         }
         assert!(writer.list_active().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn icmp_rules_differ_by_code_and_withdraw_only_the_stored_rule() {
+        let repo = MockRepository::new();
+        let writer = MockAnnouncer::new();
+        let mut owners = Vec::new();
+        for (icmp_type, icmp_code) in [(8, Some(1)), (8, Some(2))] {
+            let mut owner = mitigation("192.0.2.10/32");
+            owner.match_criteria = MatchCriteria {
+                dst_prefix: "192.0.2.10/32".into(),
+                protocol: Some(1),
+                dst_ports: Vec::new(),
+                icmp_type: Some(icmp_type),
+                icmp_code,
+                ..Default::default()
+            };
+            owner.scope_hash = owner.match_criteria.compute_scope_hash();
+            repo.insert_mitigation(&owner).await.unwrap();
+            writer
+                .announce(
+                    &mitigation_rule(&owner).unwrap(),
+                    crate::fence::fixture::auth(),
+                )
+                .await
+                .unwrap();
+            owners.push(owner);
+        }
+        assert_eq!(writer.list_active().await.unwrap().len(), 2);
+        let first = &owners[0];
+        let request = request_withdrawal(
+            &repo,
+            first,
+            false,
+            "operator",
+            "alice",
+            "icmp code 1".into(),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        let frozen = request.flowspec_rule().unwrap();
+        assert_eq!(frozen.nlri.icmp_type, Some(8));
+        assert_eq!(frozen.nlri.icmp_code, Some(1));
+        assert_eq!(request.ownership_key().unwrap(), first.scope_hash);
+        execute_withdrawal(
+            &repo,
+            &writer,
+            false,
+            &request,
+            None,
+            RetryPolicy::Durable,
+            crate::fence::fixture::turn(),
+        )
+        .await
+        .unwrap();
+        let remaining = writer.list_active().await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].nlri.icmp_code, Some(2));
+        assert_eq!(
+            remaining[0].nlri_hash(),
+            mitigation_rule(&owners[1]).unwrap().nlri_hash()
+        );
+        let left = FlowSpecNlri::from(&owners[0].match_criteria);
+        let right = FlowSpecNlri::from(&owners[1].match_criteria);
+        assert!(!writer.matches_nlri(&left, &right).unwrap());
+        assert!(!writer.matches_nlri(&right, &left).unwrap());
     }
 
     #[tokio::test]
@@ -2355,6 +2579,8 @@ mod tests {
         for json in [
             r#"{"dst_prefix":"192.0.2.10/32","protocol":17,"dst_ports":[],"src_ports":[123,389],"packet_length":{"min":468,"max":65535}}"#,
             r#"{"dst_prefix":"192.0.2.10/32","protocol":17,"dst_ports":[],"fragment":"non_first"}"#,
+            r#"{"dst_prefix":"192.0.2.10/32","protocol":1,"dst_ports":[],"icmp_type":8,"icmp_code":0}"#,
+            r#"{"dst_prefix":"192.0.2.10/32","protocol":1,"dst_ports":[],"icmp_type":0}"#,
         ] {
             let criteria: MatchCriteria = serde_json::from_str(json).unwrap();
             assert_eq!(serde_json::to_string(&criteria).unwrap(), json);
@@ -2363,7 +2589,9 @@ mod tests {
         }
         // An unknown key would widen the rule if ignored.
         for json in [
-            r#"{"dst_prefix":"192.0.2.10/32","protocol":17,"dst_ports":[],"icmp_type":8}"#,
+            r#"{"dst_prefix":"192.0.2.10/32","protocol":17,"dst_ports":[],"icmp_type":256}"#,
+            r#"{"dst_prefix":"192.0.2.10/32","protocol":17,"dst_ports":[],"icmp_code":-1}"#,
+            r#"{"dst_prefix":"192.0.2.10/32","protocol":1,"dst_ports":[],"icmp_type_extra":8}"#,
             r#"{"dst_prefix":"192.0.2.10/32","protocol":17,"dst_ports":[],"src_ports":[123],"packet_length":{"min":468,"max":65535,"step":1}}"#,
             r#"{"dst_prefix":"192.0.2.10/32","protocol":17,"dst_ports":[],"fragment":"first"}"#,
         ] {

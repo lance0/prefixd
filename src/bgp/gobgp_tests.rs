@@ -1477,6 +1477,106 @@ async fn tcp_flags_encode_and_read_back_exactly() {
     }
 }
 
+#[tokio::test]
+async fn icmp_type_and_code_encode_and_read_back_strictly() {
+    let fake = Fake::default();
+    let adds = fake.adds.clone();
+    let (speaker, _server) = serve(fake).await;
+    for (prefix, protocol, icmp_type, icmp_code) in [
+        ("192.0.2.1/32", 1, 8, Some(0)),
+        ("192.0.2.1/32", 1, 0, None),
+        ("192.0.2.1/32", 1, 13, Some(1)),
+        ("192.0.2.1/32", 1, 13, Some(2)),
+        ("2001:db8::1/128", 58, 128, Some(0)),
+        ("2001:db8::1/128", 58, 0, None),
+    ] {
+        let mut r = rule(prefix);
+        r.nlri.protocol = Some(protocol);
+        r.nlri.dst_ports.clear();
+        r.nlri.icmp_type = Some(icmp_type);
+        r.nlri.icmp_code = icmp_code;
+        speaker
+            .announce(&r, crate::fence::fixture::auth())
+            .await
+            .unwrap();
+        let add = adds.lock().unwrap().pop().unwrap().path.unwrap();
+        let sent = items(&add);
+        let mut expected = vec![(1, vec![]), (3, vec![(0x81, protocol.into())])];
+        expected.push((7, vec![(0x01, icmp_type.into())]));
+        if let Some(code) = icmp_code {
+            expected.push((8, vec![(0x01, code.into())]));
+        }
+        assert_eq!(sent, expected);
+        let mut observed = add;
+        gobgp_read_back(&mut observed);
+        let decoded = speaker.parse_flowspec_path(&observed).unwrap();
+        assert_eq!(decoded.nlri.icmp_type, Some(icmp_type));
+        assert_eq!(decoded.nlri.icmp_code, icmp_code);
+        assert_eq!(decoded.nlri_hash(), r.nlri_hash());
+        assert!(speaker.matches_nlri(&r.nlri, &decoded.nlri).unwrap());
+    }
+    let base_rule = FlowSpecRule::new(
+        FlowSpecNlri {
+            dst_prefix: "192.0.2.1/32".into(),
+            protocol: Some(1),
+            icmp_type: Some(13),
+            icmp_code: Some(1),
+            ..Default::default()
+        },
+        FlowSpecAction::discard(),
+    );
+    let mut base = speaker.build_flowspec_path(&base_rule).unwrap();
+    gobgp_read_back(&mut base);
+    assert!(speaker.parse_flowspec_path(&base).is_ok());
+    let mutations: &[fn(&mut Path)] = &[
+        |p| component(p, 2).items[0].op = 0x80,
+        |p| component(p, 2).items[0].op = 0x83,
+        |p| component(p, 2).items[0].op = 0x02,
+        |p| component(p, 2).items[0].op = 0xc1,
+        |p| component(p, 2).items[0].value = 0x100,
+        |p| component(p, 2).items.clear(),
+        |p| {
+            let extra = component(p, 2).items[0];
+            component(p, 2).items.push(FlowSpecComponentItem {
+                op: 0x01,
+                value: extra.value,
+            });
+        },
+        |p| component(p, 3).items[0].op = 0x01,
+        |p| component(p, 3).items[0].op = 0x82,
+        |p| component(p, 3).items[0].value = 0x100,
+        |p| component(p, 3).r#type = 7,
+        |p| {
+            component(p, 2).r#type = 8;
+            component(p, 3).r#type = 7;
+        },
+        |p| {
+            components(p).remove(2);
+        },
+        |p| component(p, 1).items[0].value = 17,
+    ];
+    for (index, mutate) in mutations.iter().enumerate() {
+        let mut p = base.clone();
+        mutate(&mut p);
+        assert!(speaker.parse_flowspec_path(&p).is_err(), "mutation {index}");
+    }
+    let other_nlri = |icmp_type, icmp_code| FlowSpecNlri {
+        dst_prefix: "192.0.2.1/32".into(),
+        protocol: Some(1),
+        icmp_type,
+        icmp_code,
+        ..Default::default()
+    };
+    for other in [
+        other_nlri(Some(13), None),
+        other_nlri(Some(13), Some(2)),
+        other_nlri(None, None),
+    ] {
+        assert!(!speaker.matches_nlri(&base_rule.nlri, &other).unwrap());
+        assert!(!speaker.matches_nlri(&other, &base_rule.nlri).unwrap());
+    }
+}
+
 /// A GoBGP that accepts the request and never answers costs one bounded attempt
 /// while the mutex is held, and the whole budget on the reconciliation path.
 /// Reads keep their complete-read requirement.

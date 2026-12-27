@@ -43,6 +43,13 @@ pub struct FlowSpecNlri {
     /// TCP flags (RFC 8955 type 9); requires protocol 6.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_flags: Option<TcpFlagsMatch>,
+    /// ICMP type (RFC 8955 type 7), an exact value 0..=255. Needs protocol 1 on
+    /// IPv4 or 58 on IPv6. Absent when not matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icmp_type: Option<u8>,
+    /// ICMP code (RFC 8955 type 8), an exact value 0..=255. Requires `icmp_type`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icmp_code: Option<u8>,
 }
 
 /// A rule that violates the ADR 028 match invariants.
@@ -72,6 +79,14 @@ pub enum FlowSpecMatchError {
     EmptyTcpFlags,
     #[error("TCP flags match cannot require a flag to be both set and not set")]
     ConflictingTcpFlags,
+    #[error("ICMP code match requires an ICMP type match")]
+    IcmpCodeRequiresType,
+    #[error(
+        "ICMP type and code matches require protocol 1 (ICMP) on IPv4 or protocol 58 (ICMPv6) on IPv6"
+    )]
+    IcmpRequiresProtocol,
+    #[error("ICMP type or code cannot share a rule with {0}")]
+    IcmpWithOtherMatch(&'static str),
 }
 
 /// Whether a match on this protocol can have ports. A FlowSpec port component is
@@ -117,10 +132,17 @@ impl FlowSpecNlri {
         !self.src_ports.is_empty() || self.fragment.is_some() || self.packet_length.is_some()
     }
 
+    /// Whether either ICMP selector is present. Kept separate from
+    /// [`Self::is_extended`], whose UDP invariant does not apply to ICMP.
+    pub fn has_icmp_match(&self) -> bool {
+        self.icmp_type.is_some() || self.icmp_code.is_some()
+    }
+
     /// Rules with only the original components keep their legacy checks and hash.
     fn is_legacy(&self) -> bool {
         self.scope.is_none()
             && !self.is_extended()
+            && !self.has_icmp_match()
             && self.src_prefix.is_none()
             && self.tcp_flags.is_none()
     }
@@ -173,6 +195,30 @@ impl FlowSpecNlri {
             }
             if set & not_set != 0 {
                 return Err(FlowSpecMatchError::ConflictingTcpFlags);
+            }
+        }
+        if self.icmp_code.is_some() && self.icmp_type.is_none() {
+            return Err(FlowSpecMatchError::IcmpCodeRequiresType);
+        }
+        if self.has_icmp_match() {
+            let required = if self.ip_version() == IpVersion::V4 {
+                1
+            } else {
+                58
+            };
+            if self.protocol != Some(required) {
+                return Err(FlowSpecMatchError::IcmpRequiresProtocol);
+            }
+            for (present, component) in [
+                (!self.dst_ports.is_empty(), "destination ports"),
+                (!self.src_ports.is_empty(), "source ports"),
+                (self.tcp_flags.is_some(), "TCP flags"),
+                (self.fragment.is_some(), "fragment match"),
+                (self.packet_length.is_some(), "packet length"),
+            ] {
+                if present {
+                    return Err(FlowSpecMatchError::IcmpWithOtherMatch(component));
+                }
             }
         }
         // Source-prefix matching also applies to TCP, ICMP and any-protocol rules.
@@ -247,6 +293,12 @@ impl FlowSpecNlri {
                 }
             }
         }
+        if let Some(icmp_type) = self.icmp_type {
+            hasher.update([7, icmp_type]);
+        }
+        if let Some(icmp_code) = self.icmp_code {
+            hasher.update([8, icmp_code]);
+        }
         if let Some(flags) = &self.tcp_flags {
             let (set, not_set) = flags.masks();
             hasher.update([9, set, not_set]);
@@ -298,6 +350,8 @@ impl From<&MatchCriteria> for FlowSpecNlri {
             fragment: criteria.fragment,
             packet_length: criteria.packet_length,
             tcp_flags: criteria.tcp_flags.clone(),
+            icmp_type: criteria.icmp_type,
+            icmp_code: criteria.icmp_code,
         }
     }
 }
@@ -1145,5 +1199,181 @@ mod tests {
             amplification.validate(),
             Err(FlowSpecMatchError::SourcePortsWithFragment)
         );
+    }
+
+    #[test]
+    fn icmp_type_and_code_are_exact_protocol_scoped_and_part_of_identity() {
+        use super::super::FragmentMatch;
+        let v4 = || FlowSpecNlri {
+            dst_prefix: "192.0.2.1/32".into(),
+            protocol: Some(1),
+            ..Default::default()
+        };
+        let v6 = || FlowSpecNlri {
+            dst_prefix: "2001:db8::1/128".into(),
+            protocol: Some(58),
+            ..Default::default()
+        };
+        let zero_type = FlowSpecNlri {
+            icmp_type: Some(0),
+            ..v4()
+        };
+        let zero_both = FlowSpecNlri {
+            icmp_type: Some(0),
+            icmp_code: Some(0),
+            ..v4()
+        };
+        let type_8 = FlowSpecNlri {
+            icmp_type: Some(8),
+            ..v4()
+        };
+        let type_8_code_0 = FlowSpecNlri {
+            icmp_code: Some(0),
+            ..type_8.clone()
+        };
+        let type_8_code_1 = FlowSpecNlri {
+            icmp_code: Some(1),
+            ..type_8.clone()
+        };
+        let v6_both = FlowSpecNlri {
+            icmp_type: Some(128),
+            icmp_code: Some(0),
+            ..v6()
+        };
+        let with_source = FlowSpecNlri {
+            src_prefix: Some("198.51.100.0/24".into()),
+            icmp_type: Some(8),
+            ..v4()
+        };
+        for rule in [
+            &zero_type,
+            &zero_both,
+            &type_8,
+            &type_8_code_0,
+            &type_8_code_1,
+            &v6_both,
+            &with_source,
+        ] {
+            rule.validate().unwrap();
+            assert!(!rule.is_legacy(), "{rule:?}");
+        }
+
+        // 0 is a value: it survives JSON, both alone and beside another field.
+        let json = serde_json::to_string(&zero_type).unwrap();
+        assert!(json.contains(r#""icmp_type":0"#), "{json}");
+        assert!(!json.contains("icmp_code"), "{json}");
+        assert_eq!(
+            serde_json::from_str::<FlowSpecNlri>(&json)
+                .unwrap()
+                .icmp_type,
+            Some(0)
+        );
+        let json = serde_json::to_string(&zero_both).unwrap();
+        assert!(json.contains(r#""icmp_type":0,"icmp_code":0"#), "{json}");
+        let criteria: MatchCriteria = serde_json::from_str(&json).unwrap();
+        assert_eq!(criteria.icmp_type, Some(0));
+        assert_eq!(criteria.icmp_code, Some(0));
+        assert_eq!(criteria.compute_scope_hash(), zero_both.compute_hash());
+
+        let cases = [
+            (
+                FlowSpecNlri {
+                    icmp_code: Some(0),
+                    ..v4()
+                },
+                FlowSpecMatchError::IcmpCodeRequiresType,
+            ),
+            (
+                FlowSpecNlri {
+                    protocol: None,
+                    icmp_type: Some(8),
+                    ..v4()
+                },
+                FlowSpecMatchError::IcmpRequiresProtocol,
+            ),
+            (
+                FlowSpecNlri {
+                    protocol: Some(17),
+                    icmp_type: Some(8),
+                    ..v4()
+                },
+                FlowSpecMatchError::IcmpRequiresProtocol,
+            ),
+            (
+                FlowSpecNlri {
+                    protocol: Some(58),
+                    icmp_type: Some(8),
+                    ..v4()
+                },
+                FlowSpecMatchError::IcmpRequiresProtocol,
+            ),
+            (
+                FlowSpecNlri {
+                    protocol: Some(1),
+                    icmp_type: Some(128),
+                    ..v6()
+                },
+                FlowSpecMatchError::IcmpRequiresProtocol,
+            ),
+            (
+                FlowSpecNlri {
+                    dst_ports: vec![80],
+                    icmp_type: Some(8),
+                    ..v4()
+                },
+                FlowSpecMatchError::IcmpWithOtherMatch("destination ports"),
+            ),
+            (
+                FlowSpecNlri {
+                    src_ports: vec![80],
+                    icmp_type: Some(8),
+                    ..v4()
+                },
+                FlowSpecMatchError::IcmpWithOtherMatch("source ports"),
+            ),
+            (
+                FlowSpecNlri {
+                    fragment: Some(FragmentMatch::NonFirst),
+                    icmp_type: Some(8),
+                    ..v4()
+                },
+                FlowSpecMatchError::IcmpWithOtherMatch("fragment match"),
+            ),
+            (
+                FlowSpecNlri {
+                    packet_length: Some(PacketLengthRange { min: 100, max: 200 }),
+                    icmp_type: Some(8),
+                    ..v4()
+                },
+                FlowSpecMatchError::IcmpWithOtherMatch("packet length"),
+            ),
+        ];
+        for (rule, error) in cases {
+            assert_eq!(rule.validate(), Err(error), "{rule:?}");
+        }
+        let flags = FlowSpecNlri {
+            tcp_flags: Some(super::super::TcpFlagsMatch {
+                set: [super::super::TcpFlag::Syn].into(),
+                not_set: Default::default(),
+            }),
+            ..v4()
+        };
+        assert!(flags.validate().is_err());
+
+        // Absent, type 0, type 8, code 0 and two codes are distinct identities.
+        let hashes: std::collections::HashSet<_> = [
+            &v4(),
+            &zero_type,
+            &zero_both,
+            &type_8,
+            &type_8_code_0,
+            &type_8_code_1,
+            &v6_both,
+            &with_source,
+        ]
+        .iter()
+        .map(|rule| rule.compute_hash())
+        .collect();
+        assert_eq!(hashes.len(), 8);
     }
 }

@@ -501,6 +501,8 @@ pub(crate) fn check_intent(config: &BlackholeConfig, intent: &MitigationIntent) 
         || criteria.fragment.is_some()
         || criteria.packet_length.is_some()
         || criteria.tcp_flags.is_some()
+        || criteria.icmp_type.is_some()
+        || criteria.icmp_code.is_some()
     {
         return Err(refused("a blackhole matches only the host prefix"));
     }
@@ -1580,6 +1582,10 @@ mod tests {
             set: [crate::domain::TcpFlag::Syn].into(),
             not_set: Default::default(),
         });
+        let mut icmp_type = base();
+        icmp_type.match_criteria.icmp_type = Some(8);
+        let mut icmp_code = base();
+        icmp_code.match_criteria.icmp_code = Some(0);
         let mut rate = base();
         rate.action_params.rate_bps = Some(1_000_000);
         for rejected in [
@@ -1591,6 +1597,8 @@ mod tests {
             fragment,
             packet_length,
             tcp_flags,
+            icmp_type,
+            icmp_code,
             rate,
             intent("203.0.113.0/24"),
             intent("203.0.113.10/31"),

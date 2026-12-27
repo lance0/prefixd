@@ -808,6 +808,11 @@ impl ScrubberController {
                 "diversion scope does not accept TCP flags".into(),
             ));
         }
+        if req.scope.icmp_type.is_some() || req.scope.icmp_code.is_some() {
+            return Err(PrefixdError::InvalidRequest(
+                "diversion scope does not accept ICMP type or code".into(),
+            ));
+        }
         if let Some(protocol) = req.scope.protocol
             && !req.scope.dst_ports.is_empty()
             && !crate::domain::protocol_has_ports(Some(protocol))

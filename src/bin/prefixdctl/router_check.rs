@@ -35,6 +35,10 @@ pub(super) struct Candidate {
     fragment: Value,
     packet_length: Value,
     tcp_flags: Value,
+    #[serde(default)]
+    icmp_type: Value,
+    #[serde(default)]
+    icmp_code: Value,
     vpn_scope: Option<Value>,
     dscp: Option<Value>,
     blackhole: Option<Value>,
@@ -53,6 +57,8 @@ impl Candidate {
             && self.fragment.is_null()
             && self.packet_length.is_null()
             && self.tcp_flags.is_null()
+            && self.icmp_type.is_null()
+            && self.icmp_code.is_null()
             && let Ok(dst) = self.dst_prefix.parse::<IpNet>()
             && dst.prefix_len() == dst.max_prefix_len()
             && let [port] = self.dst_ports[..]

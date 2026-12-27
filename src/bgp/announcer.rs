@@ -496,7 +496,7 @@ pub trait FlowSpecWriter: Send + Sync {
     /// Writers that normalize match terms must use the same normalization here.
     fn matches_nlri(&self, left: &FlowSpecNlri, right: &FlowSpecNlri) -> Result<bool> {
         for nlri in [left, right] {
-            if nlri.src_prefix.is_some() || nlri.scope.is_some() {
+            if nlri.src_prefix.is_some() || nlri.scope.is_some() || nlri.has_icmp_match() {
                 nlri.validate().map_err(|error| {
                     crate::error::PrefixdError::BgpAnnouncementFailed(error.to_string())
                 })?;
@@ -533,7 +533,9 @@ pub trait FlowSpecWriter: Send + Sync {
             && canonical_ports(&left.src_ports) == canonical_ports(&right.src_ports)
             && left.fragment == right.fragment
             && left.packet_length == right.packet_length
-            && left.tcp_flags == right.tcp_flags)
+            && left.tcp_flags == right.tcp_flags
+            && left.icmp_type == right.icmp_type
+            && left.icmp_code == right.icmp_code)
     }
 
     /// Unleased upsert; a rule with an owner is refused before any RPC.
@@ -1121,6 +1123,8 @@ pub trait FlowSpecAnnouncer: FlowSpecWriter {
 pub struct FlowSpecMatchSupport {
     pub source_prefix: bool,
     pub source_ports: bool,
+    pub icmp_type: bool,
+    pub icmp_code: bool,
     pub fragment: bool,
     pub packet_length: bool,
     pub tcp_flags: bool,
@@ -1130,6 +1134,8 @@ impl FlowSpecMatchSupport {
     pub const ALL: Self = Self {
         source_prefix: true,
         source_ports: true,
+        icmp_type: true,
+        icmp_code: true,
         fragment: true,
         packet_length: true,
         tcp_flags: true,
@@ -1144,6 +1150,8 @@ impl FlowSpecMatchSupport {
                 "source prefix",
             ),
             (!nlri.src_ports.is_empty(), self.source_ports, "source port"),
+            (nlri.icmp_type.is_some(), self.icmp_type, "ICMP type"),
+            (nlri.icmp_code.is_some(), self.icmp_code, "ICMP code"),
             (nlri.fragment.is_some(), self.fragment, "fragment"),
             (
                 nlri.packet_length.is_some(),
@@ -1231,6 +1239,14 @@ impl SpeakerCapabilities {
                     self.flowspec_match.source_ports,
                     other.flowspec_match.source_ports,
                 ),
+                icmp_type: matches(
+                    self.flowspec_match.icmp_type,
+                    other.flowspec_match.icmp_type,
+                ),
+                icmp_code: matches(
+                    self.flowspec_match.icmp_code,
+                    other.flowspec_match.icmp_code,
+                ),
                 fragment: matches(self.flowspec_match.fragment, other.flowspec_match.fragment),
                 packet_length: matches(
                     self.flowspec_match.packet_length,
@@ -1307,8 +1323,17 @@ mod tests {
         let json = serde_json::to_value(FlowSpecMatchSupport::ALL).unwrap();
         assert_eq!(
             json,
-            serde_json::json!({"source_prefix": true, "source_ports": true, "fragment": true, "packet_length": true, "tcp_flags": true})
+            serde_json::json!({"source_prefix": true, "source_ports": true, "icmp_type": true, "icmp_code": true, "fragment": true, "packet_length": true, "tcp_flags": true})
         );
+        let full = (&mock as &dyn FlowSpecAnnouncer).capabilities();
+        let mut no_type = full;
+        no_type.flowspec_match.icmp_type = false;
+        assert!(!full.stricter(no_type).flowspec_match.icmp_type);
+        assert!(full.stricter(no_type).flowspec_match.icmp_code);
+        let mut no_code = full;
+        no_code.flowspec_match.icmp_code = false;
+        assert!(!full.stricter(no_code).flowspec_match.icmp_code);
+        assert!(full.stricter(no_code).flowspec_match.icmp_type);
         let base = FlowSpecNlri {
             dst_prefix: "192.0.2.1/32".into(),
             protocol: Some(17),
@@ -1328,6 +1353,23 @@ mod tests {
                     ..base.clone()
                 },
                 "source port",
+            ),
+            (
+                FlowSpecNlri {
+                    protocol: Some(1),
+                    icmp_type: Some(0),
+                    ..base.clone()
+                },
+                "ICMP type",
+            ),
+            (
+                FlowSpecNlri {
+                    protocol: Some(1),
+                    icmp_type: Some(8),
+                    icmp_code: Some(0),
+                    ..base.clone()
+                },
+                "ICMP code",
             ),
             (
                 FlowSpecNlri {
@@ -1373,6 +1415,14 @@ mod tests {
                 ..all
             },
             FlowSpecMatchSupport {
+                icmp_type: false,
+                ..all
+            },
+            FlowSpecMatchSupport {
+                icmp_code: false,
+                ..all
+            },
+            FlowSpecMatchSupport {
                 fragment: false,
                 ..all
             },
@@ -1392,7 +1442,7 @@ mod tests {
             let error = support.require(nlri).unwrap_err().to_string();
             assert!(error.contains(&format!("{component} match")), "{error}");
         }
-        lacking[3].require(&cases[1].0).unwrap();
+        lacking[5].require(&cases[1].0).unwrap();
     }
 
     #[test]

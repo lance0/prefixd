@@ -561,6 +561,9 @@ pub struct GuardrailsConfig {
     /// Admits rules with a TCP flags match.
     #[serde(default)]
     pub allow_tcp_flags_match: bool,
+    /// Admits manual rules with an ICMP type and/or code match.
+    #[serde(default)]
+    pub allow_icmp_type_code_match: bool,
     /// Admits rules with a non-first fragment match.
     #[serde(default)]
     pub allow_fragment_match: bool,
@@ -2064,6 +2067,7 @@ observability:
                 !guardrails.allow_fragment_match
                     && !guardrails.allow_packet_length_match
                     && !guardrails.allow_tcp_flags_match
+                    && !guardrails.allow_icmp_type_code_match
             );
             assert_eq!(guardrails.max_ports, max_ports);
         }

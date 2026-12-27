@@ -99,6 +99,8 @@ fn matches_whole_protocol(criteria: &MatchCriteria) -> bool {
         && criteria.fragment.is_none()
         && criteria.packet_length.is_none()
         && criteria.tcp_flags.is_none()
+        && criteria.icmp_type.is_none()
+        && criteria.icmp_code.is_none()
 }
 
 pub(crate) fn validate_total_lifetime(
@@ -321,6 +323,11 @@ impl Guardrails {
         }
         if criteria.tcp_flags.is_some() && !self.config.allow_tcp_flags_match {
             return refuse(GuardrailError::TcpFlagsMatchNotAllowed);
+        }
+        if (criteria.icmp_type.is_some() || criteria.icmp_code.is_some())
+            && !self.config.allow_icmp_type_code_match
+        {
+            return refuse(GuardrailError::IcmpTypeCodeMatchNotAllowed);
         }
         Ok(())
     }
@@ -680,6 +687,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn icmp_type_code_match_needs_opt_in_protocol_family_and_no_conflicts() {
+        use crate::domain::FlowSpecMatchError;
+        let (mut config, _) = test_config();
+        for (prefix, protocol, icmp_type, icmp_code) in [
+            ("192.0.2.1/32", 1, 0, None),
+            ("192.0.2.1/32", 1, 8, Some(0)),
+            ("2001:db8::1/128", 58, 128, Some(0)),
+        ] {
+            let criteria = MatchCriteria {
+                dst_prefix: prefix.into(),
+                protocol: Some(protocol),
+                icmp_type: Some(icmp_type),
+                icmp_code,
+                ..Default::default()
+            };
+            config.allow_icmp_type_code_match = false;
+            assert!(matches!(
+                refused(check(&config, criteria.clone()).await),
+                GuardrailError::IcmpTypeCodeMatchNotAllowed
+            ));
+            config.allow_tcp_flags_match = true;
+            assert!(matches!(
+                refused(check(&config, criteria.clone()).await),
+                GuardrailError::IcmpTypeCodeMatchNotAllowed
+            ));
+            config.allow_icmp_type_code_match = true;
+            check(&config, criteria).await.unwrap();
+        }
+        let ipv4 = |icmp_type: Option<u8>, icmp_code| MatchCriteria {
+            dst_prefix: "192.0.2.1/32".into(),
+            protocol: Some(1),
+            icmp_type,
+            icmp_code,
+            ..Default::default()
+        };
+        for (criteria, expected) in [
+            (
+                ipv4(None, Some(0)),
+                FlowSpecMatchError::IcmpCodeRequiresType,
+            ),
+            (
+                MatchCriteria {
+                    protocol: Some(17),
+                    ..ipv4(Some(8), None)
+                },
+                FlowSpecMatchError::IcmpRequiresProtocol,
+            ),
+            (
+                MatchCriteria {
+                    protocol: Some(58),
+                    ..ipv4(Some(8), None)
+                },
+                FlowSpecMatchError::IcmpRequiresProtocol,
+            ),
+            (
+                MatchCriteria {
+                    dst_prefix: "2001:db8::1/128".into(),
+                    protocol: Some(1),
+                    ..ipv4(Some(8), None)
+                },
+                FlowSpecMatchError::IcmpRequiresProtocol,
+            ),
+            (
+                MatchCriteria {
+                    dst_ports: vec![80],
+                    ..ipv4(Some(8), None)
+                },
+                FlowSpecMatchError::IcmpWithOtherMatch("destination ports"),
+            ),
+            (
+                MatchCriteria {
+                    src_ports: vec![53],
+                    ..ipv4(Some(8), None)
+                },
+                FlowSpecMatchError::IcmpWithOtherMatch("source ports"),
+            ),
+            (
+                MatchCriteria {
+                    fragment: Some(crate::domain::FragmentMatch::NonFirst),
+                    ..ipv4(Some(8), None)
+                },
+                FlowSpecMatchError::IcmpWithOtherMatch("fragment match"),
+            ),
+            (
+                MatchCriteria {
+                    packet_length: Some(crate::domain::PacketLengthRange { min: 100, max: 200 }),
+                    ..ipv4(Some(8), None)
+                },
+                FlowSpecMatchError::IcmpWithOtherMatch("packet length"),
+            ),
+        ] {
+            let error = refused(check(&config, criteria).await);
+            assert!(
+                matches!(
+                    error,
+                    GuardrailError::InvalidMatch { ref reason } if *reason == expected
+                ),
+                "{expected:?}: {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn max_ports_caps_each_port_list_separately() {
         // At the shipped default: FRR resets the session on a component with
         // more than five values.
@@ -921,6 +1031,7 @@ mod tests {
                 max_ports: 8,
                 allow_src_prefix_match: false,
                 allow_tcp_flags_match: false,
+                allow_icmp_type_code_match: false,
                 allow_fragment_match: false,
                 allow_packet_length_match: false,
                 allow_detector_prefix: false,
@@ -1075,6 +1186,7 @@ mod tests {
                 max_ports: 16,
                 allow_src_prefix_match: true,
                 allow_tcp_flags_match: true,
+                allow_icmp_type_code_match: true,
                 allow_fragment_match: true,
                 allow_packet_length_match: true,
                 allow_detector_prefix: false,

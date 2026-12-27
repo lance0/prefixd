@@ -299,6 +299,8 @@ pub fn update_speaker_metrics(speaker: &dyn crate::bgp::FlowSpecAnnouncer) {
             "flowspec_source_ports",
             capabilities.flowspec_match.source_ports,
         ),
+        ("flowspec_icmp_type", capabilities.flowspec_match.icmp_type),
+        ("flowspec_icmp_code", capabilities.flowspec_match.icmp_code),
         ("flowspec_fragment", capabilities.flowspec_match.fragment),
         (
             "flowspec_packet_length",
@@ -1385,6 +1387,8 @@ mod tests {
             ("flowspec_export", 1.0),
             ("flowspec_source_prefix", 1.0),
             ("flowspec_source_ports", 1.0),
+            ("flowspec_icmp_type", 1.0),
+            ("flowspec_icmp_code", 1.0),
             ("flowspec_fragment", 1.0),
             ("flowspec_packet_length", 1.0),
             ("flowspec_tcp_flags", 1.0),

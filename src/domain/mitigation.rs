@@ -158,6 +158,13 @@ pub struct MatchCriteria {
     /// TCP flags (RFC 8955 type 9); requires protocol 6. Absent when not matched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_flags: Option<TcpFlagsMatch>,
+    /// ICMP type (RFC 8955 type 7), an exact value 0..=255. Needs protocol 1 on
+    /// IPv4 or 58 on IPv6. Absent when not matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icmp_type: Option<u8>,
+    /// ICMP code (RFC 8955 type 8), an exact value 0..=255. Requires `icmp_type`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icmp_code: Option<u8>,
 }
 
 /// Sorted, deduplicated ports: the one form source ports are stored, compared and hashed in.

@@ -1061,6 +1061,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn icmp_selector_survives_extension_and_requires_opt_in() {
+        for allow in [true, false] {
+            let repo = Arc::new(MockRepository::new());
+            let mut m = rule("203.0.113.10/32");
+            m.match_criteria = MatchCriteria {
+                dst_prefix: "203.0.113.10/32".into(),
+                protocol: Some(1),
+                dst_ports: Vec::new(),
+                icmp_type: Some(8),
+                icmp_code: Some(0),
+                ..Default::default()
+            };
+            m.scope_hash = m.match_criteria.scope_hash_for(m.action_type);
+            let state = state(repo.clone(), Arc::new(MockAnnouncer::new()), |s| {
+                s.guardrails.allow_icmp_type_code_match = allow;
+            });
+            repo.insert_mitigation(&m).await.unwrap();
+            let result = extend_flowspec_lifetime(
+                &state,
+                m.mitigation_id,
+                600,
+                "alice".into(),
+                "ongoing".into(),
+            )
+            .await;
+            if allow {
+                let result = result.unwrap();
+                assert_eq!(
+                    serde_json::to_value(result.mitigation.match_criteria).unwrap(),
+                    serde_json::to_value(m.match_criteria).unwrap()
+                );
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(
+                        error,
+                        PrefixdError::GuardrailViolation(
+                            crate::error::GuardrailError::IcmpTypeCodeMatchNotAllowed
+                        )
+                    ),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn extended_fragment_and_length_selectors_survive_unchanged() {
         for fragment in [false, true] {
             let repo = Arc::new(MockRepository::new());

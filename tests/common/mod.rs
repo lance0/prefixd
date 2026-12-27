@@ -262,6 +262,7 @@ pub fn test_settings() -> Settings {
             max_ports: 8,
             allow_src_prefix_match: false,
             allow_tcp_flags_match: false,
+            allow_icmp_type_code_match: false,
             allow_fragment_match: false,
             allow_packet_length_match: false,
             allow_detector_prefix: false,

@@ -1095,6 +1095,17 @@ fn report_match(criteria: &crate::domain::MatchCriteria) -> String {
     if let Some(flags) = &criteria.tcp_flags {
         parts.push(format!("TCP flags {flags}"));
     }
+    if let Some(icmp_type) = criteria.icmp_type {
+        let icmp = match criteria.icmp_code {
+            Some(code) => format!("type {icmp_type} code {code}"),
+            None => format!("type {icmp_type}"),
+        };
+        if matches!(criteria.protocol, Some(1 | 58)) {
+            parts[0].push_str(&format!(" {icmp}"));
+        } else {
+            parts.push(format!("ICMP {icmp}"));
+        }
+    }
     if criteria.fragment.is_some() {
         parts.push("non-first fragments".into());
     }
@@ -1128,8 +1139,31 @@ fn format_pps(pps: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_duration_hours, parse_duration_minutes};
+    use super::{parse_duration_hours, parse_duration_minutes, report_match};
     use crate::db::PopInfo;
+
+    #[test]
+    fn report_match_shows_exact_icmp_type_and_code_including_zero() {
+        for (value, expected) in [
+            (
+                serde_json::json!({
+                    "dst_prefix": "203.0.113.10/32", "protocol": 1, "dst_ports": [],
+                    "icmp_type": 8, "icmp_code": 0
+                }),
+                "ICMP type 8 code 0",
+            ),
+            (
+                serde_json::json!({
+                    "dst_prefix": "2001:db8::10/128", "protocol": 58, "dst_ports": [],
+                    "icmp_type": 0
+                }),
+                "ICMPv6 type 0",
+            ),
+        ] {
+            let criteria = serde_json::from_value(value).unwrap();
+            assert_eq!(report_match(&criteria), expected);
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn leased_alert_scrape_refreshes_overdue_without_renewal_task_progress() {

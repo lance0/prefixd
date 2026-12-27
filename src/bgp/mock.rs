@@ -137,7 +137,7 @@ impl MockAnnouncer {
 
     fn validate_flowspec_key(&self, nlri: &crate::domain::FlowSpecNlri) -> Result<()> {
         self.register_scope(nlri.scope.as_ref())?;
-        if nlri.scope.is_some() {
+        if nlri.scope.is_some() || nlri.has_icmp_match() {
             nlri.validate()
                 .map_err(|error| PrefixdError::InvalidRequest(error.to_string()))?;
         }
@@ -1228,6 +1228,9 @@ impl FlowSpecAnnouncer for MuteFlowSpec {
     }
     fn reader(&self) -> Option<&dyn crate::bgp::FlowSpecReader> {
         Some(self)
+    }
+    fn match_support(&self) -> FlowSpecMatchSupport {
+        FlowSpecMatchSupport::ALL
     }
 }
 

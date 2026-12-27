@@ -69,6 +69,8 @@ pub fn is_return_shape(nlri: &FlowSpecNlri) -> bool {
         && nlri.src_ports.len() <= super::RUSTBGPD_MAX_PORTS_PER_LIST
         && nlri.fragment.is_none()
         && nlri.packet_length.is_none()
+        && nlri.icmp_type.is_none()
+        && nlri.icmp_code.is_none()
         && nlri
             .tcp_flags
             .as_ref()
@@ -399,6 +401,15 @@ mod tests {
         let mut longest = valid.clone();
         longest.owner = "a".repeat(64);
         longest.validate().unwrap();
+        for (icmp_type, icmp_code) in [(Some(8), None), (Some(8), Some(0))] {
+            let mut icmp = valid.clone();
+            icmp.nlri.icmp_type = icmp_type;
+            icmp.nlri.icmp_code = icmp_code;
+            assert!(
+                icmp.validate().is_err(),
+                "a guarded return leg never takes ICMP type or code"
+            );
+        }
     }
 
     /// Each inbound diversion field is checked on its own: one bad field refuses the rule.

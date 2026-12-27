@@ -200,8 +200,10 @@ pub fn exact_inventory(actual: &[FlowSpecRule], expected: &[FlowSpecRule]) -> Re
                 == prefixd::domain::canonical_ports(&wanted.nlri.src_ports)
                 && found.nlri.fragment == wanted.nlri.fragment
                 && found.nlri.packet_length == wanted.nlri.packet_length
-                && found.nlri.tcp_flags == wanted.nlri.tcp_flags,
-            "source port, fragment, packet length or TCP flags mismatch for {}",
+                && found.nlri.tcp_flags == wanted.nlri.tcp_flags
+                && found.nlri.icmp_type == wanted.nlri.icmp_type
+                && found.nlri.icmp_code == wanted.nlri.icmp_code,
+            "source port, fragment, packet length, TCP flags or ICMP mismatch for {}",
             wanted.nlri.dst_prefix
         );
         ensure!(
@@ -470,8 +472,71 @@ pub fn tcp_flags_rules() -> Vec<FlowSpecRule> {
     rules
 }
 
-/// Injects, reads back as matching and deletes each ADR 028 and TCP flags rule. A
-/// speaker that dropped a component would collapse two rules into one route and fail here.
+/// ICMP type/code rules in both families: protocol-only, type 0, type 8/128,
+/// type with code 0, and two codes that differ only in the code. Distinct hashes
+/// catch a speaker that drops absent versus zero or code.
+#[allow(
+    dead_code,
+    reason = "Peered targets do not repeat local match-encoding qualification."
+)]
+pub fn icmp_rules() -> Vec<FlowSpecRule> {
+    let mut rules = vec![];
+    for (prefix, protocol, packet_type) in
+        [("192.0.2.249/32", 1u8, 8u8), ("2001:db8::249/128", 58, 128)]
+    {
+        let base = FlowSpecNlri {
+            dst_prefix: prefix.into(),
+            protocol: Some(protocol),
+            ..Default::default()
+        };
+        rules.extend([
+            FlowSpecRule::new(base.clone(), FlowSpecAction::police(80_000_000)),
+            FlowSpecRule::new(
+                FlowSpecNlri {
+                    icmp_type: Some(0),
+                    ..base.clone()
+                },
+                FlowSpecAction::discard(),
+            ),
+            FlowSpecRule::new(
+                FlowSpecNlri {
+                    icmp_type: Some(packet_type),
+                    ..base.clone()
+                },
+                FlowSpecAction::police(80_000_000),
+            ),
+            FlowSpecRule::new(
+                FlowSpecNlri {
+                    icmp_type: Some(packet_type),
+                    icmp_code: Some(0),
+                    ..base.clone()
+                },
+                FlowSpecAction::discard(),
+            ),
+            FlowSpecRule::new(
+                FlowSpecNlri {
+                    icmp_type: Some(packet_type),
+                    icmp_code: Some(1),
+                    ..base.clone()
+                },
+                FlowSpecAction::discard(),
+            ),
+            FlowSpecRule::new(
+                FlowSpecNlri {
+                    icmp_type: Some(packet_type),
+                    icmp_code: Some(2),
+                    ..base
+                },
+                FlowSpecAction::police(8_000_000),
+            ),
+        ]);
+    }
+    rules
+}
+
+/// Injects, reads back as matching and deletes each ADR 028, TCP flags and ICMP
+/// rule. A speaker that dropped a component would collapse two rules into one
+/// route and fail here.
 #[allow(
     dead_code,
     reason = "Peered targets do not repeat local match-encoding qualification."
@@ -479,12 +544,12 @@ pub fn tcp_flags_rules() -> Vec<FlowSpecRule> {
 pub async fn run_amplification_contract(speaker: &dyn FlowSpecAnnouncer) -> Result<()> {
     ensure!(
         speaker.capabilities().flowspec_match == prefixd::bgp::FlowSpecMatchSupport::ALL,
-        "speaker must report every ADR 028 component"
+        "speaker must report every ADR 028, TCP flags and ICMP component"
     );
     wait_inventory(speaker, &[])
         .await
         .context("isolated initial inventory")?;
-    let rules = [amplification_rules(), tcp_flags_rules()].concat();
+    let rules = [amplification_rules(), tcp_flags_rules(), icmp_rules()].concat();
     let mut expected = rules.clone();
     for rule in &expected {
         speaker

@@ -198,6 +198,55 @@ async fn amplification_components_inject_read_and_delete() {
     for rule in &rules {
         speaker.withdraw(rule, authority::turn()).await.unwrap();
     }
+    // GoBGP's accepted ICMP type/code terms (types 7 and 8), after the prefix.
+    let rules = contract::icmp_rules();
+    for rule in &rules {
+        speaker.announce(rule, authority::auth()).await.unwrap();
+    }
+    for afi in [1, 2] {
+        type Components = Vec<(u32, Vec<(u32, u64)>)>;
+        let mut observed: Vec<Components> = fixture
+            .paths(afi, TableType::Global)
+            .await
+            .into_iter()
+            .map(|path| {
+                let Some(nlri::Nlri::FlowSpec(flowspec)) = path.nlri.unwrap().nlri else {
+                    panic!("FlowSpec path expected");
+                };
+                flowspec
+                    .rules
+                    .iter()
+                    .filter_map(|rule| match &rule.rule {
+                        Some(flow_spec_rule::Rule::Component(c)) => {
+                            Some((c.r#type, c.items.iter().map(|i| (i.op, i.value)).collect()))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut expected: Vec<Components> = rules
+            .iter()
+            .filter(|rule| rule.nlri.dst_prefix.contains(':') == (afi == 2))
+            .map(|rule| {
+                let mut row = vec![(3, vec![(0x81, rule.nlri.protocol.unwrap().into())])];
+                if let Some(icmp_type) = rule.nlri.icmp_type {
+                    row.push((7, vec![(0x81, icmp_type.into())]));
+                }
+                if let Some(icmp_code) = rule.nlri.icmp_code {
+                    row.push((8, vec![(0x81, icmp_code.into())]));
+                }
+                row
+            })
+            .collect();
+        observed.sort();
+        expected.sort();
+        println!("GoBGP 4.10.0 afi {afi} ICMP read-back: {observed:x?}");
+        assert_eq!(observed, expected);
+    }
+    for rule in &rules {
+        speaker.withdraw(rule, authority::turn()).await.unwrap();
+    }
     contract::run_amplification_contract(&speaker)
         .await
         .unwrap();

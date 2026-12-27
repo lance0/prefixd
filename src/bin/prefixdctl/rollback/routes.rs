@@ -195,6 +195,8 @@ fn validate_rule(
             || criteria.packet_length.is_some()
             || criteria.fragment.is_some()
             || criteria.tcp_flags.is_some()
+            || criteria.icmp_type.is_some()
+            || criteria.icmp_code.is_some()
         {
             return None;
         }
@@ -258,6 +260,8 @@ fn nlri_eq(left: &FlowSpecNlri, right: &FlowSpecNlri) -> bool {
         && left.fragment == right.fragment
         && left.packet_length == right.packet_length
         && left.tcp_flags == right.tcp_flags
+        && left.icmp_type == right.icmp_type
+        && left.icmp_code == right.icmp_code
 }
 
 fn action_eq(left: &FlowSpecAction, right: &FlowSpecAction) -> bool {
@@ -1269,5 +1273,64 @@ pub(super) async fn verify(
         Err(super::PENDING)
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icmp_fields_are_part_of_stored_route_equality_and_not_a_blackhole_match() {
+        let base = FlowSpecNlri {
+            dst_prefix: "192.0.2.1/32".into(),
+            protocol: Some(1),
+            icmp_type: Some(8),
+            icmp_code: Some(1),
+            ..Default::default()
+        };
+        let other = FlowSpecNlri {
+            icmp_code: Some(2),
+            ..base.clone()
+        };
+        let type_only = FlowSpecNlri {
+            icmp_code: None,
+            ..base.clone()
+        };
+        assert!(nlri_eq(&base, &base));
+        assert!(!nlri_eq(&base, &other));
+        assert!(!nlri_eq(&base, &type_only));
+        let rule = FlowSpecRule::new(base, FlowSpecAction::discard());
+        let other_rule = FlowSpecRule::new(other, FlowSpecAction::discard());
+        assert!(!flow_rule_eq(&rule, &other_rule));
+
+        let route = BlackholeRule {
+            prefix: "192.0.2.1/32".parse().unwrap(),
+            next_hop: "192.0.2.66".parse().unwrap(),
+            communities: vec![(65_535u32 << 16) | 666],
+            large_communities: vec![],
+            owner: String::new(),
+        };
+        let params = ActionParams {
+            blackhole: Some(route),
+            ..Default::default()
+        };
+        let prefix_only = MatchCriteria {
+            dst_prefix: "192.0.2.1/32".into(),
+            ..Default::default()
+        };
+        assert!(validate_rule(ActionType::Blackhole, &prefix_only, &params).is_some());
+        for criteria in [
+            MatchCriteria {
+                icmp_type: Some(8),
+                ..prefix_only.clone()
+            },
+            MatchCriteria {
+                icmp_code: Some(0),
+                ..prefix_only
+            },
+        ] {
+            assert!(validate_rule(ActionType::Blackhole, &criteria, &params).is_none());
+        }
     }
 }

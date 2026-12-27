@@ -1253,6 +1253,7 @@ fn test_settings() -> Settings {
             max_ports: 8,
             allow_src_prefix_match: false,
             allow_tcp_flags_match: false,
+            allow_icmp_type_code_match: false,
             allow_fragment_match: false,
             allow_packet_length_match: false,
             allow_detector_prefix: false,
@@ -20880,13 +20881,14 @@ mod manual_amplification_match {
         allow_length: bool,
         speaker: MockAnnouncer,
     ) -> (Arc<AppState>, Arc<MockRepository>, Arc<MockAnnouncer>) {
-        state_with(allow_fragment, allow_length, false, speaker)
+        state_with(allow_fragment, allow_length, false, false, speaker)
     }
 
     fn state_with(
         allow_fragment: bool,
         allow_length: bool,
         allow_tcp_flags: bool,
+        allow_icmp_type_code: bool,
         speaker: MockAnnouncer,
     ) -> (Arc<AppState>, Arc<MockRepository>, Arc<MockAnnouncer>) {
         let mut settings = test_settings();
@@ -20894,6 +20896,7 @@ mod manual_amplification_match {
         settings.guardrails.allow_fragment_match = allow_fragment;
         settings.guardrails.allow_packet_length_match = allow_length;
         settings.guardrails.allow_tcp_flags_match = allow_tcp_flags;
+        settings.guardrails.allow_icmp_type_code_match = allow_icmp_type_code;
         let repo = Arc::new(MockRepository::new());
         let speaker = Arc::new(speaker);
         let state = AppState::new(
@@ -21007,7 +21010,7 @@ mod manual_amplification_match {
         assert_eq!(repo.count_active_global().await.unwrap(), 0);
         assert!(speaker.list_active().await.unwrap().is_empty());
 
-        let (state, repo, speaker) = state_with(false, false, true, MockAnnouncer::new());
+        let (state, repo, speaker) = state_with(false, false, true, false, MockAnnouncer::new());
         let (status, body) = post(state, payload(extra)).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         assert_eq!(body["tcp_flags"], flags, "{body}");
@@ -21026,6 +21029,122 @@ mod manual_amplification_match {
             serde_json::to_value(&rules[0].nlri.tcp_flags).unwrap(),
             flags
         );
+    }
+
+    #[tokio::test]
+    async fn icmp_type_code_reach_speaker_storage_and_withdraw_by_code() {
+        let (state, repo, speaker) = state_with(false, false, false, true, MockAnnouncer::new());
+        let mut ids = Vec::new();
+        for code in [1u8, 2] {
+            let extra = serde_json::json!({
+                "protocol":"icmp", "dst_ports":[], "icmp_type":8, "icmp_code":code
+            });
+            let (status, body) = post(state.clone(), payload(extra)).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            assert_eq!(body["icmp_type"], 8);
+            assert_eq!(body["icmp_code"], code);
+            let id: uuid::Uuid = body["mitigation_id"].as_str().unwrap().parse().unwrap();
+            ids.push(id);
+            let saved = repo.get_mitigation(id).await.unwrap().unwrap();
+            assert_eq!(saved.match_criteria.icmp_type, Some(8));
+            assert_eq!(saved.match_criteria.icmp_code, Some(code));
+            assert_eq!(saved.match_criteria.protocol, Some(1));
+        }
+        let rules = speaker.list_active().await.unwrap();
+        assert_eq!(rules.len(), 2);
+        assert!(
+            rules
+                .iter()
+                .any(|rule| { rule.nlri.icmp_type == Some(8) && rule.nlri.icmp_code == Some(1) })
+        );
+        assert!(
+            rules
+                .iter()
+                .any(|rule| { rule.nlri.icmp_type == Some(8) && rule.nlri.icmp_code == Some(2) })
+        );
+        let response = create_test_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/mitigations/{}/withdraw", ids[0]))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"reason":"ICMP code 1 withdrawn"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let remaining = speaker.list_active().await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].nlri.icmp_type, Some(8));
+        assert_eq!(remaining[0].nlri.icmp_code, Some(2));
+        assert_eq!(
+            remaining[0].nlri_hash(),
+            prefixd::domain::FlowSpecNlri::from(
+                &repo
+                    .get_mitigation(ids[1])
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .match_criteria
+            )
+            .compute_hash()
+        );
+
+        // Default-off keeps intent and the speaker untouched.
+        let (state, repo, speaker) = state_with(false, false, false, false, MockAnnouncer::new());
+        let extra = serde_json::json!({
+            "protocol":"icmp", "dst_ports":[], "icmp_type":8, "icmp_code":0
+        });
+        let (status, body) = post(state, payload(extra)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["code"], "icmp_type_code_match_not_allowed");
+        assert_eq!(repo.count_active_global().await.unwrap(), 0);
+        assert!(speaker.list_active().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn event_body_icmp_type_is_ignored_and_creates_no_icmp_match() {
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(MockAnnouncer::new());
+        let mut settings = test_settings_with_correlation(true, 1, 0.5);
+        settings.mode = prefixd::config::OperationMode::Enforced;
+        let state = AppState::new(
+            settings,
+            test_inventory(),
+            test_playbooks(),
+            repo.clone(),
+            speaker.clone(),
+            ".".into(),
+        )
+        .unwrap();
+        let app = create_test_router(state);
+        let event = make_event_json("detector_a", "203.0.113.10", 0.9).replace(
+            "\"confidence\"",
+            "\"icmp_type\": 8, \"icmp_code\": 0, \"confidence\"",
+        );
+        let (status, body) = post_event(&app, &event).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let rows = repo
+            .list_mitigations(
+                None,
+                None,
+                None,
+                None,
+                &prefixd::db::MitigationListParams {
+                    limit: 100,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].match_criteria.icmp_type.is_none());
+        assert!(rows[0].match_criteria.icmp_code.is_none());
+        let rules = speaker.list_active().await.unwrap();
+        assert_eq!(rules.len(), 1);
+        assert!(rules[0].nlri.icmp_type.is_none());
+        assert!(rules[0].nlri.icmp_code.is_none());
     }
 
     #[tokio::test]
@@ -21109,6 +21228,8 @@ mod manual_amplification_match {
             serde_json::json!({ "src_ports": [123] }),
             serde_json::json!({ "fragment": "non_first" }),
             serde_json::json!({ "packet_length": { "min": 1000, "max": 65535 } }),
+            serde_json::json!({ "icmp_type": 8 }),
+            serde_json::json!({ "icmp_type": 8, "icmp_code": 0 }),
         ] {
             let (state, repo, _) = state(true, true, MockAnnouncer::new());
             let mut body = payload(extra.clone());

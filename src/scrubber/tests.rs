@@ -541,6 +541,55 @@ async fn dry_run_sends_no_window_add_renew_or_delete() {
 }
 
 #[tokio::test]
+async fn diversion_scope_refuses_icmp_type_and_code_without_speaker_calls() {
+    for mode in [OperationMode::DryRun, OperationMode::Enforced] {
+        let (mut state, repo, fake) = fixture(mode).await;
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .settings
+            .guardrails
+            .allow_icmp_type_code_match = true;
+        ready(&state).await;
+        for (icmp_type, icmp_code) in [(Some(8), None), (Some(8), Some(0))] {
+            let mut request = request("a", 20);
+            request.scope.protocol = Some(1);
+            request.scope.dst_ports.clear();
+            request.scope.icmp_type = icmp_type;
+            request.scope.icmp_code = icmp_code;
+            let error = state
+                .scrubber
+                .prepare(
+                    &state,
+                    &request,
+                    "admin",
+                    &state.fence.begin_turn().unwrap(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, PrefixdError::InvalidRequest(message) if message == "diversion scope does not accept ICMP type or code"),
+                "{error}"
+            );
+            assert!(
+                state
+                    .scrubber
+                    .create(&state, &request, "admin")
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fake.writes.load(SeqCst), 0);
+            assert_eq!(fake.reads.load(SeqCst), 0);
+            assert!(
+                repo.list_diversions(&state.settings.pop)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn diversion_scope_refuses_tcp_flags_without_speaker_calls() {
     for mode in [OperationMode::DryRun, OperationMode::Enforced] {
         let (mut state, repo, fake) = fixture(mode).await;

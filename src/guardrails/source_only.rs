@@ -53,7 +53,20 @@ pub(crate) async fn validate_source_only(
         .map_err(|_| PrefixdError::InvalidRequest("invalid source prefix".into()))?;
     FlowSpecNlri::from(&intent.match_criteria)
         .validate()
-        .map_err(|error| PrefixdError::InvalidRequest(error.to_string()))?;
+        .map_err(|reason| {
+            if matches!(
+                reason,
+                crate::domain::FlowSpecMatchError::IcmpCodeRequiresType
+                    | crate::domain::FlowSpecMatchError::IcmpRequiresProtocol
+                    | crate::domain::FlowSpecMatchError::IcmpWithOtherMatch(_)
+            ) {
+                PrefixdError::GuardrailViolation(crate::error::GuardrailError::InvalidMatch {
+                    reason,
+                })
+            } else {
+                PrefixdError::InvalidRequest(reason.to_string())
+            }
+        })?;
     if !matches!(intent.action_type, ActionType::Discard | ActionType::Police) {
         return Err(PrefixdError::InvalidRequest(
             "source-only rules support discard and police only".into(),

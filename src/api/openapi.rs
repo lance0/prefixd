@@ -1257,6 +1257,8 @@ mod tests {
                 "fragment",
                 "packet_length",
                 "tcp_flags",
+                "icmp_type",
+                "icmp_code",
             ] {
                 assert!(
                     schemas[schema]["properties"][field].is_object(),
@@ -1277,6 +1279,14 @@ mod tests {
         );
         for list in ["set", "not_set"] {
             assert!(schemas["TcpFlagsMatch"]["properties"][list].is_object());
+        }
+        for schema in ["SourceOnlyVpnRequest", "FlowSpecNlri", "MatchCriteria"] {
+            for field in ["icmp_type", "icmp_code"] {
+                assert!(
+                    schemas[schema]["properties"][field].is_object(),
+                    "{schema}.{field}"
+                );
+            }
         }
     }
 

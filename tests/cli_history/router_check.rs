@@ -188,6 +188,8 @@ async fn reader_keeps_ids_without_widening_unsupported_intents() {
         ("dscp", json!(8)),
         ("rate_bps", json!(5000000)),
         ("blackhole", json!({})),
+        ("icmp_type", json!(8)),
+        ("icmp_code", json!(0)),
     ] {
         let mut r = candidate(rows.len() + 1);
         r[field] = value;

@@ -341,6 +341,8 @@ impl Rule {
                     .as_ref()
                     .map(|length| (length.min, length.max)),
                 m.tcp_flags.as_ref(),
+                m.icmp_type,
+                m.icmp_code,
             )
         };
         if let Some(scope) = &m.scope {

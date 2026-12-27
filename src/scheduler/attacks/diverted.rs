@@ -80,6 +80,8 @@ fn matches_attack(state: &AppState, nlri: &FlowSpecNlri, host: IpAddr, vector: &
         fragment: None,
         packet_length: None,
         tcp_flags: None,
+        icmp_type: None,
+        icmp_code: None,
     } = nlri
     else {
         return false;

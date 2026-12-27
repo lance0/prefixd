@@ -56,6 +56,8 @@ fn same_rule(a: &FlowSpecRule, b: &FlowSpecRule) -> bool {
         fragment,
         packet_length,
         tcp_flags,
+        icmp_type,
+        icmp_code,
     } = &a.nlri;
     a.owner == b.owner
         && scope == &b.nlri.scope
@@ -71,6 +73,8 @@ fn same_rule(a: &FlowSpecRule, b: &FlowSpecRule) -> bool {
         && fragment == &b.nlri.fragment
         && packet_length == &b.nlri.packet_length
         && tcp_flags == &b.nlri.tcp_flags
+        && icmp_type == &b.nlri.icmp_type
+        && icmp_code == &b.nlri.icmp_code
         && wire_action(a).is_ok_and(|action| wire_action(b).ok() == Some(action))
         && wire_route_targets(a).is_ok_and(|targets| wire_route_targets(b).ok() == Some(targets))
 }
@@ -248,7 +252,16 @@ mod tests {
         let mut observed = rule.clone();
         observed.route_targets.reverse();
         assert!(same_rule(&rule, &observed));
-        for field in ["rd", "owner", "target", "rate", "action", "ports"] {
+        for field in [
+            "rd",
+            "owner",
+            "target",
+            "rate",
+            "action",
+            "ports",
+            "icmp_type",
+            "icmp_code",
+        ] {
             let mut other = observed.clone();
             match field {
                 "rd" => other.nlri.scope = Some(identity("64500:2")),
@@ -257,6 +270,8 @@ mod tests {
                 "rate" => other.actions[0] = FlowSpecAction::police(1001),
                 "action" => other.actions[0] = FlowSpecAction::discard(),
                 "ports" => other.nlri.src_ports.push(53),
+                "icmp_type" => other.nlri.icmp_type = Some(8),
+                "icmp_code" => other.nlri.icmp_code = Some(0),
                 _ => unreachable!(),
             }
             assert!(!same_rule(&rule, &other), "{field}");

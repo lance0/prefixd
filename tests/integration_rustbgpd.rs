@@ -694,6 +694,49 @@ async fn live_rustbgpd_amplification_components_inject_read_and_delete() {
     for rule in &rules {
         speaker.withdraw(rule, authority::turn()).await.unwrap();
     }
+    // The daemon's rendering of injected ICMP type/code (types 7 and 8).
+    let rules = contract::icmp_rules();
+    for rule in &rules {
+        speaker.announce(rule, authority::auth()).await.unwrap();
+    }
+    for family in [3, 4] {
+        let mut observed: Vec<Vec<(u32, String)>> = fixture
+            .received_flow_spec(family, "0.0.0.0")
+            .await
+            .received_routes
+            .into_iter()
+            .map(|row| {
+                row.route
+                    .unwrap()
+                    .components
+                    .into_iter()
+                    .filter(|c| c.r#type > 2)
+                    .map(|c| (c.r#type, c.value))
+                    .collect()
+            })
+            .collect();
+        let mut expected: Vec<Vec<(u32, String)>> = rules
+            .iter()
+            .filter(|rule| rule.nlri.dst_prefix.contains(':') == (family == 4))
+            .map(|rule| {
+                let mut row = vec![(3, format!("=={}", rule.nlri.protocol.unwrap()))];
+                if let Some(icmp_type) = rule.nlri.icmp_type {
+                    row.push((7, format!("=={icmp_type}")));
+                }
+                if let Some(icmp_code) = rule.nlri.icmp_code {
+                    row.push((8, format!("=={icmp_code}")));
+                }
+                row
+            })
+            .collect();
+        observed.sort();
+        expected.sort();
+        println!("rustbgpd {version} family {family} ICMP read-back: {observed:?}");
+        assert_eq!(observed, expected);
+    }
+    for rule in &rules {
+        speaker.withdraw(rule, authority::turn()).await.unwrap();
+    }
     contract::run_amplification_contract(&speaker)
         .await
         .unwrap();
@@ -2604,6 +2647,8 @@ async fn live_vpn_three_key_replacement_expiry_and_restart_preserve_scope() {
             && left.nlri.fragment == right.nlri.fragment
             && left.nlri.packet_length == right.nlri.packet_length
             && left.nlri.tcp_flags == right.nlri.tcp_flags
+            && left.nlri.icmp_type == right.nlri.icmp_type
+            && left.nlri.icmp_code == right.nlri.icmp_code
     }
 
     fn exact(actual: &[FlowSpecRule], expected: &[FlowSpecRule]) -> bool {
@@ -2934,6 +2979,198 @@ async fn live_marking_release_matrix_preserves_dscp_in_both_vpn_families() {
                 assert!(speaker.list_active().await.unwrap().is_empty());
             }
         }
+    }
+    fixture.container.rm().await.unwrap();
+}
+
+/// A manual ICMP type/code rule lives from HTTP creation through read-back,
+/// reconciliation without repair and withdrawal. Two rules that differ only in
+/// the code are separate: withdrawing one leaves the other.
+#[tokio::test]
+#[ignore = "requires isolated pinned Linux Docker speaker; run scripts/test-rustbgpd.sh"]
+async fn live_rustbgpd_icmp_type_code_full_life() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use prefixd::{
+        AppState,
+        api::create_test_router,
+        config::{Inventory, Settings},
+        db::{MockRepository, RepositoryTrait},
+        domain::mitigation_rule,
+        scheduler::ReconciliationLoop,
+    };
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    async fn post(app: &axum::Router, path: &str, body: Value) -> (StatusCode, Value) {
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            app.clone().oneshot(
+                Request::post(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("bounded HTTP lifecycle request")
+        .unwrap();
+        let status = response.status();
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap_or(Value::Null);
+        (status, body)
+    }
+
+    let fixture = fixture::Speaker::start().await;
+    let speaker = Arc::new(fixture.connect().await);
+    let repo = Arc::new(MockRepository::new());
+    let mut settings: Settings = fixture_settings(&fixture, "icmp-life");
+    settings.guardrails.allow_icmp_type_code_match = true;
+    let inventory: Inventory = common::test_inventory();
+    let playbooks = common::test_playbooks();
+    let binding = repo
+        .register_speaker_target(
+            &settings.pop,
+            &prefixd::domain::SpeakerTarget::from_config(&settings.bgp).unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+    let state = AppState::new(
+        settings,
+        inventory,
+        playbooks,
+        repo.clone(),
+        speaker.clone(),
+        ".".into(),
+    )
+    .unwrap()
+    .with_speaker_binding(binding.clone())
+    .unwrap();
+    let app = create_test_router(state);
+    let body = |code: u8| {
+        json!({
+            "victim_ip":"203.0.113.10", "protocol":"icmp", "dst_ports":[],
+            "icmp_type":8, "icmp_code":code, "action":"discard",
+            "ttl_seconds":120, "reason":"ICMP echo request"
+        })
+    };
+    let (status, first) = post(&app, "/v1/mitigations", body(1)).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let (status, second) = post(&app, "/v1/mitigations", body(2)).await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    assert_eq!(first["icmp_type"], 8);
+    assert_eq!(first["icmp_code"], 1);
+    assert_eq!(second["icmp_code"], 2);
+    let first_id: uuid::Uuid = first["mitigation_id"].as_str().unwrap().parse().unwrap();
+    let second_id: uuid::Uuid = second["mitigation_id"].as_str().unwrap().parse().unwrap();
+    let first_saved = repo.get_mitigation(first_id).await.unwrap().unwrap();
+    let second_saved = repo.get_mitigation(second_id).await.unwrap().unwrap();
+    assert_eq!(first_saved.match_criteria.icmp_type, Some(8));
+    assert_eq!(first_saved.match_criteria.icmp_code, Some(1));
+    assert_eq!(second_saved.match_criteria.icmp_code, Some(2));
+    let expected = [
+        mitigation_rule(&first_saved).unwrap(),
+        mitigation_rule(&second_saved).unwrap(),
+    ];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rows = speaker.list_active().await.unwrap();
+        let both = expected.iter().all(|wanted| {
+            rows.iter().any(|row| {
+                row.nlri_hash() == wanted.nlri_hash()
+                    && speaker.matches_nlri(&wanted.nlri, &row.nlri).unwrap()
+            })
+        });
+        if rows.len() == 2 && both {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "read-back of both ICMP rules"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut raw: Vec<Vec<(u32, String)>> = fixture
+        .received_flow_spec(3, "0.0.0.0")
+        .await
+        .received_routes
+        .into_iter()
+        .filter_map(|row| row.route)
+        .map(|route| {
+            route
+                .components
+                .into_iter()
+                .filter(|component| matches!(component.r#type, 7 | 8))
+                .map(|component| (component.r#type, component.value))
+                .collect()
+        })
+        .collect();
+    raw.sort();
+    assert_eq!(
+        raw,
+        vec![
+            vec![(7, "==8".into()), (8, "==1".into())],
+            vec![(7, "==8".into()), (8, "==2".into())],
+        ]
+    );
+
+    // Reconciliation of the stored rules repairs nothing.
+    let repairs =
+        prefixd::observability::metrics::RECONCILIATION_REPAIRS.with_label_values(&["success"]);
+    let before = repairs.get();
+    let reconciler =
+        ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false, authority::fence())
+            .with_speaker_binding(binding);
+    reconciler.reconcile().await.unwrap();
+    assert_eq!(repairs.get(), before, "matching ICMP rules need no repair");
+
+    // Withdraw one code; the other remains the exact stored rule.
+    let (status, withdrawn) = post(
+        &app,
+        &format!("/v1/mitigations/{first_id}/withdraw"),
+        json!({"reason":"ICMP code 1 withdrawn"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{withdrawn}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rows = speaker.list_active().await.unwrap();
+        if rows.len() == 1 && rows[0].nlri_hash() == expected[1].nlri_hash() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "withdrawing one code leaves the other"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(repo.pending_withdrawals(None).await.unwrap().is_empty());
+    let (status, withdrawn) = post(
+        &app,
+        &format!("/v1/mitigations/{second_id}/withdraw"),
+        json!({"reason":"ICMP code 2 withdrawn"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{withdrawn}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if speaker.list_active().await.unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "both ICMP rules withdrawn"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     fixture.container.rm().await.unwrap();
 }

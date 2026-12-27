@@ -1235,7 +1235,11 @@ fn encode_components(
         if !crate::bgp::is_return_shape(nlri) {
             return Err(invalid("invalid diversion return leg"));
         }
-    } else if nlri.src_prefix.is_some() || nlri.scope.is_some() || nlri.tcp_flags.is_some() {
+    } else if nlri.src_prefix.is_some()
+        || nlri.scope.is_some()
+        || nlri.tcp_flags.is_some()
+        || nlri.has_icmp_match()
+    {
         nlri.validate()
             .map_err(|error| invalid(&error.to_string()))?;
     }
@@ -1292,6 +1296,15 @@ fn encode_components(
                     .map(|port| format!("={port}"))
                     .collect::<Vec<_>>()
                     .join(", "),
+                ..Default::default()
+            });
+        }
+    }
+    for (r#type, value) in [(7, nlri.icmp_type), (8, nlri.icmp_code)] {
+        if let Some(value) = value {
+            components.push(pb::FlowSpecComponent {
+                r#type,
+                value: format!("={value}"),
                 ..Default::default()
             });
         }
@@ -1570,6 +1583,19 @@ pub(super) fn decode_components(
                                 == component.value
                     })
                     .ok_or_else(|| invalid("unsupported source port expression"))?;
+            }
+            7 | 8 if component.prefix.is_empty() => {
+                let value = component
+                    .value
+                    .strip_prefix("==")
+                    .and_then(|text| text.parse::<u8>().ok())
+                    .filter(|value| format!("=={value}") == component.value)
+                    .ok_or_else(|| invalid("unsupported ICMP type or code expression"))?;
+                if component.r#type == 7 {
+                    nlri.icmp_type = Some(value);
+                } else {
+                    nlri.icmp_code = Some(value);
+                }
             }
             9 if component.prefix.is_empty() => {
                 let terms: Option<Vec<(bool, u16)>> = component
@@ -1926,7 +1952,7 @@ impl FlowSpecAnnouncer for RustBgpdAnnouncer {
         Some(self)
     }
     fn match_support(&self) -> FlowSpecMatchSupport {
-        // Types 6, 9, 10 and 12 parse and render alike in every supported release.
+        // Types 6, 7, 8, 9, 10 and 12 parse and render alike in v0.88.0 and v0.90.3.
         FlowSpecMatchSupport::ALL
     }
 }
@@ -3282,7 +3308,7 @@ mod tests {
     pub(super) fn read_back(components: &mut [pb::FlowSpecComponent]) {
         for component in components {
             component.value = match component.r#type {
-                3 | 5 | 6 => component.value.replace('=', "=="),
+                3 | 5 | 6 | 7 | 8 => component.value.replace('=', "=="),
                 9 | 12 => component
                     .value
                     .split(" & ")
@@ -3785,6 +3811,145 @@ mod tests {
             let mut no_protocol = foreign.clone();
             no_protocol.components.remove(1);
             assert!(decode(no_protocol, foreign.afi_safi).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn icmp_type_and_code_encode_and_read_back_exactly() {
+        let writer = RustBgpdAnnouncer::new(
+            Endpoint::from_static("http://127.0.0.1:1").connect_lazy(),
+            None,
+        );
+        for (prefix, protocol, icmp_type, icmp_code) in [
+            ("192.0.2.1/32", 1, 8, Some(0)),
+            ("192.0.2.1/32", 1, 0, None),
+            ("192.0.2.1/32", 1, 13, Some(1)),
+            ("192.0.2.1/32", 1, 13, Some(2)),
+            ("2001:db8::1/128", 58, 128, Some(0)),
+            ("2001:db8::1/128", 58, 0, None),
+        ] {
+            let nlri = FlowSpecNlri {
+                dst_prefix: prefix.into(),
+                protocol: Some(protocol),
+                icmp_type: Some(icmp_type),
+                icmp_code,
+                ..Default::default()
+            };
+            nlri.validate().unwrap();
+            let (_, components) = encode_match(&nlri).unwrap();
+            let mut expected = vec![
+                (1, String::new()),
+                (3, format!("={protocol}")),
+                (7, format!("={icmp_type}")),
+            ];
+            if let Some(code) = icmp_code {
+                expected.push((8, format!("={code}")));
+            }
+            assert_eq!(
+                components
+                    .iter()
+                    .map(|c| (c.r#type, c.value.clone()))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert!(components.iter().all(|c| c.offset == 0));
+            assert!(
+                components
+                    .iter()
+                    .filter(|c| c.r#type != 1)
+                    .all(|c| c.prefix.is_empty())
+            );
+            let rule = FlowSpecRule::new(nlri.clone(), FlowSpecAction::discard());
+            let decoded = decode(route(&rule), route(&rule).afi_safi).unwrap();
+            assert_eq!(decoded.nlri.icmp_type, Some(icmp_type));
+            assert_eq!(decoded.nlri.icmp_code, icmp_code);
+            assert_eq!(decoded.nlri_hash(), rule.nlri_hash());
+            assert!(writer.matches_nlri(&nlri, &decoded.nlri).unwrap());
+        }
+        let base = FlowSpecNlri {
+            dst_prefix: "192.0.2.1/32".into(),
+            protocol: Some(1),
+            icmp_type: Some(13),
+            icmp_code: Some(1),
+            ..Default::default()
+        };
+        let rule = FlowSpecRule::new(base.clone(), FlowSpecAction::discard());
+        let route = route(&rule);
+        let icmp_types: Vec<_> = route.components.iter().map(|c| c.r#type).collect();
+        assert_eq!(icmp_types, [1, 3, 7, 8]);
+        for value in [
+            "=13",
+            "13",
+            "==013",
+            "==+13",
+            "== 13",
+            ">=13",
+            "<=13",
+            "==13, ==14",
+            "==13 & ==1",
+            "==13,",
+            "==",
+            "",
+            "==256",
+            "==-1",
+            "==13/match",
+        ] {
+            let mut bad = route.clone();
+            bad.components[2].value = value.into();
+            assert!(decode(bad, 3).is_err(), "type value {value:?}");
+            let mut bad = route.clone();
+            bad.components[3].value = value.into();
+            assert!(decode(bad, 3).is_err(), "code value {value:?}");
+        }
+        for mutate in [
+            |c: &mut Vec<pb::FlowSpecComponent>| c[2].prefix = "192.0.2.1/32".into(),
+            |c: &mut Vec<pb::FlowSpecComponent>| c[2].offset = 1,
+            |c: &mut Vec<pb::FlowSpecComponent>| c[3].prefix = "192.0.2.1/32".into(),
+            |c: &mut Vec<pb::FlowSpecComponent>| {
+                let duplicate = c[2].clone();
+                c.insert(3, duplicate);
+            },
+            |c: &mut Vec<pb::FlowSpecComponent>| c.swap(2, 3),
+            |c: &mut Vec<pb::FlowSpecComponent>| {
+                c.remove(2);
+            },
+            |c: &mut Vec<pb::FlowSpecComponent>| c[1].value = "==17".into(),
+        ] {
+            let mut bad = route.clone();
+            mutate(&mut bad.components);
+            assert!(decode(bad, 3).is_err());
+        }
+        let type_only = FlowSpecNlri {
+            icmp_code: None,
+            ..base.clone()
+        };
+        let other_code = FlowSpecNlri {
+            icmp_code: Some(2),
+            ..base.clone()
+        };
+        let plain = FlowSpecNlri {
+            icmp_type: None,
+            icmp_code: None,
+            ..base
+        };
+        for (left, right) in [
+            (&type_only, &rule.nlri),
+            (&other_code, &rule.nlri),
+            (&plain, &rule.nlri),
+        ] {
+            assert!(!writer.matches_nlri(left, right).unwrap());
+            assert!(!writer.matches_nlri(right, left).unwrap());
+        }
+        // Code without type and a wrong protocol fail the whole read.
+        for mutate in [
+            |c: &mut Vec<pb::FlowSpecComponent>| {
+                c.remove(2);
+            },
+            |c: &mut Vec<pb::FlowSpecComponent>| c[1].value = "==17".into(),
+        ] {
+            let mut bad = route.clone();
+            mutate(&mut bad.components);
+            assert!(decode(bad, 3).is_err());
         }
     }
 

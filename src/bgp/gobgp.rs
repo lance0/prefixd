@@ -246,7 +246,7 @@ impl GoBgpAnnouncer {
     }
 
     fn build_flowspec_nlri_v4(&self, nlri: &FlowSpecNlri) -> Result<ProtoFlowSpecNlri> {
-        if nlri.src_prefix.is_some() || nlri.tcp_flags.is_some() {
+        if nlri.src_prefix.is_some() || nlri.tcp_flags.is_some() || nlri.has_icmp_match() {
             nlri.validate()
                 .map_err(|error| PrefixdError::InvalidRequest(error.to_string()))?;
         }
@@ -321,7 +321,7 @@ impl GoBgpAnnouncer {
     }
 
     fn build_flowspec_nlri_v6(&self, nlri: &FlowSpecNlri) -> Result<ProtoFlowSpecNlri> {
-        if nlri.src_prefix.is_some() || nlri.tcp_flags.is_some() {
+        if nlri.src_prefix.is_some() || nlri.tcp_flags.is_some() || nlri.has_icmp_match() {
             nlri.validate()
                 .map_err(|error| PrefixdError::InvalidRequest(error.to_string()))?;
         }
@@ -477,6 +477,12 @@ fn push_amplification_components(rules: &mut Vec<ProtoFlowSpecRule>, nlri: &Flow
     if !ports.is_empty() {
         // Numeric `==` terms, ORed.
         push(6, ports.iter().map(|&port| (0x01, port.into())).collect());
+    }
+    if let Some(icmp_type) = nlri.icmp_type {
+        push(7, vec![(0x01, icmp_type.into())]);
+    }
+    if let Some(icmp_code) = nlri.icmp_code {
+        push(8, vec![(0x01, icmp_code.into())]);
     }
     if let Some(flags) = &nlri.tcp_flags {
         let terms = flags.terms().into_iter().enumerate();
@@ -909,6 +915,8 @@ impl GoBgpAnnouncer {
         let mut packet_length = None;
         let mut fragment = None;
         let mut tcp_flags = None;
+        let mut icmp_type = None;
+        let mut icmp_code = None;
 
         let mut previous_type = 0;
         for rule in &proto_nlri.rules {
@@ -983,6 +991,30 @@ impl GoBgpAnnouncer {
                                 ));
                             }
                         }
+                    }
+                    component.r#type
+                }
+                // One exact ICMP value: end-of-list, equality, one-byte width.
+                Some(flow_spec_rule::Rule::Component(component))
+                    if matches!(component.r#type, 7 | 8) =>
+                {
+                    let [item] = component.items.as_slice() else {
+                        return Err(PrefixdError::Internal(
+                            "GoBGP unsupported ICMP component cardinality".into(),
+                        ));
+                    };
+                    if item.op & !0x30 != 0x81 {
+                        return Err(PrefixdError::Internal(
+                            "GoBGP unsupported ICMP operator".into(),
+                        ));
+                    }
+                    let value = u8::try_from(item.value).map_err(|_| {
+                        PrefixdError::Internal("GoBGP ICMP value exceeds u8".into())
+                    })?;
+                    if component.r#type == 7 {
+                        icmp_type = Some(value);
+                    } else {
+                        icmp_code = Some(value);
                     }
                     component.r#type
                 }
@@ -1080,8 +1112,10 @@ impl GoBgpAnnouncer {
             fragment,
             packet_length,
             tcp_flags,
+            icmp_type,
+            icmp_code,
         };
-        if decoded.src_prefix.is_some() || decoded.tcp_flags.is_some() {
+        if decoded.src_prefix.is_some() || decoded.tcp_flags.is_some() || decoded.has_icmp_match() {
             decoded
                 .validate()
                 .map_err(|error| PrefixdError::Internal(error.to_string()))?;

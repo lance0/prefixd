@@ -134,6 +134,7 @@ pub enum ApiErrorCode {
     FragmentMatchNotAllowed,
     PacketLengthMatchNotAllowed,
     TcpFlagsMatchNotAllowed,
+    IcmpTypeCodeMatchNotAllowed,
     QuotaExceeded,
     NewMitigationRateExceeded,
     SrcPrefixNotAllowed,
@@ -254,6 +255,7 @@ impl ApiErrorCode {
         Self::FragmentMatchNotAllowed,
         Self::PacketLengthMatchNotAllowed,
         Self::TcpFlagsMatchNotAllowed,
+        Self::IcmpTypeCodeMatchNotAllowed,
         Self::QuotaExceeded,
         Self::NewMitigationRateExceeded,
         Self::SrcPrefixNotAllowed,
@@ -377,6 +379,7 @@ impl ApiErrorCode {
             | Self::FragmentMatchNotAllowed
             | Self::PacketLengthMatchNotAllowed
             | Self::TcpFlagsMatchNotAllowed
+            | Self::IcmpTypeCodeMatchNotAllowed
             | Self::QuotaExceeded
             | Self::NewMitigationRateExceeded
             | Self::SrcPrefixNotAllowed
@@ -922,6 +925,11 @@ pub enum GuardrailError {
     #[error("TCP flags matching not allowed (guardrails.allow_tcp_flags_match=false)")]
     TcpFlagsMatchNotAllowed,
 
+    #[error(
+        "ICMP type and code matching not allowed (guardrails.allow_icmp_type_code_match=false)"
+    )]
+    IcmpTypeCodeMatchNotAllowed,
+
     #[error("quota exceeded: {quota_type} ({current}/{max})")]
     QuotaExceeded {
         quota_type: String,
@@ -1044,6 +1052,7 @@ impl PrefixdError {
                 | FragmentMatchNotAllowed
                 | PacketLengthMatchNotAllowed
                 | TcpFlagsMatchNotAllowed
+                | IcmpTypeCodeMatchNotAllowed
                 | QuotaExceeded { .. }
                 | NewMitigationRateExceeded { .. }
                 | NoAllowedPorts
@@ -1204,6 +1213,7 @@ fn guardrail_code(error: &GuardrailError) -> ApiErrorCode {
         GuardrailError::FragmentMatchNotAllowed => ApiErrorCode::FragmentMatchNotAllowed,
         GuardrailError::PacketLengthMatchNotAllowed => ApiErrorCode::PacketLengthMatchNotAllowed,
         GuardrailError::TcpFlagsMatchNotAllowed => ApiErrorCode::TcpFlagsMatchNotAllowed,
+        GuardrailError::IcmpTypeCodeMatchNotAllowed => ApiErrorCode::IcmpTypeCodeMatchNotAllowed,
         GuardrailError::QuotaExceeded { .. } => ApiErrorCode::QuotaExceeded,
         GuardrailError::NewMitigationRateExceeded { .. } => ApiErrorCode::NewMitigationRateExceeded,
         GuardrailError::SrcPrefixNotAllowed => ApiErrorCode::SrcPrefixNotAllowed,
@@ -1305,6 +1315,7 @@ mod tests {
             (FragmentMatchNotAllowed, true),
             (PacketLengthMatchNotAllowed, true),
             (TcpFlagsMatchNotAllowed, true),
+            (IcmpTypeCodeMatchNotAllowed, true),
             (
                 QuotaExceeded {
                     quota_type: "pop".into(),
@@ -1599,6 +1610,10 @@ mod tests {
                 ),
                 ApiErrorCode::TcpFlagsMatchNotAllowed => (
                     "tcp_flags_match_not_allowed",
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ),
+                ApiErrorCode::IcmpTypeCodeMatchNotAllowed => (
+                    "icmp_type_code_match_not_allowed",
                     StatusCode::UNPROCESSABLE_ENTITY,
                 ),
                 ApiErrorCode::QuotaExceeded => ("quota_exceeded", StatusCode::UNPROCESSABLE_ENTITY),
