@@ -1584,6 +1584,9 @@ class ApplyRun:
         api = api_override or getattr(stack, "ingress", stack.api_base)
         pctl = ctx.pctl
         base = [str(pctl), "--api", api, "--token-file", str(stack.cli_token_path())]
+        self.retry_prefix = (
+            f"Next: prefixdctl --api '{api}' --token-file '{stack.cli_token_path()}'"
+        )
         if command == "apply":
             cmd = [*base, "update", "apply", stack.target, *args]
         elif command == "plan":
@@ -2419,8 +2422,7 @@ def back_failure_case(ctx, major, mode):
             "rollback output misses named result",
         )
         require(
-            f"Next: prefixdctl --token-file '{stack.cli_token_path()}' update apply {stack.target}"
-            in out,
+            f"{run.retry_prefix} update apply {stack.target}" in out,
             "rollback output misses the next command",
         )
         assert_no_secrets(stack, out, "rollback output")
@@ -2527,8 +2529,7 @@ def both_fail_case(ctx, major, *, late=False):
             stack.note(f"lease remaining at exit {remaining} ms; lowest since old startup {low} ms")
             require(10000 <= remaining <= 305000 and 0 < low <= 305000, out)
             require(
-                f"Next: prefixdctl --token-file '{stack.cli_token_path()}' update back" in out
-                and "Speaker:" in out,
+                f"{run.retry_prefix} update back" in out and "Speaker:" in out,
                 out,
             )
         require(code == 14, f"both-fail exited {code}\n{out}")

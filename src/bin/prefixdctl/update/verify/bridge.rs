@@ -269,7 +269,7 @@ fn parse_event(line: &str) -> Result<HoldEvent, &'static str> {
         "copied" => Ok(HoldEvent::Copied),
         "copied without fence" => Ok(HoldEvent::UnfencedCopy),
         "not copied" => Ok(HoldEvent::NotCopied),
-        "unknown" => Err("Copy outcome unknown. Do not start a controller; rerun apply."),
+        "unknown" => Err("Copy outcome unknown. Do not start a controller manually."),
         "released" => Ok(HoldEvent::Released),
         other => match other.strip_prefix("space ") {
             Some(bytes) => {
@@ -531,7 +531,7 @@ mod tests {
         assert_eq!(parse_event("not copied"), Ok(HoldEvent::NotCopied));
         assert_eq!(
             parse_event("unknown"),
-            Err("Copy outcome unknown. Do not start a controller; rerun apply.")
+            Err("Copy outcome unknown. Do not start a controller manually.")
         );
         assert_eq!(parse_event("copy"), Err(PROTOCOL));
         assert_eq!(parse_event("space"), Err(PROTOCOL));

@@ -30,8 +30,7 @@ def _pg_down_past_start_timeout(h, ctx, major):
         h.require(elapsed >= 25 and code == 14, f"exit {code} after {elapsed:.1f}s\n{out}")
         h.require("PREFIXD IS NOT RUNNING" in out and "Controller running" not in out, out)
         h.require(
-            f"Next: prefixdctl --token-file '{stack.cli_token_path()}' update apply {stack.target}"
-            in out,
+            f"{run.retry_prefix} update apply {stack.target}" in out,
             out,
         )
         stopped = controller and not controller["running"] and controller["status"] != "restarting"
@@ -86,8 +85,7 @@ def _helper_dies_before_finish(h, ctx, major):
         )
         h.require(
             "PREFIXD IS NOT RUNNING" not in out
-            and f"Next: prefixdctl --token-file '{stack.cli_token_path()}' update apply {stack.target}"
-            in out,
+            and f"{run.retry_prefix} update apply {stack.target}" in out,
             out,
         )
         h.assert_no_secrets(stack, out, "helper-dies-before-finish")
@@ -148,6 +146,7 @@ os.execv(real, [real, *args])
         expected = "delayed" if fault == "slow-copy-diagnostic" else "stopped"
         h.require(marker.is_file() and marker.read_text() == expected, f"missed {fault}: {out}")
         h.require(code == 1, f"{fault} exited {code}: {out}")
+        h.require(f"{run.retry_prefix} update apply {stack.target}" in out, out)
         if copy:
             h.require("PostgreSQL did not make the copy" in out, out)
         h.wait_old_running(stack, timeout=30)
@@ -160,12 +159,59 @@ os.execv(real, [real, *args])
         h.assert_active_rules_survive(stack, before, seed)
 
 
+def _original_not_ready(h, ctx, major):
+    with h.Stack(ctx, major, "original-not-ready") as stack:
+        seed = stack.seed()
+        before = h.base_before(stack, seed)
+        run = h.ApplyRun(
+            stack,
+            [],
+            barrier="stopped",
+            extra_env={"PREFIXD_UPDATE_COPY_FAULT": "before-create"},
+        )
+        ctx.lab.wait_reached("stopped", timeout=180)
+        # Only new connections see the fault. The helper already holds the fence.
+        stack.sql("ALTER DATABASE prefixd SET default_transaction_read_only = on", db="postgres")
+        try:
+            ctx.lab.release("stopped")
+            code = run.wait(timeout=180)
+            out = run.stdout + run.stderr
+            h.require(code == 14 and "PostgreSQL did not make the copy" in out, out)
+            h.require(f"Docker started prefixd {stack.source} again" in out, out)
+            h.require("not ready" in out and "Docker keeps retrying" in out, out)
+            h.require("docker logs --tail 50 prefixd" in out, out)
+            h.require(f"{run.retry_prefix} update apply {stack.target}" in out, out)
+            h.assert_no_secrets(stack, out, "original restart")
+            h.require(
+                h.pins_kind(stack, before) == "old" and stack.db_oids() == before["oids"], out
+            )
+            early, _ = h.next_apply(stack, expected_codes=(14,))
+            h.require("Docker keeps retrying" in early.stdout, early.stdout)
+            h.require(
+                f"{early.retry_prefix} update apply {stack.target}" in early.stdout, early.stdout
+            )
+            controller = stack.container_snapshot("prefixd-rustbgpd")
+            h.require(
+                controller["id"] == before["controller"]["id"]
+                and controller["restart_count"] >= 2
+                and (controller["running"] or controller["status"] == "restarting"),
+                f"old controller no longer retrying: {controller}",
+            )
+            h.require(stack.state()["phase"] == "stopping", "lost pre-handoff state")
+        finally:
+            stack.sql("ALTER DATABASE prefixd RESET default_transaction_read_only", db="postgres")
+        h.wait_old_running(stack)
+        h.require(stack.container_snapshot("prefixd-rustbgpd")["id"] == controller["id"], out)
+        h.finish_retry(stack, before, seed)
+
+
 def register(harness):
     cases = {
         **{
             name: functools.partial(_before_handoff, fault=name)
             for name in ("before-create", "slow-copy-diagnostic", "stop-lost-reply", "stop-timeout")
         },
+        "original-not-ready": _original_not_ready,
         "pg-down-past-start-timeout": _pg_down_past_start_timeout,
         "helper-dies-before-finish": _helper_dies_before_finish,
     }

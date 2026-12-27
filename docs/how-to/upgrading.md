@@ -68,7 +68,10 @@ After readiness use the
 
 ### Resume an interrupted upgrade
 
-Use the same binary and directory. Follow the last command printed. If killed
+Use the same binary, directory, API address and token file. Follow the last
+command printed. If the original controller restarted before handoff but is
+not ready, Docker keeps trying on exit. Check `docker logs --tail 50 prefixd`,
+fix the cause and repeat `apply` once the controller is ready. If killed
 during the forward upgrade, repeat `update apply X.Y.Z` with the same token.
 If interrupted while going back, run `prefixdctl update back`. A recorded return
 also continues on `apply`. If the command could not save that decision, fix disk

@@ -35,6 +35,8 @@ enum RollbackCommand {
     Verify,
 }
 
+const DEFAULT_API: &str = "http://127.0.0.1";
+
 #[derive(Parser)]
 #[command(name = "prefixdctl", about = "Control CLI for prefixd", version)]
 struct Cli {
@@ -42,7 +44,7 @@ struct Cli {
     #[arg(
         short,
         long,
-        default_value = "http://127.0.0.1",
+        default_value = DEFAULT_API,
         env = "PREFIXD_API",
         hide_env_values = true
     )]
@@ -2242,8 +2244,8 @@ async fn main() -> ExitCode {
                 return Ok(update::verify::apply::run(
                     None,
                     None,
+                    update::verify::apply::retry_prefix(&cli.api, cli.token_file.as_deref()),
                     client(cli.api).ok(),
-                    cli.token_file,
                     format,
                 )
                 .await);
@@ -2257,8 +2259,8 @@ async fn main() -> ExitCode {
                 return Ok(update::verify::apply::run(
                     Some(target),
                     confirm,
+                    update::verify::apply::retry_prefix(&cli.api, cli.token_file.as_deref()),
                     client(cli.api).ok(),
-                    cli.token_file,
                     format,
                 )
                 .await);

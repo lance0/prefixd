@@ -5,6 +5,7 @@ use super::*;
 const RETURNING: &str =
     "Going back could discard work. Keep the new images and follow the rollback guide.";
 const FAILED: &str = "Neither version started. Fix the cause before retrying.";
+const ORIGINAL_NOT_READY: &str = "The original controller is not ready. Docker keeps retrying if it exits. Check `docker logs --tail 50 prefixd`, fix the cause and wait for readiness before continuing.";
 
 fn promoted(state: &Attempt, db: &Status) -> bool {
     Some(db.live) == state.copy_oid && db.failed == Some(state.live_oid) && db.copy.is_none()
@@ -199,17 +200,21 @@ impl Attempt {
         if !new && db.schema == self.schema && matches!(self.phase, Phase::Stopping | Phase::Final)
         {
             // With old pins even a final copy can be stale. Never consume it.
-            if self
-                .runtime
-                .container(Role::Controller)
-                .await?
-                .is_some_and(|c| c.running)
-                && !self
+            if let Some(old) = self.runtime.container(Role::Controller).await?
+                && (old.running || old.restarting)
+            {
+                if !self
                     .runtime
                     .container_matches(Role::Controller, &self.runtime.old[0])
                     .await?
-            {
-                return Err(CHANGED);
+                {
+                    return Err(CHANGED);
+                }
+                // A premature retry must not turn the old container's prior
+                // exits into a failed two-version return and stop it.
+                if old.restarting || !self.runtime.controller_ready().await {
+                    return Err(ORIGINAL_NOT_READY);
+                }
             }
             self.copy_oid = db.copy;
             self.phase = Phase::Restored;
@@ -523,9 +528,7 @@ impl Attempt {
             return self.finish(pg, helper, watch).await;
         }
         if db.migrating {
-            return Err(
-                "A migration is still running. Wait for it to finish, then repeat update back.",
-            );
+            return Err("A migration is still running. Wait for it to finish before continuing.");
         }
         if db.live != self.live_oid
             || db.failed.is_some()
@@ -583,8 +586,16 @@ impl Attempt {
         // No migration or pin change was dispatched. Neither a fresh catalog
         // read nor space for another journal write is needed to start this ID.
         say!("Going back to {}.", self.from);
-        self.runtime.restart_original(id).await?;
-        self.wait_controller(pg, false, &mut None).await?;
+        if let Err(reason) = self.runtime.restart_original(id).await {
+            say!(
+                "The original start is unconfirmed. Check `docker ps -a` and `docker logs --tail 50 prefixd` before continuing."
+            );
+            return Err(reason);
+        }
+        if let Err(reason) = self.wait_controller(pg, false, &mut None).await {
+            say!("Docker started prefixd {} again. {reason}", self.from);
+            return Err(ORIGINAL_NOT_READY);
+        }
         self.report(helper).await;
         if copied {
             let db = self.status(pg).await?;

@@ -235,7 +235,7 @@ def _journal_unwritable_goback(h, ctx, major):
             f"journal-unwritable go back did not name space or permissions\n{out}",
         )
         h.require(
-            f"Next: prefixdctl --token-file '{stack.cli_token_path()}' update back" in out,
+            f"{run.retry_prefix} update back" in out,
             f"journal-unwritable go back did not name back as next\n{out}",
         )
         h.require(

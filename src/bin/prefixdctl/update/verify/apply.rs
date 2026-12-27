@@ -66,9 +66,9 @@ impl Handoff {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Attempt {
-    // Use this invocation's path for recovery advice, never the journal's.
+    // Use this invocation's endpoint and token path, never the journal's.
     #[serde(skip)]
-    token_file: Option<PathBuf>,
+    retry_prefix: String,
     from: String,
     target: String,
     build: Option<String>,
@@ -185,20 +185,20 @@ fn confirm(plan: &Plan, confirmation: Option<&str>, request: &HelperRequest) -> 
         && line.trim() == target
 }
 
-fn retry_command(back: bool, token_file: Option<&std::path::Path>) -> String {
+pub(crate) fn retry_prefix(api: &str, token_file: Option<&std::path::Path>) -> String {
     let mut command = String::from("prefixdctl");
+    if api != crate::DEFAULT_API {
+        command.push_str(" --api ");
+        command.push_str(&crate::shell_quote(&crate::endpoint_without_credentials(
+            api,
+        )));
+    }
     if let Some(path) = token_file {
         command.push_str(" --token-file ");
         match path.to_str().filter(|s| !s.chars().any(char::is_control)) {
             Some(s) => command.push_str(&crate::shell_quote(s)),
             None => command.push_str("\"${TOKEN_FILE:?Set TOKEN_FILE to the original path}\""),
         }
-    }
-    if back {
-        command.push_str(" update back");
-    } else {
-        command.push_str(" update apply ");
-        command.push_str(plan::target_version());
     }
     command
 }
@@ -224,8 +224,8 @@ async fn nothing_to_restore(client: Option<&crate::Client>) -> ExitCode {
 pub(crate) async fn run(
     target: Option<String>,
     confirm: Option<String>,
+    mut retry_prefix: String,
     client: Option<crate::Client>,
-    mut token_file: Option<PathBuf>,
     format: OutputFormat,
 ) -> ExitCode {
     let back = target.is_none();
@@ -251,9 +251,9 @@ pub(crate) async fn run(
             if confirm.is_some() {
                 return Err("Do not pass --confirm when recovering an interrupted upgrade.");
             }
-            state.token_file = token_file.take();
+            state.retry_prefix = std::mem::take(&mut retry_prefix);
             let resumed = state.resume(back).await;
-            token_file = state.token_file.take();
+            retry_prefix = state.retry_prefix;
             if let Some(code) = resumed? {
                 return Ok(code);
             }
@@ -269,7 +269,7 @@ pub(crate) async fn run(
                 .as_ref()
                 .ok_or("Cannot initialize the controller client.")?,
             confirm.as_deref(),
-            token_file.as_deref(),
+            &retry_prefix,
         )
         .await
     }
@@ -280,7 +280,7 @@ pub(crate) async fn run(
             say!("{reason}");
             match journal::load::<Attempt>() {
                 Ok(Some(mut state)) => {
-                    state.token_file = token_file;
+                    state.retry_prefix = retry_prefix;
                     state.failure(None).await
                 }
                 Err(_) => {
@@ -302,7 +302,7 @@ pub(crate) async fn run(
 async fn start(
     client: &crate::Client,
     confirmation: Option<&str>,
-    token_file: Option<&std::path::Path>,
+    retry_prefix: &str,
 ) -> Result<ExitCode> {
     // A stale scratch database itself fails inventory. Check the speaker before
     // cleaning it up, then assess the deployment again with a fresh inventory.
@@ -454,7 +454,7 @@ async fn start(
             return Err(UNKNOWN);
         }
         let mut state = Attempt {
-            token_file: token_file.map(PathBuf::from),
+            retry_prefix: retry_prefix.to_owned(),
             from: from.to_owned(),
             target: target.into(),
             build: option_env!("PREFIXD_BUILD_SHA").map(str::to_owned),
@@ -498,7 +498,15 @@ async fn cleanup(rt: &Runtime, helper: &super::runtime::Helper) {
 
 impl Attempt {
     fn retry(&self, back: bool) {
-        say!("Next: {}", retry_command(back, self.token_file.as_deref()));
+        if back {
+            say!("Next: {} update back", self.retry_prefix);
+        } else {
+            say!(
+                "Next: {} update apply {}",
+                self.retry_prefix,
+                plan::target_version()
+            );
+        }
     }
 
     async fn status(&self, pg: &str) -> Result<Status> {
@@ -708,16 +716,29 @@ impl Attempt {
 #[test]
 fn retry_preserves_the_token_file_as_one_shell_argument() {
     use std::path::Path;
-    assert_eq!(retry_command(true, None), "prefixdctl update back");
+    assert_eq!(retry_prefix(crate::DEFAULT_API, None), "prefixdctl");
     assert_eq!(
-        retry_command(false, Some(Path::new("operator's key/$file"))),
-        format!(
-            "prefixdctl --token-file {} update apply {}",
-            crate::shell_quote("operator's key/$file"),
-            plan::target_version()
-        )
+        retry_prefix(crate::DEFAULT_API, Some(Path::new("operator's key/$file"))),
+        r"prefixdctl --token-file 'operator'\''s key/$file'"
     );
-    assert!(!retry_command(true, Some(Path::new("path\ninjected"))).contains("injected"));
+    assert!(
+        !retry_prefix(crate::DEFAULT_API, Some(Path::new("path\ninjected"))).contains("injected")
+    );
+}
+
+#[test]
+fn retry_quotes_the_invoked_endpoint_without_userinfo() {
+    assert_eq!(
+        retry_prefix("https://prefixd.example.net/operator's/$api", None),
+        r"prefixdctl --api 'https://prefixd.example.net/operator'\''s/$api'"
+    );
+    assert_eq!(
+        retry_prefix(
+            "https://operator:private@prefixd.example.net:8443",
+            Some(std::path::Path::new("token file"))
+        ),
+        "prefixdctl --api 'https://prefixd.example.net:8443' --token-file 'token file'"
+    );
 }
 
 #[test]

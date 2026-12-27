@@ -150,7 +150,12 @@ def _unidentified(h, ctx, major):
                 h.wait_for("migration lock", lambda: stack.sql(locked) == "1", timeout=15)
                 run, _ = h.next_back(stack, expected_codes=(14,))
                 out = run.stdout + run.stderr
-                h.require("repeat update back" in out and stack.sql(locked) == "1", out)
+                h.require(
+                    "A migration is still running" in out
+                    and f"{run.retry_prefix} update back" in out
+                    and stack.sql(locked) == "1",
+                    out,
+                )
             finally:
                 client.stdin.close()
                 client.wait(timeout=15)

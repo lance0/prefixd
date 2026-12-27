@@ -330,6 +330,8 @@ On failure name the tested backup and the manual restore guide.
 Try once. If both versions fail, stop all controllers, read the speaker and print the
 observed end or "unknown", then the next command. A late `apply` or `back` skips an
 expired hold and still starts a controller. Never move the deadline to cover a retry.
+Before handoff only the original container has run, so leave Docker retrying
+that container on its unchanged database and pins, even on an early `apply`.
 
 **After the new version was ready, nothing goes back by itself**, and the command never
 restores a dump. The price of going back without a question: a cause outside prefixd, such
@@ -377,6 +379,7 @@ error during the copy leaves the outcome unknown and both controllers stopped.
 |---|---|---|---|---|---|
 | Checks, backup, rehearsal | Old version runs; scratch files may be left | Old runs | No change | `up -d` starts the old | `apply` cleans up |
 | Stop, hold, copy | Old images and data, stopped; rules end at the latest time, before the first renewal with the old lease | **Stays stopped** | Starts the old | `up -d` starts the old | `apply` or `up -d` |
+| Original restarted before handoff, not ready | Old pins and data; Docker retries on exit | Old retries | Old retries | `up -d` starts the old | Check controller logs, fix the cause, then `apply` |
 | Start or migration | New pins and final copy | New starts or stays stopped | Starts the new | `up -d` starts the new | `apply` waits or goes back |
 | Return recorded, before swap | New pins, final copy, stopped | Stays stopped | Starts the new | `up -d` starts the new | `back` or `apply` resumes the return unless the new version reached ready |
 | After swap, before old pins | New pins, old data | Stopped | Can migrate again | Same | `back` checks OIDs; `apply` if migrated |
