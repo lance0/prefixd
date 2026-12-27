@@ -44,7 +44,7 @@ Each text was read from the page in a browser.
 | Address missing in the router's policy | edge-1 refused it: import policy |
 | Rule with two ports | Not checked on edge-1. This kind of rule is not compared yet. |
 | Before the first export | Not checked. No current export to a router is known. |
-| New rule, reader waiting 120 s | Unknown for edge-1. Waiting for a read that began after the rule and the session. |
+| New rule, reader waiting 120 s | Unknown for edge-1. Waiting for a read that began after the rule was sent and the session came up. |
 | One read right after the rule | Unknown for edge-1. The route is active, but the filter has no entry for it. The next read matched |
 | Rule over the router's prefix limit | Not seen in the latest read of edge-1. First shown after 37, 57 and 75 s in three runs |
 | Foreign rule for the same address with a rate the reader does not compare | Unknown for edge-1. Another entry for this address could not be read. A rule for another address stayed "matching"; 28 s after the foreign rule was removed this one matched again |

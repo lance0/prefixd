@@ -3,7 +3,7 @@ const REASONS: Record<string, string> = {
   rule_kind: "This kind of rule is not compared yet.",
   unusable_report: "A router report file cannot be used.",
   two_reports: "Two reports are for the same router address.",
-  waiting_for_read: "Waiting for a read that began after the rule and the session.",
+  waiting_for_read: "Waiting for a read that began after the rule was sent and the session came up.",
   clock: "A clock was set, or the report has a time in the future.",
   expired: "The latest report is too old. Check the reader.",
   session_age: "The speaker does not report how old the session is.",
