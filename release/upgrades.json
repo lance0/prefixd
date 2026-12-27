@@ -13,7 +13,7 @@
     "minimum": "0.88.0",
     "qualified": [
       "0.88.0",
-      "0.90.3"
+      "0.90.4"
     ]
   },
   "releases": {
@@ -128,6 +128,16 @@
           "migration": {"kind": "none", "schema_before": 46},
           "compose": "images_only",
           "points": [
+            {
+              "when": "after",
+              "text": "A plain docker compose up -d with the new Compose file can restart the speaker, so schedule it for a quiet window.",
+              "guide": "docs/how-to/upgrading.md#docker-compose-upgrade"
+            },
+            {
+              "when": "after",
+              "text": "Move rustbgpd to 0.90.4 when a BGP session restart is safe.",
+              "guide": "docs/how-to/upgrading.md#move-rustbgpd-to-0904"
+            },
             {
               "when": "after",
               "text": "Remove the example router neighbor from an existing speaker config and recreate the speaker.",

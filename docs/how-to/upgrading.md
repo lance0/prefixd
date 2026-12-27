@@ -82,6 +82,113 @@ active enforced rule is reported as unexported. Removing the block moves health,
 the dashboard, `prefixdctl status` and `prefixdctl doctor` to the no-router
 messages and removes the fake peer from metrics and alerts.
 
+## Move rustbgpd to 0.90.4
+
+Compose now ships rustbgpd 0.90.4. **The minimum stays 0.88.0**, and prefixd
+still accepts 0.90.0, 0.90.1, 0.90.2 and 0.90.3; the qualified releases are
+0.88.0 and 0.90.4.
+
+**Why move from 0.90.3:** 0.90.4 fixes a case where a client receiving its first
+table in pages and reading more slowly than routes changed could keep a
+withdrawn FlowSpec rule in effect. When its send queue was full at the time the
+rule changed, the rule waited until the last page of the table, which could last
+as long as other routes kept changing. In 0.90.3 this affected a client that
+negotiated FlowSpec next to IPv4 or IPv6 unicast and joined an existing update
+group while the RIB had no FlowSpec rule; clients with their own table (such as
+Add-Path clients) were not affected. 0.90.4 sends changed and withdrawn FlowSpec
+rules between pages, and pages the unicast first table or resynchronization
+alongside FlowSpec while the RIB has at most 1,024 FlowSpec rules (above 1,024
+rules, the table still goes out in one step).
+
+**Before you start**
+
+- **Check the speaker config with 0.90.4 before replacing the speaker.** Run
+  `rustbgpd --check --strict` from the 0.90.4 image or binary. 0.90.4 refuses
+  several invalid settings that older versions accepted:
+  - empty or whitespace-only names under `[peer_groups]` or
+    `[policy.neighbor_sets]`;
+  - `address = "0.0.0.0"` under `[[neighbors]]` (`0.0.0.0` selects local
+    injections; listener addresses are unaffected);
+  - a neighbor or dynamic range with `slow_peer_isolation = true` and an
+    effective `slow_peer_duration = 0`;
+  - `v4_aggregation_len` outside 8–32 or `v6_aggregation_len` outside 16–128 in
+    `[inbound_admission]` even when `enabled = false`, and
+    `slow_peer_threshold_pct` outside 1–100 on any peer group even if unused.
+  The shipped `configs/rustbgpd.toml` passes `--check --strict` unchanged. Read
+  the [0.90.4 release notes](https://github.com/lance0/rustbgpd/releases/tag/v0.90.4)
+  if the speaker carries additional settings.
+- Choose a quiet window. Recreating the speaker ends its BGP sessions and
+  withdraws every injected rule. While the controller stays running, active
+  mitigations come back automatically: with injection leases on (the shipped
+  default, `leased_flowspec: true` and `blackhole.lease_seconds`), prefixd
+  detects the restarted speaker's new incarnation and re-adds leased rules
+  within seconds; unleased rules return on the next reconciliation poll
+  (`timers.reconciliation_interval_seconds`, 30 seconds by default). Receiving
+  routers remain without the rules until their BGP sessions reconnect and
+  converge. Rules added by another tool do not come back; withdraw active
+  [scrubber diversions](#scrubber-diversion-and-downgrade) first.
+- Before a planned stop on 0.90.1 through 0.90.4 with Graceful Restart peers,
+  run `rbgp prepare-restart` (`dc exec -T rustbgpd rbgp --addr
+  unix:///run/rustbgpd/grpc.sock prepare-restart` with Compose). See
+  [Move rustbgpd to 0.90.3](#move-rustbgpd-to-0903) for Graceful Restart
+  behavior, FRR notes and moving from 0.88.0 or 0.90.0.
+
+**Compose**
+
+1. If `.env` sets `PREFIXD_RUSTBGPD_IMAGE`, remove that line so Compose uses
+   the pinned 0.90.4 image. `dc` and `ctl` are the helpers from
+   [Stage the images](#stage-the-images).
+
+   ```bash
+   dc config --images | grep rustbgpd:
+   ```
+
+   Expect `rustbgpd:0.90.4` with its digest.
+2. Pull the image and check the configuration before replacing the container:
+
+   ```bash
+   dc pull rustbgpd &&
+   dc run --rm --no-deps -T rustbgpd rustbgpd --check --strict /etc/rustbgpd/config.toml
+   ```
+
+   Expect `config OK`. Fix anything it reports before continuing. If an override
+   gives the speaker a fixed address and this stops with `Address already in
+   use`, check without a network using the `IMAGE` printed in step 1:
+
+   ```bash
+   docker run --rm --network none \
+     -v "$PWD/configs/rustbgpd.toml:/etc/rustbgpd/config.toml:ro" \
+     IMAGE rustbgpd --check --strict /etc/rustbgpd/config.toml
+   ```
+
+3. Replace only the speaker while the controller stays running:
+
+   ```bash
+   dc up -d --no-deps --no-build --wait rustbgpd &&
+   dc exec -T rustbgpd rbgp --addr unix:///run/rustbgpd/grpc.sock health
+   ```
+
+   Expect `Version: 0.90.4`.
+4. After one reconciliation interval, compare `ctl speaker list-routes` and the
+   rules on each receiving router with before. `list-routes` covers FlowSpec
+   only; check blackholes on the routers separately.
+
+**Bare metal:** run `rustbgpd --check --strict` from 0.90.4 as the daemon's
+user, install 0.90.4, restart `rustbgpd`, verify `Version: 0.90.4` from
+`rbgp health`, and after one reconciliation interval compare `prefixdctl speaker
+list-routes` and the rules on each router with before.
+
+**Going back to 0.90.3:** 0.90.3 stays accepted. Set `PREFIXD_RUSTBGPD_IMAGE` in
+`.env` to the digest below, repeat steps 2 to 4 of Compose above, and expect
+`Version: 0.90.3`. The 0.90.3 slow-client FlowSpec limit above applies again.
+
+```text
+ghcr.io/lance0/rustbgpd:0.90.3@sha256:afb60700cb4b387ea9207658570bc4879743f8376d6d88813420a138cc37147a
+```
+
+To go back to 0.90.0 or 0.88.0, follow the rollback steps under
+[Move rustbgpd to 0.90.3](#move-rustbgpd-to-0903).
+
 ## Dashboard CSV exports
 
 Every dashboard CSV export now quotes every cell and prefixes formula-like values
@@ -580,7 +687,9 @@ gives the exact rule.
 These steps are for an upgrade from 0.30.0. From 0.31.0 follow
 [v0.31.0 → 0.31.1](#v0310--0311); rustbgpd and PostgreSQL stay as they are. From
 0.31.1 follow [v0.31.1 → 0.32.0](#v0311--0320); it applies migrations 040 to
-046, replaces the dashboard and moves rustbgpd to 0.90.3.
+046, replaces the dashboard and moves rustbgpd to 0.90.3. From 0.32.0 follow
+[v0.32.0 → 0.33.0](#v0320--0330); there is no database migration, and it moves
+rustbgpd to 0.90.4.
 
 ### Every install
 
@@ -1664,7 +1773,9 @@ withdrawn rules or lose pending deletions.
 These steps are for an upgrade from 0.30.0. From 0.31.0 follow
 [v0.31.0 → 0.31.1](#v0310--0311); rustbgpd and PostgreSQL stay as they are. From
 0.31.1 follow [v0.31.1 → 0.32.0](#v0311--0320); it applies migrations 040 to
-046, replaces the dashboard and moves rustbgpd to 0.90.3.
+046, replaces the dashboard and moves rustbgpd to 0.90.3. From 0.32.0 follow
+[v0.32.0 → 0.33.0](#v0320--0330); there is no database migration, and it moves
+rustbgpd to 0.90.4.
 
 **From 0.30.0, replace the controller and dashboard separately.** A plain
 `docker compose up -d` also replaces PostgreSQL and the speaker because
@@ -4545,8 +4656,8 @@ rustbgpd 0.87.0 is older than the minimum 0.88.0; upgrade the speaker first
 ```
 
 Upgrade rustbgpd before prefixd, following the ordered speaker steps in
-[v0.29.1 → 0.30.0](#v0291--0300). Compose ships 0.90.3; see
-[Move rustbgpd to 0.90.3](#move-rustbgpd-to-0903). A rustbgpd restart drops its
+[v0.29.1 → 0.30.0](#v0291--0300). Compose ships 0.90.4; see
+[Move rustbgpd to 0.90.4](#move-rustbgpd-to-0904). A rustbgpd restart drops its
 injected rules; the running controller re-adds desired rules on its next reconciliation poll.
 Don't roll rustbgpd back below 0.88.0 under a newer prefixd: the next start
 refuses. GoBGP is unaffected.
@@ -5655,12 +5766,30 @@ prefixdctl migrations
 
 ### v0.32.0 → 0.33.0
 
-No database migration: 0.32.0 and 0.33.0 use schema 46. The shipped speaker
-configs now comment out the example neighbor; existing installs keep it until
-it is removed. Follow [Example router neighbor](#example-router-neighbor) before
-or after staging the new controller and dashboard. Recreating the speaker ends
-its BGP sessions and withdraws its rules; prefixd announces active mitigations
-again.
+No database migration: 0.32.0 and 0.33.0 use schema 46. Upgrade the controller
+and dashboard first; rustbgpd 0.90.3 stays accepted (the minimum remains
+0.88.0), so the speaker can keep running during the controller update.
+
+Two optional speaker updates follow in a quiet window. If both apply, remove the
+example neighbor before replacing the speaker container so BGP sessions drop
+only once:
+
+- **Example router neighbor:** the shipped speaker configs now comment out the
+  example neighbor; existing installs keep it until it is removed. Follow
+  [Example router neighbor](#example-router-neighbor).
+- **rustbgpd 0.90.4:** Compose now pins rustbgpd 0.90.4. Before replacing the
+  speaker, run `rustbgpd --check --strict` with 0.90.4 (it refuses blank
+  `[peer_groups]` or `[policy.neighbor_sets]` names, neighbor `0.0.0.0`, and
+  `slow_peer_isolation = true` with effective `slow_peer_duration = 0`). Follow
+  [Move rustbgpd to 0.90.4](#move-rustbgpd-to-0904).
+
+Recreating the speaker ends its BGP sessions and withdraws every injected rule.
+While prefixd stays running, active mitigations come back automatically: leased
+rules (the shipped default) re-add within seconds once prefixd detects the
+restarted speaker's new incarnation, and unleased rules return on the next
+reconciliation poll (`timers.reconciliation_interval_seconds`, 30 seconds by
+default). Rules added by another tool do not come back; withdraw active
+[scrubber diversions](#scrubber-diversion-and-downgrade) first.
 
 ### v0.31.1 → 0.32.0
 

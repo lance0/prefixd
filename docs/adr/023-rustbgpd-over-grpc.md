@@ -2,6 +2,11 @@
 
 ## Status
 
+**Amendment, 2026-12-26 (0.90.4).** Compose ships rustbgpd 0.90.4 and
+`proto/rustbgpd.proto` tracks v0.90.4; the minimum stays 0.88.0, and 0.88.0 and
+0.90.4 are qualified. See
+[the amendment](#amendment-ship-rustbgpd-0904-keep-the-0880-minimum).
+
 **Amendment, 2026-12-26.** Compose ships rustbgpd 0.90.3; the minimum stays
 0.88.0, and 0.88.0 and 0.90.3 are qualified. See
 [the amendment](#amendment-ship-rustbgpd-0903-keep-the-0880-minimum).
@@ -415,3 +420,21 @@ restart. `rustbgpd.proto` differs from 0.90.1 only in comments. Compose, the CI
 labs and the second CI speaker lane move from 0.90.1 to 0.90.3, so 0.88.0 and
 0.90.3 are the qualified releases. prefixd still accepts 0.90.0, 0.90.1 and
 0.90.2.
+
+## Amendment: ship rustbgpd 0.90.4, keep the 0.88.0 minimum
+
+**Status:** Accepted 2026-12-26. It replaces the shipped release named in the
+0.90.3 amendment above; the 0.88.0 minimum stands.
+
+rustbgpd 0.90.4 fixes a case where a slow-reading client receiving its first
+table in pages could keep a withdrawn FlowSpec rule while other routes kept
+changing. Compose, the CI labs and the second CI speaker lane move from 0.90.3
+to 0.90.4, so 0.88.0 and 0.90.4 are the qualified releases. prefixd still
+accepts 0.90.0, 0.90.1, 0.90.2 and 0.90.3.
+
+`proto/rustbgpd.proto` moves to the v0.90.4 release asset. Two unused fields
+were renamed without changing field numbers (`PeerGroupDefinition.has_md5_password`
+to `md5_password_set`, `BgpLsRouteEntry.descriptor` to `raw_descriptor`),
+`NeighborConfig.max_prefixes` gained proto3 presence on field 5, and four unused
+error messages were removed. prefixd uses only wire-compatible fields and RPCs
+that v0.88.0 serves.
