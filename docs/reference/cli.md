@@ -1135,6 +1135,9 @@ whole rule.
 
 ### Withdraw Mitigation
 
+To undo rules, stop automation or remove prefixd during an incident, see
+[The way back](../how-to/way-back.md).
+
 ```bash
 # Single mitigation; blackholes and FlowSpec rules alike, by ID
 prefixdctl mitigations withdraw <id> --reason "false positive"
@@ -1737,9 +1740,13 @@ prefixdctl -f json safelist add 10.0.0.1/32 --reason "router loopback"
 The authenticated API identity is recorded as `added_by`. `--operator` is
 optional, accepted for older scripts and ignored.
 
-The entry is saved before covered withdrawals run. Table output lists each
-withdrawn mitigation ID on stdout and notes that covered host FlowSpec rules are
-not withdrawn. If the response carries `withdrawal_error`, the command prints
+The entry is saved before covered withdrawals run. The request withdraws
+overlapping blackholes and non-host FlowSpec rules, and active scrubber
+diversions for covered addresses begin draining on the next 5-second scrubber
+pass and stay `withdrawing` until their
+[absence is confirmed](../how-to/scrubber-diversion.md#read-the-evidence-and-failure-state). Table
+output lists each withdrawn mitigation ID on stdout and notes that covered host
+FlowSpec rules are not withdrawn. If the response carries `withdrawal_error`, the command prints
 the warning on stderr, adds the host FlowSpec note there, and exits 9; stdout
 still lists any mitigation IDs that finished withdrawing. Inspect active
 mitigations before treating the address as clear. `-f json` prints the whole

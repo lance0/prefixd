@@ -486,18 +486,19 @@ async fn open_listener(
 
     let Some(tls) = tls else {
         let listener = TcpListener::bind(listen).await?;
-        tracing::info!(listen = %listen, tls = false, "HTTP server starting");
+        tracing::info!(listen = %listener.local_addr()?, tls = false, "HTTP server starting");
         return Ok((listener, None));
     };
     let acceptor = prefixd::api::HttpsAcceptor::new(tls, require_client_cert)?;
+    let addr: std::net::SocketAddr = listen.parse()?;
+    let listener = TcpListener::bind(addr).await?;
     tracing::info!(
-        listen = %listen,
+        listen = %listener.local_addr()?,
         tls = true,
         mtls = require_client_cert,
         "HTTPS server starting"
     );
-    let addr: std::net::SocketAddr = listen.parse()?;
-    Ok((TcpListener::bind(addr).await?, Some(acceptor)))
+    Ok((listener, Some(acceptor)))
 }
 
 async fn serve(

@@ -875,9 +875,36 @@ async fn readiness_reports_standby_before_draining_before_ready() {
     }
 }
 
-fn free_port() -> u16 {
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    probe.local_addr().unwrap().port()
+/// A port that is already in use makes the controller exit with the bind
+/// error, and the wait says so at once instead of timing out.
+#[tokio::test]
+async fn a_port_in_use_reports_the_bind_error_before_the_ready_wait() {
+    let ctx = TestContext::new().await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut settings = ctx.state.settings.clone();
+    let competitor = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = competitor.local_addr().unwrap();
+    settings.http.listen = address.to_string();
+    let mut controller =
+        common::controller::Controller::spawn(&mut daemon(directory.path(), &settings));
+    let status = controller
+        .wait_until(
+            tokio::time::Instant::now() + Duration::from_secs(20),
+            "the listener bind reported its error",
+        )
+        .await;
+    let text = controller.output();
+    assert!(!status.success(), "{text}");
+    assert!(
+        text.contains(&format!(
+            "Error: cannot open the HTTP listener on {address}"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("Address already in use (os error 98)"),
+        "{text}"
+    );
 }
 
 /// The real controller with `settings` and the shared inventory and playbooks.
@@ -915,43 +942,40 @@ async fn shutdown_signal_drains_readiness_while_the_fence_is_held() {
     let ctx = TestContext::new().await;
     let mut initial = start(&ctx, true, SLOW, SLOW).await;
     let owner = binding(&ctx).await.owner();
-    let port = free_port();
     let mut settings = ctx.state.settings.clone();
-    settings.http.listen = format!("127.0.0.1:{port}");
+    common::controller::ephemeral(&mut settings);
     settings.shutdown.drain_timeout_seconds = 5;
     settings.blackhole.enabled = true;
     settings.blackhole.next_hop_ipv4 = Some("192.0.2.66".parse().unwrap());
     settings.safelist.prefixes = vec![EXEMPT.into()];
     let directory = tempfile::tempdir().unwrap();
-    let mut child = daemon(directory.path(), &settings)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let url = format!("http://127.0.0.1:{port}/v1/ready");
+    let mut controller =
+        common::controller::Controller::spawn(&mut daemon(directory.path(), &settings));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let address = controller.address(deadline).await;
+    let url = format!("http://{address}/v1/ready");
     let readiness = async || {
         let response = reqwest::get(&url).await.ok()?;
         let code = response.status().as_u16();
         let body: serde_json::Value = response.json().await.ok()?;
         Some((code, body["status"].as_str()?.to_owned()))
     };
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while readiness().await != Some((503, "standby".into())) {
-        assert!(
-            Instant::now() < deadline,
-            "controller did not start in standby"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let wait = async |code, status: &str| {
+        while readiness().await != Some((code, status.into())) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    controller
+        .until(deadline, "standby", wait(503, "standby"))
+        .await;
     assert!(ctx.repo.list_safelist().await.unwrap().is_empty());
     initial.task.take().unwrap().abort();
-    while readiness().await != Some((200, "ready".into())) {
-        assert!(Instant::now() < deadline, "controller never became ready");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    controller
+        .until(deadline, "ready", wait(200, "ready"))
+        .await;
 
     assert!(ctx.repo.is_safelisted("203.0.113.10").await.unwrap());
-    let pid = child.id().unwrap().to_string();
+    let pid = controller.id().unwrap().to_string();
     assert!(
         std::process::Command::new("kill")
             .args(["-TERM", &pid])
@@ -959,13 +983,12 @@ async fn shutdown_signal_drains_readiness_while_the_fence_is_held() {
             .unwrap()
             .success()
     );
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while readiness().await != Some((503, "draining".into())) {
-        assert!(Instant::now() < deadline, "readiness did not drain");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    controller
+        .until(deadline, "draining", wait(503, "draining"))
+        .await;
     assert!(
-        child.try_wait().unwrap().is_none(),
+        controller.try_wait().unwrap().is_none(),
         "exited before draining"
     );
     assert!(
@@ -973,7 +996,7 @@ async fn shutdown_signal_drains_readiness_while_the_fence_is_held() {
         "the fence is held through the drain"
     );
 
-    let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
+    let status = tokio::time::timeout(Duration::from_secs(20), controller.wait())
         .await
         .unwrap()
         .unwrap();
@@ -1173,10 +1196,9 @@ async fn a_start_records_ready_before_it_answers_or_works() {
         expected.sort_unstable();
 
         let directory = tempfile::tempdir().unwrap();
-        let address = format!("127.0.0.1:{}", free_port());
         let mut settings = ctx.state.settings.clone();
         settings.mode = mode;
-        settings.http.listen = address.clone();
+        common::controller::ephemeral(&mut settings);
         settings.http.auth.mode = auth;
         settings.safelist.prefixes = vec![EXEMPT.into()];
         let (scheme, client) = if auth == AuthMode::Mtls {
@@ -1189,11 +1211,17 @@ async fn a_start_records_ready_before_it_answers_or_works() {
 
         let before = contents(&ctx).await;
         let blocker = block_ready_record(&ctx).await;
-        let mut child = daemon(directory.path(), &settings)
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        fence_session_is_blocked(&ctx).await;
+        let mut controller =
+            common::controller::Controller::spawn(&mut daemon(directory.path(), &settings));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let address = controller.address(deadline).await;
+        controller
+            .until(
+                deadline,
+                "blocked ready record",
+                fence_session_is_blocked(&ctx),
+            )
+            .await;
         let mut request = tokio::spawn(client.get(format!("{scheme}://{address}/v1/ready")).send());
         drop(tokio::net::TcpStream::connect(&address).await.unwrap());
         assert!(
@@ -1213,7 +1241,15 @@ async fn a_start_records_ready_before_it_answers_or_works() {
         }
 
         blocker.rollback().await.unwrap();
-        let answer = request.await.unwrap().expect("the waiting request");
+        let answer = controller
+            .until(
+                tokio::time::Instant::now() + Duration::from_secs(20),
+                "waiting request",
+                request,
+            )
+            .await
+            .unwrap()
+            .expect("the waiting request");
         assert_eq!(answer.status(), StatusCode::OK, "{auth:?}");
         let owner = binding(&ctx).await.owner();
         assert_eq!(ready_record(&ctx, &owner).await, this_version());
@@ -1223,10 +1259,14 @@ async fn a_start_records_ready_before_it_answers_or_works() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(20), worked)
-            .await
-            .expect("background work started");
-        child.kill().await.unwrap();
+        controller
+            .until(
+                tokio::time::Instant::now() + Duration::from_secs(20),
+                "background work",
+                worked,
+            )
+            .await;
+        controller.stop().await;
     }
 }
 
@@ -1257,16 +1297,18 @@ async fn a_start_that_never_became_ready_leaves_no_record() {
         old_record(&ctx, &owner).await;
         let records = contents(&ctx).await["public.controller_ready"].clone();
         let directory = tempfile::tempdir().unwrap();
-        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = taken.local_addr().unwrap();
         let mut settings = ctx.state.settings.clone();
-        settings.http.listen = address.to_string();
+        let _taken = if fault == Fault::BusyPort {
+            let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            settings.http.listen = taken.local_addr().unwrap().to_string();
+            Some(taken)
+        } else {
+            common::controller::ephemeral(&mut settings);
+            None
+        };
         settings.safelist.prefixes = vec![EXEMPT.into()];
         let (tls, _) = mutual_tls(directory.path());
         let certificate = tls.cert_path.clone();
-        if fault != Fault::BusyPort {
-            drop(taken);
-        }
         if fault == Fault::BadCertificate {
             settings.http.auth.mode = AuthMode::Mtls;
             settings.http.tls = Some(tls);
@@ -1294,24 +1336,28 @@ async fn a_start_that_never_became_ready_leaves_no_record() {
                 .await
                 .unwrap();
         }
-        let child = daemon(directory.path(), &settings)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut controller =
+            common::controller::Controller::spawn(&mut daemon(directory.path(), &settings));
         if fault == Fault::BadCertificate {
-            fence_session_is_blocked(&ctx).await;
+            controller
+                .until(
+                    tokio::time::Instant::now() + Duration::from_secs(20),
+                    "blocked safelist import",
+                    fence_session_is_blocked(&ctx),
+                )
+                .await;
             std::fs::write(certificate, "not a certificate").unwrap();
         }
         blocker.rollback().await.unwrap();
 
-        let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
-            .await
-            .unwrap_or_else(|_| panic!("{fault:?}: the controller kept running"))
-            .unwrap();
-        let text = String::from_utf8_lossy(&output.stdout).into_owned()
-            + &String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success(), "{fault:?}: {text}");
+        let status = controller
+            .wait_until(
+                tokio::time::Instant::now() + Duration::from_secs(20),
+                &format!("{fault:?} to end the start"),
+            )
+            .await;
+        let text = controller.output();
+        assert!(!status.success(), "{fault:?}: {text}");
         assert!(text.contains(error), "{fault:?}: {text}");
         assert!(!text.contains("seed-password"), "{fault:?}: {text}");
         let after = contents(&ctx).await["public.controller_ready"].clone();
