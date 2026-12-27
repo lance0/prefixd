@@ -397,7 +397,9 @@ withdrawn, not announced. The first pass logs each re-announced FlowSpec rule:
   rule. That is expected after a speaker restart.
 
 To replace only the controller and keep the speaker's sessions and rules, see
-[controller restart](../how-to/upgrading.md#controller-restart).
+[controller restart](../how-to/upgrading.md#controller-restart). To undo rules,
+pause automation or remove prefixd completely, see
+[The way back](../how-to/way-back.md).
 
 ## Verify and troubleshoot
 
