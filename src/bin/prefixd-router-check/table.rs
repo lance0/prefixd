@@ -6,11 +6,11 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use ipnet::IpNet;
 use prefixd::domain::router_report::{
-    JunosVersion, ReadError, ReportRow, RowMatch, RowState, UnclearReason,
+    JunosVersion, RATES, ReadError, ReportRow, RowMatch, RowState, UnclearReason,
 };
 use roxmltree::Node;
 
-use super::netconf::{ANY_JUNOS, BASE, Reply, reply_in};
+use super::netconf::{ANY_JUNOS, BASE, OPEN_KEY, Reply, reply_in};
 use super::observation::{
     FILTERS, Peer, Programming, TABLES, Tag, child, from_peer, kernel_line, named, number, one,
     peer, programming, require, terms, text,
@@ -43,6 +43,7 @@ impl Failed {
             error: match (fault.code, fault.element) {
                 (_, "route-table-error") => ReadError::TableMissing,
                 ("incomplete_read", _) => ReadError::Connect,
+                (OPEN_KEY, _) => ReadError::Key,
                 ("size_limit" | "xml_limit", _) => ReadError::Size,
                 ("session_down", _) => ReadError::SessionDown,
                 ("not_covered", _) => ReadError::NotCovered,
@@ -308,17 +309,6 @@ fn entry(name: &str, family: usize) -> Check<(IpNet, Option<RowMatch>)> {
     Ok((net, matches))
 }
 
-/// Rates whose programming text and filter limit were captured.
-fn programmed(rate: u64) -> Option<(&'static str, Option<&'static str>)> {
-    Some(match rate {
-        0 => ("discard", None),
-        125_000 => ("rate-limit 1000kbps", Some("1M")),
-        625_000 => ("rate-limit 5000kbps", Some("5M")),
-        1_250_000 => ("rate-limit 10000kbps", Some("10M")),
-        _ => return None,
-    })
-}
-
 fn judge(
     rt: Tag<'_>,
     name: &str,
@@ -335,7 +325,8 @@ fn judge(
     }
     let read = only_rate(path).ok_or(UnclearReason::Action)?;
     *rate = Some(read);
-    let (action, limit) = programmed(read).ok_or(UnclearReason::Action)?;
+    let known = RATES.iter().find(|known| known.0 == read);
+    let &(_, action, limit) = known.ok_or(UnclearReason::Action)?;
     let line = kernel_line(rt).map_err(|_| UnclearReason::Route)?;
     // Junos Evolved leaves out the counter.
     let line = line.map(|l| l.strip_suffix(",count").unwrap_or(l));

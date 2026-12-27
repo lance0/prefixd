@@ -385,8 +385,10 @@ set system login user observer class rp-observe
 **This account can read every firewall filter**, including unrelated ones.
 Skip the check if you cannot grant that access. Verify the effective rights
 before use. The reader checks the reported permissions and command grants.
-It never tries a write. Install the public key on the router and protect
-the dedicated private key so only the reader can open it. Pin the verified
+It never tries a write. Create a dedicated key with
+`ssh-keygen -t ed25519 -N '' -f observer` and install `observer.pub` on the router.
+The private key must belong to the user that runs the check and have mode 0600, as
+`ssh-keygen` creates it. A key that others can open is refused. Pin the verified
 router host key under `[192.0.2.1]:830` in a dedicated known-hosts file.
 Use absolute paths without spaces or SSH substitutions. No agent or password
 prompt is available.

@@ -354,11 +354,11 @@ async fn check(args: Args) -> Check<ExitCode> {
             emit,
         );
     }
-    let mut connection = timeout(CONNECT, netconf::Session::connect(&cfg))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .ok_or("NETCONF connection failed")?;
+    let mut connection = match timeout(CONNECT, netconf::Session::connect(&cfg)).await {
+        Ok(Ok(connection)) => connection,
+        Ok(Err(fault)) if fault.code == netconf::OPEN_KEY => return Err(fault),
+        _ => return Err("NETCONF connection failed".into()),
+    };
     let started = Timestamp::now();
     if let Some(list) = &live {
         list.check_time(started)?;

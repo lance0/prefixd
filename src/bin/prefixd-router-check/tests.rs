@@ -9,6 +9,39 @@ pub fn fixture(name: &str) -> Reply {
     Reply { bytes, id: 1 }
 }
 
+/// The check stops at the key: the address in the settings is never tried.
+#[tokio::test]
+async fn one_check_refuses_a_key_that_others_can_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, content: String| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, content).unwrap();
+        path
+    };
+    let key = write("key", String::new());
+    let config = serde_json::json!({
+        "router": "192.0.2.1", "peer": "198.51.100.10", "local": "198.51.100.9",
+        "user": "observer", "key": key, "known_hosts": "/pins",
+        "profile": "vjunos-router-25.4R1.12",
+    });
+    let rules = r#"[{"dst_prefix":"203.0.113.31/32","protocol":17,"dst_ports":[9001],"action_type":"discard"}]"#;
+    let config = write("router.json", config.to_string());
+    let rules = write("rules.json", rules.into());
+    for mode in [0o644, 0o640] {
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+        let args = Args {
+            config: Some(config.clone()),
+            rules: Some(rules.clone()),
+            json: false,
+            watch: false,
+            config_dir: None,
+            out_dir: None,
+        };
+        assert_eq!(check(args).await.unwrap_err().code, netconf::OPEN_KEY);
+    }
+}
+
 pub fn config() -> Config {
     serde_json::from_str(r#"{"router":"192.0.2.1","peer":"198.51.100.10","local":"198.51.100.9","user":"observer","key":"/key","known_hosts":"/pins","profile":"vjunos-router-25.4R1.12"}"#).unwrap()
 }

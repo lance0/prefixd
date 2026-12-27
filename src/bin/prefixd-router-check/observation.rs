@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
+use prefixd::domain::router_report::RATES;
 use roxmltree::Node;
 
 use super::netconf::{BASE, JUNOS, Reply, Session, reply, reply_in};
@@ -199,7 +200,8 @@ pub(super) enum Programming {
 struct Route {
     state: Programming,
     term: String,
-    police_mbps: Option<u8>,
+    /// The limit as the filter names it; `None` discards.
+    limit: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -279,18 +281,15 @@ fn route(rt: Tag<'_>, peer: IpAddr, peer_id: Ipv4Addr) -> Check<Route> {
     }
     let communities = child(path, "communities")?;
     require(communities.children().filter(Node::is_element).count() == 1)?;
-    // These are the captured shipped rates, not a general Junos rounding rule.
-    let (police_mbps, action) = match text(communities, "extended-community")? {
-        "traffic-rate:0:0" => (None, "discard,count"),
-        "traffic-rate:0:125000" => (Some(1), "rate-limit 1000kbps,count"),
-        "traffic-rate:0:625000" => (Some(5), "rate-limit 5000kbps,count"),
-        "traffic-rate:0:1250000" => (Some(10), "rate-limit 10000kbps,count"),
-        _ => return Err(BAD.into()),
-    };
+    let community = text(communities, "extended-community")?;
+    let known = RATES
+        .iter()
+        .find(|known| community == format!("traffic-rate:0:{}", known.0));
+    let &(_, action, limit) = known.ok_or(BAD)?;
     Ok(Route {
-        state: programming(rt, path, kernel_line(rt)?, action)?,
+        state: programming(rt, path, kernel_line(rt)?, &format!("{action},count"))?,
         term: text(rt, "rt-prefix-length")?.into(),
-        police_mbps,
+        limit,
     })
 }
 
@@ -392,7 +391,7 @@ fn routes(
 #[derive(Debug, Default, PartialEq)]
 struct Filter {
     counters: BTreeSet<Selector>,
-    policers: BTreeMap<Selector, u8>,
+    policers: BTreeMap<Selector, Option<&'static str>>,
 }
 type Entries = Option<Filter>;
 fn filter(wire: &Reply, family: usize, targeted: bool) -> Check<Entries> {
@@ -419,16 +418,12 @@ fn filter(wire: &Reply, family: usize, targeted: bool) -> Check<Entries> {
                 } else {
                     require(c.has_tag_name("policer"))?;
                     let (rate, name) = text(c, "policer-name")?.split_once('_').ok_or(BAD)?;
-                    let mbps = match rate {
-                        "1M" => 1,
-                        "5M" => 5,
-                        "10M" => 10,
-                        _ => return Err(BAD.into()),
-                    };
+                    let known = RATES.iter().find(|known| known.2 == Some(rate));
+                    let &(.., limit) = known.ok_or(BAD)?;
                     require(
                         entries
                             .policers
-                            .insert(selector(name, family)?, mbps)
+                            .insert(selector(name, family)?, limit)
                             .is_none(),
                     )?;
                 }
@@ -483,13 +478,13 @@ pub(super) fn sample(data: &[Reply], guard: &Epoch, cfg: &Config) -> Snapshot {
         }
         for (key, route) in &paths {
             let present = entries.as_ref().is_some_and(|f| f.counters.contains(key));
-            let policer = entries.as_ref().and_then(|f| f.policers.get(key)).copied();
+            let policer = entries.as_ref().and_then(|f| *f.policers.get(key)?);
             // The shipped ICMP playbook only qualified protocol-only discard.
             if matches!(key.protocol, Some(1 | 58)) {
-                require(route.police_mbps.is_none() && policer.is_none())?;
+                require(route.limit.is_none() && policer.is_none())?;
             }
             match route.state {
-                Programming::Settled => require(present && policer == route.police_mbps)?,
+                Programming::Settled => require(present && policer == route.limit)?,
                 Programming::Refused => require(!present)?,
                 // The filter can still hold the old action at this same key.
                 Programming::QueuedAdd | Programming::QueuedChange => (),
@@ -522,7 +517,7 @@ impl Snapshot {
         }
         match f.paths.get(&key) {
             None => (State::Missing, "absent_from_rib"),
-            Some(r) if r.police_mbps.is_some() => (State::Unknown, "different_action"),
+            Some(r) if r.limit.is_some() => (State::Unknown, "different_action"),
             Some(r) => match r.state {
                 Programming::Settled => (State::Installed, "dfwd_and_filter"),
                 Programming::QueuedAdd | Programming::QueuedChange => (State::Pending, "queued"),
@@ -544,7 +539,7 @@ impl Snapshot {
                 .flatten()
                 .any(|request| key.covers(*request))
             {
-                counts[usize::from(route.police_mbps.is_some())] += 1;
+                counts[usize::from(route.limit.is_some())] += 1;
             }
         }
         Ok(counts)

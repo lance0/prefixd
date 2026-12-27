@@ -1,4 +1,4 @@
-use std::process::Stdio;
+use std::{fs::Metadata, os::unix::fs::PermissionsExt, process::Stdio};
 
 use prefixd::domain::router_report::JunosVersion;
 use roxmltree::{Document, Node, ParsingOptions};
@@ -18,6 +18,7 @@ const CAP: &str = "urn:ietf:params:netconf:base:1.0";
 pub const SSH: &str = "/usr/bin/ssh";
 const IO: &str = "incomplete_read";
 const INVALID: &str = "invalid_reply";
+pub const OPEN_KEY: &str = "The private key must be a regular file that only its owner can open";
 
 pub struct Session {
     child: Child,
@@ -35,6 +36,12 @@ impl Session {
     // The caller owns the process before the first wait, so it can end ssh and
     // collect its exit whatever happens next. Tests pass a stand-in for ssh.
     pub fn start(ssh: &str, cfg: &Config) -> Check<Self> {
+        // OpenSSH refuses an open key file only if the file belongs to the user that
+        // runs it, so this also covers a mounted file of another user.
+        let private = |m: Metadata| m.is_file() && m.permissions().mode() & 0o077 == 0;
+        if !std::fs::metadata(&cfg.key).is_ok_and(private) {
+            return Err(OPEN_KEY.into());
+        }
         let mut child = Command::new(ssh)
             .env_clear()
             .args([
