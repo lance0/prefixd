@@ -54,6 +54,17 @@ function heldLine(mitigation: Mitigation, context: RuleStateContext): ProofLine 
   }
 }
 
+/** Whether the list of exports is from now. The lines of the routers rest on it too. `earlier`: from before this controller last lost ownership, a peer session changed or the speaker stopped answering, or from a page that no longer refreshes. */
+function exportRead(mitigation: Mitigation, context: RuleStateContext): "now" | "earlier" | "failed" {
+  const evidence = mitigation.export_evidence
+
+  if (evidence?.historical || rowsAreStale(context.freshness)) return "earlier"
+
+  if (evidence?.status === "error") return "failed"
+
+  return exportIsEarlier(mitigation, context) ? "earlier" : "now"
+}
+
 function exportedLine(mitigation: Mitigation, context: RuleStateContext, peerName: (address: string) => string): ProofLine {
   const label = "Exported to peers"
   const evidence = mitigation.export_evidence
@@ -65,8 +76,7 @@ function exportedLine(mitigation: Mitigation, context: RuleStateContext, peerNam
   if (!evidence) return { label, value: "Not known", tone: "unknown" }
   const at = evidence.observed_at
 
-  // From before this controller last lost ownership, a peer session changed or the speaker stopped answering, or from a page that no longer refreshes.
-  if (at && (evidence.historical || (evidence.status !== "error" && exportIsEarlier(mitigation, context)) || rowsAreStale(context.freshness))) return { label, value: "Read earlier; unknown now", tone: "unknown", at }
+  if (at && exportRead(mitigation, context) === "earlier") return { label, value: "Read earlier; unknown now", tone: "unknown", at }
 
   switch (evidence.status) {
     case "error":
@@ -125,13 +135,13 @@ function routerLines(mitigation: Mitigation, context: RuleStateContext, peerName
 
   if (!evidence) return nothing("Not known")
 
+  if (evidence.length > 0 ? exportRead(mitigation, context) !== "now" : rowsAreStale(context.freshness)) return nothing("Read earlier; unknown now")
+
   if (mitigation.withdrawal_pending) return nothing("Not checked. This rule is being removed.")
 
   if (evidence.length === 0) return nothing("Not checked. No current export to a router is known.")
 
   if (evidence.every(({ reason }) => reason === "no_report")) return nothing("Not checked. There is no router report for this rule.")
-
-  if (rowsAreStale(context.freshness)) return nothing("Read earlier; unknown now")
 
   return evidence.map((one) => ({ label, ...routerLine(mitigation, one, peerName) }))
 }

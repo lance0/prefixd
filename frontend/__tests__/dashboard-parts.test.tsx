@@ -247,9 +247,31 @@ describe("proof", () => {
     const pending = { requested_at: at(-9) } as Mitigation["withdrawal_pending"]
     expect(routers([{}], { withdrawal_pending: pending })).toEqual(["Not checked. This rule is being removed."])
     expect(routers([])).toEqual(["Not checked. No current export to a router is known."])
-    expect(routers([{}], {}, context([inSpeaker], "stale"))).toEqual(["Read earlier; unknown now"])
     expect(routers([{}], { status: "withdrawn" })).toEqual(["Not checked. This rule is not active."])
     expect(routers([{}], { origin_mode: "dry-run" })).toEqual(["Nothing was sent; this is a dry run"])
+  })
+
+  it("is as old as the exports that it rests on", () => {
+    const earlier = ["Read earlier; unknown now"]
+    const unreported: Partial<RouterEvidence> = { state: "not_checked", reason: "no_report", router: null }
+    const pending = { requested_at: at(-9) } as Mitigation["withdrawal_pending"]
+    const base = context()
+    const stale = context([inSpeaker], "stale")
+    const silent = { ...base, speakerEvidence: { ...base.speakerEvidence, speaker: { state: "error" as const }, lastReadAt: at(-40) }, health: { ...healthWith({ historical: false }), gobgp: { status: "error" } } as HealthResponse }
+    const restarted = { ...base, health: healthWith({ historical: true }) }
+
+    for (const given of [silent, restarted, stale]) {
+      expect(values({ ...rule, export_evidence: exported, router_evidence: [seen] }, given)).toMatchObject({ "Exported to peers": earlier[0], "Reported by routers": earlier[0] })
+      expect(routers([unreported], { export_evidence: exported }, given)).toEqual(earlier)
+    }
+
+    expect(routers([{}], { export_evidence: { ...exported, historical: true } })).toEqual(earlier)
+    expect(routers([{}], { export_evidence: { ...exported, status: "error" } })).toEqual(earlier)
+    expect(routers([], {}, stale)).toEqual(earlier)
+    expect(routers([], { withdrawal_pending: pending }, stale)).toEqual(earlier)
+    // Nothing was read before, so nothing is from earlier.
+    expect(routers([], {}, silent)).toEqual(["Not checked. No current export to a router is known."])
+    expect(routers([{}], { export_evidence: exported }, { ...base, health: healthWith({ historical: false }) })).toEqual(["edge-1 reports a matching ruleDoes not prove that traffic is dropped."])
   })
 })
 
