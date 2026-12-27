@@ -371,13 +371,16 @@ async fn send_mutation(
             format!("automation {action} outcome unknown{context}. {STATUS_CHECK_HINT}"),
         )
     };
-    let response = client.post_response(path, body).await.map_err(|err| {
-        if err.category == ExitCategory::Connection {
-            unknown_error(err.category, format!(": {err}"))
-        } else {
-            err
-        }
-    })?;
+    let response = client
+        .post_change_response(path, body)
+        .await
+        .map_err(|err| {
+            if err.category == ExitCategory::Connection {
+                unknown_error(err.category, format!(": {err}"))
+            } else {
+                err
+            }
+        })?;
     let status = response.status();
     if !status.is_success() {
         let error_body = response.json::<Value>().await.unwrap_or_default();

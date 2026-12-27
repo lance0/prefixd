@@ -1756,6 +1756,23 @@ fn cause(error: &dyn std::error::Error) -> String {
         .to_string()
 }
 
+/// Default deadline for requests that only read, covering connect, headers and
+/// body. The controller's bounded reads allow at most 5 s (health detail,
+/// doctor, event and manual previews, audit list, automation review/read,
+/// observations, and the 3 s credential lookup); 15 s leaves margin. Paged
+/// listings keep their own 120 s per-page deadline (`PAGE_TIMEOUT`).
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Deadline for requests that change state, applied once in
+/// [`Client::change_request`]. The longest bounded server change is a 20-ID
+/// bulk withdrawal: each ID has a 5 s database budget (`db::budget::TOTAL`) and
+/// one 3 s guarded speaker call (`bgp::GUARDED_RPC_DEADLINE`), 20 * 8 s = 160 s.
+/// An automation pause spends 5 s on its database change, waits up to 10 s for
+/// the lifecycle mutex (`LOCAL_DRAIN_TIMEOUT`) and 5 s on its read. A detector
+/// unban is bounded by 13 s (`UNBAN_REQUEST_TIMEOUT`) plus 0.9 s end grace.
+/// 180 s covers them.
+const CHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
 struct Client {
     base_url: String,
     token: Option<String>,
@@ -1771,18 +1788,20 @@ impl Client {
     /// does not need one, so fall back to a client that trusts none. It still
     /// checks certificates, so every HTTPS request fails.
     fn new(base_url: String, token: Option<String>) -> Result<Self, String> {
-        Self::with_builder(base_url, token, reqwest::Client::builder)
+        Self::with_builder(base_url, token, READ_TIMEOUT, reqwest::Client::builder)
     }
 
     fn with_builder(
         base_url: String,
         token: Option<String>,
+        timeout: std::time::Duration,
         builder: impl Fn() -> reqwest::ClientBuilder,
     ) -> Result<Self, String> {
-        let (http, no_https) = match builder().build() {
+        let build = || builder().timeout(timeout);
+        let (http, no_https) = match build().build() {
             Ok(http) => (http, None),
             Err(error) => {
-                let http = builder()
+                let http = build()
                     .tls_certs_only([])
                     .build()
                     .map_err(|e| format!("cannot build the HTTP client: {}", cause(&e)))?;
@@ -1882,8 +1901,37 @@ impl Client {
         response_json(resp).await
     }
 
-    async fn delete_response(&self, path: &str) -> Result<reqwest::Response, CliError> {
-        self.request(reqwest::Method::DELETE, path)
+    /// Every state-changing request gets the longer deadline here.
+    fn change_request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        self.request(method, path).timeout(CHANGE_TIMEOUT)
+    }
+
+    async fn post_change_response(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<reqwest::Response, CliError> {
+        self.change_request(reqwest::Method::POST, path)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| self.request_failed(e))
+    }
+
+    async fn post_change<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T, CliError> {
+        let resp = self.post_change_response(path, body).await?;
+        if !resp.status().is_success() {
+            return Err(response_error(resp, self.credential()).await);
+        }
+        response_json(resp).await
+    }
+
+    async fn delete_change_response(&self, path: &str) -> Result<reqwest::Response, CliError> {
+        self.change_request(reqwest::Method::DELETE, path)
             .send()
             .await
             .map_err(|e| self.request_failed(e))
@@ -1968,10 +2016,26 @@ fn diagnostic(text: &str) -> std::io::Result<()> {
     stderr.flush()
 }
 
+/// Return text with configured credentials redacted.
+fn redact_secrets(text: &str) -> String {
+    redact(text, SECRETS.get().map_or(&[], Vec::as_slice))
+}
+
 /// Print a line to stdout with configured credentials redacted.
 fn println_redacted(text: &str) {
-    let text = redact(text, SECRETS.get().map_or(&[], Vec::as_slice));
-    println!("{text}");
+    println!("{}", redact_secrets(text));
+}
+
+/// A state-changing request whose transport failed may have reached the
+/// controller. Name the command that shows the current state.
+fn change_outcome_unknown(error: CliError, action: &str, check: &str) -> CliError {
+    if error.category != ExitCategory::Connection {
+        return error;
+    }
+    CliError::new(
+        error.category,
+        format!("{action} outcome unknown: {error}. {check}"),
+    )
 }
 
 /// Ask a yes/no confirmation on stderr and read one line from `reader`.
@@ -2115,7 +2179,7 @@ async fn main() -> ExitCode {
     );
     let client = |api| {
         let mut client = if verifying {
-            Client::with_builder(api, token, || {
+            Client::with_builder(api, token, READ_TIMEOUT, || {
                 reqwest::Client::builder()
                     .no_proxy()
                     .redirect(reqwest::redirect::Policy::none())
@@ -2251,11 +2315,18 @@ async fn cmd_scrubbers(client: &Client, command: ScrubberCommands) -> Result<(),
                 return Err("invalid profile identifier".into());
             }
             client
-                .post(
+                .post_change(
                     &format!("/v1/scrubbers/{profile}/arm"),
                     &serde_json::json!({"revision":revision}),
                 )
-                .await?
+                .await
+                .map_err(|error| {
+                    change_outcome_unknown(
+                        error,
+                        "scrubber arm",
+                        "Check `prefixdctl scrubbers list` and audit before retrying.",
+                    )
+                })?
         }
     };
     println!(
@@ -2351,6 +2422,9 @@ fn require_vpn_diversion_preview<'a>(
     Ok(confirmation)
 }
 
+const DIVERSION_CREATE_CHECK: &str =
+    "Check `prefixdctl diversions list` and audit before retrying.";
+
 async fn submit_diversion(
     client: &Client,
     mut body: serde_json::Value,
@@ -2366,7 +2440,12 @@ async fn submit_diversion(
                     return Err("diversion confirmation changed; preview and confirm the complete VPN rule again".into());
                 }
                 body["diversion"]["confirmation"] = confirmation.into();
-                client.post("/v1/vpn/diversions", &body).await
+                client
+                    .post_change("/v1/vpn/diversions", &body)
+                    .await
+                    .map_err(|error| {
+                        change_outcome_unknown(error, "diversion create", DIVERSION_CREATE_CHECK)
+                    })
             }
         };
     }
@@ -2374,7 +2453,12 @@ async fn submit_diversion(
         None => client.post("/v1/diversions/preview", &body).await,
         Some(confirmation) => {
             body["confirmation"] = confirmation.into();
-            client.post("/v1/diversions", &body).await
+            client
+                .post_change("/v1/diversions", &body)
+                .await
+                .map_err(|error| {
+                    change_outcome_unknown(error, "diversion create", DIVERSION_CREATE_CHECK)
+                })
         }
     }
 }
@@ -2408,7 +2492,7 @@ async fn cmd_withdraw_diversion(
 ) -> Result<serde_json::Value, CliError> {
     let path = format!("/v1/diversions/{id}/withdraw");
     let resp = client
-        .post_response(&path, &serde_json::json!({ "reason": reason }))
+        .post_change_response(&path, &serde_json::json!({ "reason": reason }))
         .await
         .map_err(|error| unreadable_withdrawal_answer(DIVERSION_WITHDRAWAL, None, error))?;
     let status = resp.status();
@@ -2965,7 +3049,13 @@ async fn cmd_manual_mitigation(
         if let Some(warning) = manual_preview_warning(&preview) {
             let _ = diagnostic(&format!("warning: {warning}"));
         }
-        client.post(path, &body).await?
+        client.post_change(path, &body).await.map_err(|error| {
+            change_outcome_unknown(
+                error,
+                "mitigation create",
+                "Check `prefixdctl mitigations list --status active` and audit before retrying.",
+            )
+        })?
     } else if preview["outcome"] == "admissible" {
         preview
     } else {
@@ -3076,12 +3166,18 @@ async fn cmd_change_upstreams(
         body["ttl_seconds"] = serde_json::json!(ttl_seconds);
     }
     let path = format!("/v1/mitigations/{id}/upstreams");
-    let resp = client.post_response(&path, &body).await?;
+    let check = format!("Check `prefixdctl mitigations get {id}` and audit before retrying.");
+    let resp = client
+        .post_change_response(&path, &body)
+        .await
+        .map_err(|error| change_outcome_unknown(error, "upstream change", &check))?;
     let status = resp.status();
     if !status.is_success() {
         return Err(response_error(resp, client.credential()).await);
     }
-    let value: serde_json::Value = response_json(resp).await?;
+    let value: serde_json::Value = response_json(resp)
+        .await
+        .map_err(|error| change_outcome_unknown(error, "upstream change", &check))?;
     if status == StatusCode::ACCEPTED || value["announcement_outcome"] == "unconfirmed" {
         let warning = if value["status"] == "withdrawn" {
             "warning: change saved, but the blackhole was withdrawn; prefixd will not add it again"
@@ -3172,7 +3268,12 @@ async fn cmd_mitigations(
         } => {
             let path = format!("/v1/mitigations/{id}/extend");
             let body = serde_json::json!({ "ttl_seconds": ttl_seconds, "reason": reason });
-            let response: ExtendMitigationResponse = client.post(&path, &body).await?;
+            let check =
+                format!("Check `prefixdctl mitigations get {id}` and audit before retrying.");
+            let response: ExtendMitigationResponse = client
+                .post_change(&path, &body)
+                .await
+                .map_err(|error| change_outcome_unknown(error, "mitigation extend", &check))?;
             match format {
                 OutputFormat::Json => {
                     println!("{}", serde_json::to_string_pretty(&response).unwrap());
@@ -3435,7 +3536,7 @@ async fn cmd_withdraw_mitigation(
     let path = format!("/v1/mitigations/{id}/withdraw");
     let body = serde_json::json!({ "reason": reason });
     let resp = client
-        .post_response(&path, &body)
+        .post_change_response(&path, &body)
         .await
         .map_err(|error| unreadable_withdrawal_answer(MITIGATION_WITHDRAWAL, None, error))?;
     let status = resp.status();
@@ -3544,7 +3645,10 @@ async fn cmd_safelist(
             if let Some(digest) = &confirm_protection_loss {
                 body["confirm_protection_loss"] = serde_json::json!(digest);
             }
-            let resp = client.post_response("/v1/safelist", &body).await?;
+            let resp = client
+                .post_change_response("/v1/safelist", &body)
+                .await
+                .map_err(safelist_connection_unknown)?;
             if !resp.status().is_success() {
                 return Err(safelist_add_http_error(resp, client, format, |digest| {
                     safelist_add_retry_command(client, format, &prefix, reason.as_deref(), digest)
@@ -3597,7 +3701,10 @@ async fn cmd_safelist(
 
         SafelistCommands::Remove { prefix } => {
             let path = format!("/v1/safelist/{}", urlencoding::encode(&prefix));
-            let resp = client.delete_response(&path).await?;
+            let resp = client
+                .delete_change_response(&path)
+                .await
+                .map_err(safelist_connection_unknown)?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
@@ -4000,6 +4107,19 @@ fn safelist_unknown_outcome(
     ))
 }
 
+/// A safelist change whose transport failed may have reached the controller.
+fn safelist_connection_unknown(error: CliError) -> CliError {
+    if error.category != ExitCategory::Connection {
+        return error;
+    }
+    CliError::new(
+        error.category,
+        format!(
+            "safelist change outcome unknown: {error}. Check the entries and covered rules first with `prefixdctl safelist list` and `prefixdctl mitigations list --status active --all`, then retry."
+        ),
+    )
+}
+
 /// Admin safelist add error mapping: preserve the protection-loss refusal and
 /// give lost commitment its own recovery commands.
 async fn safelist_add_http_error(
@@ -4050,7 +4170,11 @@ async fn cmd_reload(
         Some(digest) => serde_json::json!({ "confirm_protection_loss": digest }),
         None => serde_json::json!({}),
     };
-    let resp = client.post_response("/v1/config/reload", &body).await?;
+    const RELOAD_CHECK: &str = "Check `prefixdctl audit list --action config.reload --limit 1` and the running configuration before retrying.";
+    let resp = client
+        .post_change_response("/v1/config/reload", &body)
+        .await
+        .map_err(|error| change_outcome_unknown(error, "reload", RELOAD_CHECK))?;
     if !resp.status().is_success() {
         return Err(protection_loss_or_http_error(
             resp,
@@ -4061,7 +4185,9 @@ async fn cmd_reload(
         )
         .await);
     }
-    let resp: ReloadResponse = response_json(resp).await?;
+    let resp: ReloadResponse = response_json(resp)
+        .await
+        .map_err(|error| change_outcome_unknown(error, "reload", RELOAD_CHECK))?;
 
     match format {
         OutputFormat::Json => {
@@ -4145,8 +4271,15 @@ async fn cmd_send_corroborator(
     }
 
     let resp: CorroboratorResponse = client
-        .post("/v1/signals/corroborator", &serde_json::Value::Object(body))
-        .await?;
+        .post_change("/v1/signals/corroborator", &serde_json::Value::Object(body))
+        .await
+        .map_err(|error| {
+            change_outcome_unknown(
+                error,
+                "corroborator send",
+                "Check `prefixdctl signal-groups list` and events before retrying.",
+            )
+        })?;
 
     match format {
         OutputFormat::Json => {
@@ -6446,10 +6579,225 @@ mod tests {
 
         let (base, server) = body_response_server(201, "Created", b"{", 100, false).await;
         let client = Client::new(base, None).unwrap();
-        let result = client.delete_response("/body").await;
+        let result = client.delete_change_response("/body").await;
         server.abort();
         let _ = server.await;
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// Serve one successful bulk withdrawal response when `first_batch` is
+    /// given, then accept one request that either stays silent or sends headers
+    /// and stops. `reached` fires after the stalled request arrived.
+    async fn stalling_server(
+        first_batch: Option<Vec<String>>,
+        in_body: bool,
+        reached: std::sync::Arc<tokio::sync::Notify>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Some(ids) = first_batch {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_request(&mut socket).await;
+                let results: Vec<serde_json::Value> = ids
+                    .iter()
+                    .map(|id| serde_json::json!({"mitigation_id": id, "status": "withdrawn"}))
+                    .collect();
+                let body = serde_json::json!({
+                    "withdrawn": results.len(),
+                    "pending": 0,
+                    "failed": 0,
+                    "unknown": 0,
+                    "results": results,
+                })
+                .to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                socket.flush().await.unwrap();
+            }
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            if in_body {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"incomplete\"",
+                    )
+                    .await
+                    .unwrap();
+                socket.flush().await.unwrap();
+            }
+            reached.notify_one();
+            std::future::pending::<()>().await;
+        });
+        (format!("http://{addr}"), server)
+    }
+
+    #[tokio::test]
+    async fn read_requests_use_the_default_deadline_for_headers_and_body() {
+        for in_body in [false, true] {
+            let reached = std::sync::Arc::new(tokio::sync::Notify::new());
+            let (base, server) = stalling_server(None, in_body, reached.clone()).await;
+            let client = Client::new(base, None).unwrap();
+            let request = client.get::<serde_json::Value>("/v1/events");
+            tokio::pin!(request);
+            tokio::select! {
+                result = &mut request => panic!("finished before the server stalled: {result:?}"),
+                () = reached.notified() => {}
+            }
+            let started = tokio::time::Instant::now();
+            tokio::time::pause();
+            let result = tokio::time::timeout(READ_TIMEOUT * 2, &mut request)
+                .await
+                .expect("the default read deadline ends the request");
+            assert!(
+                started.elapsed() >= READ_TIMEOUT,
+                "in_body={in_body}: {:?}",
+                started.elapsed()
+            );
+            tokio::time::resume();
+            let error = result.unwrap_err();
+            assert_eq!(error.code(), 3, "in_body={in_body}: {error}");
+            assert!(
+                error.to_string().contains("request failed"),
+                "in_body={in_body}: {error}"
+            );
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn change_requests_use_the_longer_deadline_for_headers_and_body() {
+        for in_body in [false, true] {
+            let reached = std::sync::Arc::new(tokio::sync::Notify::new());
+            let (base, server) = stalling_server(None, in_body, reached.clone()).await;
+            let client = Client::new(base, None).unwrap();
+            let pause = automation::run(
+                &client,
+                automation::AutomationCommands::Pause {
+                    reason: "stalled".into(),
+                },
+                OutputFormat::Table,
+            );
+            tokio::pin!(pause);
+            tokio::select! {
+                result = &mut pause => panic!("finished before the server stalled: {result:?}"),
+                () = reached.notified() => {}
+            }
+            let started = tokio::time::Instant::now();
+            tokio::time::pause();
+            let result = tokio::time::timeout(CHANGE_TIMEOUT * 2, &mut pause)
+                .await
+                .expect("the change deadline ends the pause");
+            assert!(
+                started.elapsed() >= CHANGE_TIMEOUT,
+                "in_body={in_body}: {:?}",
+                started.elapsed()
+            );
+            tokio::time::resume();
+            let error = result.unwrap_err();
+            let message = error.to_string();
+            assert_eq!(error.code(), 3, "in_body={in_body}: {error}");
+            assert!(
+                message.contains("automation pause outcome unknown"),
+                "in_body={in_body}: {message}"
+            );
+            assert!(
+                message.contains("prefixdctl automation status"),
+                "in_body={in_body}: {message}"
+            );
+            assert!(
+                !message.contains("not saved"),
+                "in_body={in_body}: {message}"
+            );
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_withdraw_summary_appears_after_a_timeout() {
+        let ids: Vec<String> = (1..=45)
+            .map(|i| format!("00000000-0000-4000-8000-{i:012}"))
+            .collect();
+        for in_body in [false, true] {
+            for format in [OutputFormat::Table, OutputFormat::Json] {
+                let reached = std::sync::Arc::new(tokio::sync::Notify::new());
+                let (base, server) =
+                    stalling_server(Some(ids[..20].to_vec()), in_body, reached.clone()).await;
+                let client = Client::new(base, None).unwrap();
+                let mut out = Vec::new();
+                let result = {
+                    let command = withdraw::cmd_withdraw_bulk_to(
+                        &client,
+                        ids.clone(),
+                        "stalled".into(),
+                        format,
+                        &mut out,
+                    );
+                    tokio::pin!(command);
+                    tokio::select! {
+                        result = &mut command => panic!("finished before the second batch stalled: {result:?}"),
+                        () = reached.notified() => {}
+                    }
+                    let started = tokio::time::Instant::now();
+                    tokio::time::pause();
+                    let result = tokio::time::timeout(CHANGE_TIMEOUT * 2, &mut command)
+                        .await
+                        .expect("the change deadline ends the batch");
+                    assert!(
+                        started.elapsed() >= CHANGE_TIMEOUT,
+                        "in_body={in_body}: {:?}",
+                        started.elapsed()
+                    );
+                    tokio::time::resume();
+                    result
+                };
+                let error = result.unwrap_err();
+                let message = error.to_string();
+                assert_eq!(error.code(), 3, "in_body={in_body}: {error}");
+                assert!(
+                    message.contains("withdrawal outcome unknown"),
+                    "in_body={in_body}: {message}"
+                );
+                assert!(
+                    message.contains("Check pending withdrawals and audit"),
+                    "in_body={in_body}: {message}"
+                );
+                assert!(
+                    !message.contains("not saved"),
+                    "in_body={in_body}: {message}"
+                );
+                let text = String::from_utf8_lossy(&out);
+                match format {
+                    OutputFormat::Json => {
+                        let summary: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        assert_eq!(summary["withdrawn"], 20, "{summary}");
+                        assert_eq!(summary["pending"], 0, "{summary}");
+                        assert_eq!(summary["failed"], 0, "{summary}");
+                        assert_eq!(summary["unknown"], 20, "{summary}");
+                        assert_eq!(summary["not_sent"], 5, "{summary}");
+                        assert_eq!(summary["results"].as_array().unwrap().len(), 45);
+                    }
+                    OutputFormat::Table => {
+                        assert!(
+                            text.contains(
+                                "Summary: 20 withdrawn, 0 pending, 0 failed, 20 unknown, 5 not sent"
+                            ),
+                            "{text}"
+                        );
+                        assert!(text.contains("Unknown outcome for"), "{text}");
+                        assert!(text.contains("Not sent "), "{text}");
+                    }
+                }
+                server.abort();
+                let _ = server.await;
+            }
+        }
     }
 
     #[tokio::test]
@@ -7559,7 +7907,7 @@ mod tests {
     }
 
     async fn delete_error(client: &Client, path: &str) -> CliError {
-        let resp = client.delete_response(path).await.unwrap();
+        let resp = client.delete_change_response(path).await.unwrap();
         let status = resp.status();
         assert!(!status.is_success(), "expected an error response");
         let body = resp.json::<serde_json::Value>().await.unwrap_or_default();

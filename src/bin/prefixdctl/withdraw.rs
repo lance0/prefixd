@@ -3,11 +3,12 @@
 use super::{
     CliError, Client, ExitCategory, HttpFailure, MitigationResponse, OutputFormat, automation,
     diagnostic, format_http_error, format_withdrawal_http_error, history, human_text,
-    mitigation_row, println_redacted, response_body, same_mitigation_id, valid_pending_withdrawal,
+    mitigation_row, println_redacted, redact_secrets, response_body, same_mitigation_id,
+    valid_pending_withdrawal,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::io::Write as _;
+use std::io::Write;
 use std::time::Duration;
 
 const MAX_BULK_WITHDRAW: usize = 20;
@@ -198,7 +199,9 @@ pub(super) async fn cmd_withdraw_all_active(
     let active = fetch_all_active(client, &pop).await?;
     if active.is_empty() {
         if matches!(format, OutputFormat::Json) {
-            print_bulk_json(&BulkSummary::default());
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            print_bulk_json(&mut out, &BulkSummary::default());
         } else {
             println_redacted(&format!(
                 "No active mitigations to withdraw at {}.",
@@ -329,7 +332,7 @@ async fn send_chunk(
     };
     let body = json!({ "mitigation_ids": chunk, "reason": reason });
     let response = client
-        .post_response("/v1/mitigations/withdraw", &body)
+        .post_change_response("/v1/mitigations/withdraw", &body)
         .await
         .map_err(|err| {
             if err.category == ExitCategory::Connection {
@@ -427,7 +430,11 @@ fn record_items(summary: &mut BulkSummary, chunk: &[String], results: Vec<Value>
     }
 }
 
-fn print_table_items(items: &[Value]) {
+fn write_redacted(out: &mut impl Write, text: &str) {
+    let _ = writeln!(out, "{}", redact_secrets(text));
+}
+
+fn print_table_items(out: &mut impl Write, items: &[Value]) {
     for item in items {
         let mitigation_id = human_text(item["mitigation_id"].as_str().unwrap_or("?"));
         let error = human_text(item["error"].as_str().unwrap_or(""));
@@ -450,12 +457,12 @@ fn print_table_items(items: &[Value]) {
             "unknown" => format!("Unknown outcome for {mitigation_id}: {error}"),
             _ => format!("Not sent {mitigation_id}: {error}"),
         };
-        println_redacted(&line);
+        write_redacted(out, &line);
     }
-    let _ = std::io::stdout().flush();
+    let _ = out.flush();
 }
 
-fn print_bulk_json(summary: &BulkSummary) {
+fn print_bulk_json(out: &mut impl Write, summary: &BulkSummary) {
     let mut output = json!({
         "withdrawn": summary.withdrawn,
         "pending": summary.pending,
@@ -466,19 +473,22 @@ fn print_bulk_json(summary: &BulkSummary) {
     if summary.not_sent > 0 {
         output["not_sent"] = json!(summary.not_sent);
     }
-    automation::print_json(&output);
+    write_redacted(out, &serde_json::to_string_pretty(&output).unwrap());
 }
 
-fn print_table_footer(summary: &BulkSummary) {
+fn print_table_footer(out: &mut impl Write, summary: &BulkSummary) {
     let not_sent = if summary.not_sent > 0 {
         format!(", {} not sent", summary.not_sent)
     } else {
         String::new()
     };
-    println_redacted(&format!(
-        "Summary: {} withdrawn, {} pending, {} failed, {} unknown{not_sent}",
-        summary.withdrawn, summary.pending, summary.failed, summary.unknown
-    ));
+    write_redacted(
+        out,
+        &format!(
+            "Summary: {} withdrawn, {} pending, {} failed, {} unknown{not_sent}",
+            summary.withdrawn, summary.pending, summary.failed, summary.unknown
+        ),
+    );
 }
 
 pub(super) async fn cmd_withdraw_bulk(
@@ -486,6 +496,18 @@ pub(super) async fn cmd_withdraw_bulk(
     ids: Vec<String>,
     reason: String,
     format: OutputFormat,
+) -> Result<(), CliError> {
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    cmd_withdraw_bulk_to(client, ids, reason, format, &mut out).await
+}
+
+pub(super) async fn cmd_withdraw_bulk_to(
+    client: &Client,
+    ids: Vec<String>,
+    reason: String,
+    format: OutputFormat,
+    out: &mut impl Write,
 ) -> Result<(), CliError> {
     let unique_ids = deduplicate_ids(ids)?;
     let mut summary = BulkSummary::default();
@@ -497,7 +519,7 @@ pub(super) async fn cmd_withdraw_bulk(
             Ok(results) => {
                 record_items(&mut summary, chunk, results);
                 if matches!(format, OutputFormat::Table) {
-                    print_table_items(&summary.results[batch_start..]);
+                    print_table_items(out, &summary.results[batch_start..]);
                 }
             }
             Err(ChunkError::BeforeSend(err)) => {
@@ -512,7 +534,7 @@ pub(super) async fn cmd_withdraw_bulk(
                     &err.to_string(),
                 );
                 if matches!(format, OutputFormat::Table) {
-                    print_table_items(&summary.results[batch_start..]);
+                    print_table_items(out, &summary.results[batch_start..]);
                 }
                 fatal = Some(err);
                 break;
@@ -531,7 +553,7 @@ pub(super) async fn cmd_withdraw_bulk(
                     &error.to_string(),
                 );
                 if matches!(format, OutputFormat::Table) {
-                    print_table_items(&summary.results[batch_start..]);
+                    print_table_items(out, &summary.results[batch_start..]);
                 }
                 if matches!(
                     error.category,
@@ -546,8 +568,8 @@ pub(super) async fn cmd_withdraw_bulk(
     }
 
     match format {
-        OutputFormat::Json => print_bulk_json(&summary),
-        OutputFormat::Table => print_table_footer(&summary),
+        OutputFormat::Json => print_bulk_json(out, &summary),
+        OutputFormat::Table => print_table_footer(out, &summary),
     }
     if let Some(err) = fatal {
         return Err(err);

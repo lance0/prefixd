@@ -2025,6 +2025,30 @@ prefixdctl -f json mitigations list
 
 ---
 
+## Request Deadlines
+
+`prefixdctl` closes a request whose controller or proxy does not answer. Reads
+use one default deadline; state changes use a longer one because the controller
+may spend a 5 second database budget per lifecycle turn, a 3 second guarded
+speaker call and, for bulk withdrawal, up to 20 rules in one request.
+
+| Command kind | Limit | On timeout |
+|--------------|-------|------------|
+| Reads not listed below (`status`, `peers`, `mitigations get`, `events show`, `signal-groups show`, `safelist list`, `scrubbers list`, `diversions list`/`get`, `speaker list-routes`, `automation status`, previews) | 15 seconds per request, connecting, headers and body included | Exit 3 with `request failed` |
+| Paged listings (`events list`, `audit list`, `signal-groups list`, `mitigations list`, and the active list read by `mitigations withdraw --all-active`) | 120 seconds per page, body included; each page is a separate request | Exit 3; `--all` prints `output is incomplete` and the cursor to continue |
+| `status` settings read | 3 seconds; the health detail read uses the 15 second default | Warns and keeps the health request's exit code |
+| `mitigations list --router-check` | 30 seconds for its health and rules reads together | Exit 1 with `router check listing timed out` |
+| `doctor` | 10 seconds per request | Exit 3 with `doctor request failed` |
+| Changes (`mitigations create`, `extend`, `upstreams`, `withdraw`, `safelist add`/`remove`, `reload`, `scrubbers arm`, `diversions create`/`withdraw`, `automation pause`/`resume`, `send-corroborator`, `inventory import netbox --reload`) | 180 seconds per request, connecting, headers and body included; bulk `mitigations withdraw` sends at most 20 IDs per request | Exit 3 with an unknown outcome and the command that shows the real state; bulk `mitigations withdraw` still prints its summary with withdrawn, unknown and not sent counts |
+| `automation` active warning after withdrawal | 3 seconds | Ignored; never blocks withdrawal |
+| `update check` | 10 seconds per release or health request | Exit 1 |
+| `update verify` | 5 seconds for health detail, 20 seconds for release requests and Docker commands, 300 seconds for configuration and signature captures | Exit 7 or 8 |
+| `inventory import netbox` | 30 seconds per NetBox page, 300 seconds for both scans, 30 seconds for controller verification and reload | Import failure, or `reload uncertain` with the candidate left on disk |
+| `rollback` | 5 seconds to connect, 120 seconds before commit, 30 seconds for commit and 30 seconds per statement | Exit 1 |
+| Local commands (`version`, `operators`, `tokens`, `migrations`) | No controller request | Local command's own exit code |
+
+---
+
 ## Exit Codes
 
 | Code | Meaning |
