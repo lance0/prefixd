@@ -57,13 +57,12 @@ if marker.exists() and marker.read_text() == "pending" and args[-1] == {original
         h.assert_active_rules_survive(stack, before, seed)
 
 
-def _block_ready(stack):
-    # Hold a real connection open after migration, even after client exit.
+def _block_start(stack, table):
     stack.sql(
         "CREATE FUNCTION lab_delay() RETURNS trigger LANGUAGE plpgsql AS $$ "
         "BEGIN PERFORM pg_sleep(150); RETURN NEW; END $$; "
-        "CREATE TRIGGER lab_delay BEFORE INSERT OR UPDATE ON controller_ready "
-        f"FOR EACH ROW WHEN (NEW.version = '{stack.target}') EXECUTE FUNCTION lab_delay()"
+        f"CREATE TRIGGER lab_delay BEFORE INSERT ON {table} "
+        "FOR EACH ROW EXECUTE FUNCTION lab_delay()"
     )
 
 
@@ -75,11 +74,24 @@ def _promoted(h, ctx, major):
         h.require(
             h.COPY not in oids and any(n.startswith("prefixd_failed_") for n in oids), str(oids)
         )
-        _block_ready(stack)
+        _block_start(stack, "controller_ready")
         h.require(stack.plain_up().returncode == 0, "plain up failed")
+        # The ready statement times out after four seconds. Suspend the
+        # process at that write so its address survives until the stop.
         h.wait_for(
-            "promoted database migrated", lambda: stack.schema() == h.TARGET_SCHEMA, timeout=60
+            "writing readiness on the promoted database",
+            lambda: (
+                stack.sql(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname='prefixd' "
+                    "AND wait_event='PgSleep' AND query LIKE 'INSERT INTO controller_ready%'"
+                )
+                == "1"
+            ),
+            timeout=60,
         )
+        controller = stack.container_snapshot("prefixd-rustbgpd")
+        h.docker("kill", "--signal=STOP", controller["id"])
+        h.require(stack.schema() == h.TARGET_SCHEMA, "plain up did not migrate the copy")
         run, _ = h.next_back(stack, expected_codes=(14,))
         out = run.stdout + run.stderr
         h.require(
@@ -87,13 +99,7 @@ def _promoted(h, ctx, major):
             out,
         )
         h.require(stack.db_oids() == oids and stack.state()["phase"] == "forward_only", out)
-        h.require(
-            stack.sql(
-                "SELECT count(*) FROM pg_stat_activity WHERE datname='prefixd' AND wait_event='PgSleep'"
-            )
-            == "0",
-            out,
-        )
+        h.require(not stack.container_snapshot("prefixd-rustbgpd")["running"], out)
 
 
 def _failed_drain(h, ctx, major):
@@ -116,7 +122,7 @@ if "psql" in args and args[-2:] == ["-d", "postgres"] and marker.exists():
         )
         run = h.ApplyRun(stack, [], barrier="pinned", path_prefix=stack.logs)
         ctx.lab.wait_reached("pinned", timeout=180)
-        _block_ready(stack)
+        _block_start(stack, "schema_migrations")
         ctx.lab.release("pinned")
         code = run.wait(timeout=240)
         out = run.stdout + run.stderr

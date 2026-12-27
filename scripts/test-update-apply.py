@@ -1449,15 +1449,20 @@ class Stack:
             ids = sorted(set(ids))
             self.owned_ids = ids
             self.log_ids("cleanup")
-            for cid in ids:
-                if len(cid) == 64 and all(c in "0123456789abcdef" for c in cid):
-                    docker("rm", "-fv", cid, timeout=60, check=False)
-        except Exception:
-            pass
-        try:
-            for cid in (getattr(self, "edge", None), getattr(self, "peer_net", None)):
-                if cid:
+            owned = [cid for cid in ids if re.fullmatch(r"[0-9a-f]{64}", cid)]
+            if owned:
+                docker("rm", "-fv", *owned, timeout=60, check=False)
+        except Exception as error:
+            errors.append(error)
+        for cid in (getattr(self, "edge", None), getattr(self, "peer_net", None)):
+            if cid:
+                try:
                     docker("rm", "-fv", cid, timeout=30, check=False)
+                except Exception as error:
+                    errors.append(error)
+        # A failed sidecar removal must not strand the fixed service names
+        # when Docker is still completing a project container removal.
+        try:
             self.compose("down", "-v", "--remove-orphans", timeout=180, check=False)
         except Exception as error:
             errors.append(error)
