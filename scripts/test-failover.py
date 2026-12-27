@@ -129,7 +129,7 @@ validation = "off"
                 ],
             },
             "speaker": {
-                "image": "ghcr.io/lance0/rustbgpd:0.90.3",
+                "image": "ghcr.io/lance0/rustbgpd:0.90.4",
                 "user": user,
                 "command": ["rustbgpd", "/speaker.toml"],
                 "volumes": ["./speaker.toml:/speaker.toml:ro", "./runtime:/run/rustbgpd"],

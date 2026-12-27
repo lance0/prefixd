@@ -143,7 +143,23 @@ export function useAutomationSwitch(health: HealthResponse | undefined) {
     }
   }, [isChecking])
 
-  function fail(error: Error) {
+  async function fail(error: Error, asked: Target) {
+    if (apiErrorCode(error) === "conflict_automation_revision") {
+      const now = await getAutomation().catch(() => null)
+      if (!now || now.state === "unknown") {
+        void mutate("health-detail")
+        setFailure({ kind: "changed", text: "Automation changed since it was read. Close this and start again." })
+
+        return
+      }
+      const shown = show(now)
+      const change = changeOf(asked, shown) ?? changeOf(asked, review.data)
+
+      setFailure({ kind: "changed", text: change ?? "Automation changed since it was read. Close this and start again." })
+
+      return
+    }
+
     if (!apiErrorRefused(error)) {
       show({ state: "unknown" })
       setFailure({ kind: "checking", text: "The controller did not confirm the change.", detail: "It may be saved. Reading the state again…" })
@@ -175,23 +191,10 @@ export function useAutomationSwitch(health: HealthResponse | undefined) {
     setIsSending(true)
 
     try {
-      if (target.kind === "resume") {
-        // The API takes no revision, so a pause that somebody else started meanwhile is looked for right before.
-        const now = await getAutomation().catch(() => null)
-        // Health may have been read later than this answer.
-        const change = now && (changeOf(target, now) ?? changeOf(target, latest()))
-
-        if (!now || now.state === "unknown" || change) {
-          void mutate("health-detail")
-          setFailure(change ? { kind: "changed", text: change } : { kind: "refused", text: "Whether automation is paused could not be read.", detail: "Nothing was sent. You can try again." })
-
-          return false
-        }
-      }
-
-      done(target.kind, await (target.kind === "pause" ? pauseAutomation(reason) : resumeAutomation(reason)))
+      const expected = target.seen.revision
+      done(target.kind, await (target.kind === "pause" ? pauseAutomation(reason, expected) : resumeAutomation(reason, expected)))
     } catch (error) {
-      fail(error instanceof Error ? error : new Error("The request failed."))
+      await fail(error instanceof Error ? error : new Error("The request failed."), target)
     } finally {
       setIsSending(false)
     }

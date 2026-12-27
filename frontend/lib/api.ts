@@ -1308,7 +1308,7 @@ const refusalStatus = {
   forbidden: 403, session_required: 403, ingest_token_forbidden: 403,
   token_pop_mismatch: 403, source_not_bound: 403, login_disabled: 403, login_disabled_mtls: 403,
   route_not_found: 404, not_found: 404, method_not_allowed: 405, request_body_timeout: 408,
-  conflict: 409, conflict_active_mitigation: 409, conflict_pending_withdrawal: 409,
+  conflict: 409, conflict_active_mitigation: 409, conflict_automation_revision: 409, conflict_pending_withdrawal: 409,
   conflict_wrong_pop: 409, conflict_ownership_changed: 409, conflict_speaker_target: 409,
   conflict_withdrawal_state: 409, conflict_lifetime_state: 409, conflict_source_scope: 409,
   conflict_pair_overlap: 409, conflict_untracked_route: 409, conflict_dry_run_owner: 409,
@@ -1565,12 +1565,16 @@ function requireAutomation(answer: AutomationChangeResponse | null, state: "acti
   return requireMutationField(saved, "state", (now) => now === state)
 }
 
-export async function pauseAutomation(reason: string): Promise<AutomationChangeResponse> {
-  return requireAutomation(await fetchApi("/v1/automation/pause", { method: "POST", body: JSON.stringify({ reason }) }), "paused")
+function automationBody(reason: string, expectedRevision?: number) {
+  return JSON.stringify(expectedRevision === undefined ? { reason } : { reason, expected_revision: expectedRevision })
 }
 
-export async function resumeAutomation(reason: string): Promise<AutomationChangeResponse> {
-  return requireAutomation(await fetchApi("/v1/automation/resume", { method: "POST", body: JSON.stringify({ reason }) }), "active")
+export async function pauseAutomation(reason: string, expectedRevision?: number): Promise<AutomationChangeResponse> {
+  return requireAutomation(await fetchApi("/v1/automation/pause", { method: "POST", body: automationBody(reason, expectedRevision) }), "paused")
+}
+
+export async function resumeAutomation(reason: string, expectedRevision?: number): Promise<AutomationChangeResponse> {
+  return requireAutomation(await fetchApi("/v1/automation/resume", { method: "POST", body: automationBody(reason, expectedRevision) }), "active")
 }
 
 export async function getStats(): Promise<Stats> {

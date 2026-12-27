@@ -3738,7 +3738,14 @@ async fn customer_follows_the_inventory_that_decided_after_a_withdrawal_wait() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         *f.state.inventory.write().await = Inventory::new(vec![]);
         f.repo
-            .set_automation(&f.state.settings.pop, true, "admin", Some("test"), None)
+            .set_automation(
+                &f.state.settings.pop,
+                true,
+                "admin",
+                Some("test"),
+                None,
+                None,
+            )
             .await
             .unwrap();
     });

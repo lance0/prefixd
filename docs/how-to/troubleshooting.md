@@ -134,6 +134,7 @@ the detector first, as in step 2. The same steps with the API:
 | `state: unknown`, and bans answer `503` | The database could not be read. prefixd refuses the ban instead of guessing | Restore PostgreSQL. Detectors resend on `503` |
 | Pause or resume answers `503` with "not confirmed" | The database or the commit reply failed; the change may or may not be saved | Read `GET /v1/automation`, then repeat the request |
 | Pause or resume answers `503` with "standby" | This controller does not hold the POP's fence | Send it to the active controller |
+| Pause or resume answers `409` with `conflict_automation_revision` | Another admin changed the state after the revision was read; nothing was written | Read `GET /v1/automation` (or the dashboard state) and repeat with that revision |
 | `local_drain: unknown` | The pause is saved, but a ban from before it was still running after 10 seconds | Check the active mitigations for one rule too many and withdraw it |
 | A resend answers `409` with outcome `paused` after resume | The ID was used up during the pause | Create a manual mitigation or send a new event ID |
 

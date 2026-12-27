@@ -1176,7 +1176,7 @@ async fn grafana_v1_ha_ends_at_lookup_reports_end_other_fp_hold_and_pause() {
     let settings = settings_with_reports_end(true, 0);
     let pop = settings.pop.clone();
     let (app, repo) = router_with_settings(settings, speaker.clone(), None).await;
-    repo.set_automation(&pop, true, "admin", Some("maintenance"), None)
+    repo.set_automation(&pop, true, "admin", Some("maintenance"), None, None)
         .await
         .unwrap();
     let (status, paused) = post_json(

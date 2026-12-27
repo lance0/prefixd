@@ -5171,8 +5171,8 @@ sends bad data. In the dashboard, an Admin pauses and resumes under
 | Endpoint | Role | Purpose |
 |----------|------|---------|
 | `GET /v1/automation` | Viewer | Read the state; also on a standby controller |
-| `POST /v1/automation/pause` | Admin | Pause; `reason` is required |
-| `POST /v1/automation/resume` | Admin | Resume; `reason` is optional |
+| `POST /v1/automation/pause` | Admin | Pause; `reason` is required; optional `expected_revision` |
+| `POST /v1/automation/resume` | Admin | Resume; `reason` is optional; optional `expected_revision` |
 | `GET /v1/automation/review` | Viewer | What the pause held back; read it before resume |
 
 ```http
@@ -5231,6 +5231,15 @@ content type gets `415`; `Content-Type: application/json` with an empty body
 gets `400`. A reason is nonblank text of at most 1,024 UTF-8
 bytes without NUL, or the answer is `400`. Any other field, such as `pop`, gets
 `422`.
+
+Both requests also accept an optional integer `expected_revision`, normally the
+`revision` from `GET /v1/automation` (or the previous answer). The controller
+checks it under the control row's lock before writing: when the stored revision
+differs, the answer is `409` with code `conflict_automation_revision` and
+nothing is written or audited. This precedes the repeat rule, so a stale
+revision is refused even when the POP already has the requested state. Without
+`expected_revision`, the request behaves as before: it applies to the current
+row, and a repeat answers `changed: false` without an audit entry.
 
 A change writes a `pause_automation` or `resume_automation` audit entry in the
 same transaction, with the POP as its target. A repeat that changes nothing
@@ -7772,6 +7781,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `conflict_scrubber_state` | 409 | Scrubber profile/readiness/intent conflict |
 | `conflict_resource_exists` | 409 | Username, token name or identity already exists |
 | `conflict_config_revision` | 409 | A configuration write's revision does not match the running copy or its file; `details.reason` is `version_changed`, `file_changed` or `restart_required`; nothing was written |
+| `conflict_automation_revision` | 409 | Pause or resume `expected_revision` differs from the stored revision; nothing was written or audited |
 | `takeover_unconfirmed` | 409 | A playbook save would let a discard or blackhole playbook take over from one switched to observe; `details.observe_switches` names them; nothing was written |
 | `protection_loss_unconfirmed` | 409 | [Review protection loss](#confirm-protection-loss) before retrying the reload or safelist addition. Nothing changed. |
 | `conflict_last_admin` | 409 | Last local Admin cannot be deleted |

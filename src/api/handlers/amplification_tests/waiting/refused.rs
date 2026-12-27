@@ -327,7 +327,7 @@ async fn a_protected_destination_or_a_stopped_controller_renews_nothing() {
     let before = [earn(&f, "s1", "a").await];
     let pop = &f.state.settings.pop;
     f.repo
-        .set_automation(pop, true, "admin", None, None)
+        .set_automation(pop, true, "admin", None, None, None)
         .await
         .unwrap();
     assert_eq!(grow(&f, "l1", "a").await.status, "paused");
@@ -845,7 +845,7 @@ async fn a_change_between_the_read_and_the_write_wins() {
                 }
                 "pause" => {
                     let pop = &f.state.settings.pop;
-                    let paused = f.repo.set_automation(pop, true, "admin", None, None);
+                    let paused = f.repo.set_automation(pop, true, "admin", None, None, None);
                     paused.await.unwrap();
                 }
                 "withdrawal" => {

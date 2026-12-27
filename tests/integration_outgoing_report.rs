@@ -307,7 +307,7 @@ async fn from_ingest(state: &Arc<AppState>) -> Value {
     assert_eq!((&*incoming, &*mixed), ("accepted", "accepted"));
     let pause = state
         .repo
-        .set_automation("pop-a", true, "admin", Some("test"), None);
+        .set_automation("pop-a", true, "admin", Some("test"), None, None);
     pause.await.unwrap();
     for (id, ip, direction, pps) in [
         ("paused", "203.0.113.23", "outgoing", 300),

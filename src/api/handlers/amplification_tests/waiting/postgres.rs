@@ -103,10 +103,14 @@ async fn change(case: &str, other: &Arc<AppState>, before: &Mitigation) {
             assert_eq!(answer.status, "unban_deferred");
         }
         "pause" => {
-            let paused =
-                other
-                    .repo
-                    .set_automation(&before.pop, true, "admin", Some("maintenance"), None);
+            let paused = other.repo.set_automation(
+                &before.pop,
+                true,
+                "admin",
+                Some("maintenance"),
+                None,
+                None,
+            );
             paused.await.unwrap();
         }
         "safelist" => {
@@ -145,7 +149,7 @@ async fn a_change_committed_between_read_and_write_wins() {
         // The renewal shares this row's lock, so it must exist, and resumed.
         for paused in [true, false] {
             Repository::new(pool.clone())
-                .set_automation(&pop, paused, "admin", Some("maintenance"), None)
+                .set_automation(&pop, paused, "admin", Some("maintenance"), None, None)
                 .await
                 .unwrap();
         }
@@ -514,7 +518,7 @@ async fn a_change_committed_during_a_refusal_wins() {
             let pop = &state.settings.pop;
             let set = state
                 .repo
-                .set_automation(pop, paused, "admin", Some("test"), None);
+                .set_automation(pop, paused, "admin", Some("test"), None, None);
             set.await.unwrap();
         }
         let earned = send(&state, "s1", 5, "ban").await.unwrap().mitigation_ids[0];
