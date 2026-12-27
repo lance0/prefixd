@@ -1227,6 +1227,7 @@ export interface OperationsIncident {
   pop: string
   kind: OperationsIncidentKind
   causes: string[]
+  detail?: string
   opened_at: string
   updated_at: string
   resolved_at: string | null

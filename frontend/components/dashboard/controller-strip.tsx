@@ -262,7 +262,7 @@ function operationsWarnings(health: HealthResponse, formatTime: (value: string) 
   if (operations?.status !== "degraded" || !operations.incidents?.length) return []
 
   return operations.incidents.map((incident) => {
-    const { incident_id: id, kind, opened_at: opened, causes } = incident
+    const { incident_id: id, kind, opened_at: opened, causes, detail } = incident
     const heading = kind === "detector" ? "Detector incident" : kind === "controller" ? "Controller incident" : "Operations incident"
     const isDetector = kind === "detector" || causes.some((cause) => cause.startsWith("detector_"))
 
@@ -272,6 +272,7 @@ function operationsWarnings(health: HealthResponse, formatTime: (value: string) 
       lead: <>{heading} open since {formatTime(opened)} <Ticking>({formatRelative(opened, controllerNow())})</Ticking>:</>,
       rest: <>
         {operationsCauseText(causes)}.
+        {detail ? <> {detail}</> : null}
         {isDetector ? <> <Link href="/correlation" className="underline underline-offset-4">See detectors</Link></> : null}
       </>,
     }

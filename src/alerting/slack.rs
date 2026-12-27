@@ -23,8 +23,23 @@ pub async fn send(
     Ok(())
 }
 
+fn escape_mrkdwn(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '`' => escaped.push('ˋ'),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
 pub fn build_payload(alert: &Alert, channel: Option<&str>) -> serde_json::Value {
     let clipped = |text: String, limit: usize| super::clip_to_limit(&text, limit).to_owned();
+    let message = alert.message_with_escaped_descriptions(escape_mrkdwn);
     let mut fields = vec![
         serde_json::json!({
             "type": "mrkdwn",
@@ -36,7 +51,7 @@ pub fn build_payload(alert: &Alert, channel: Option<&str>) -> serde_json::Value 
         }),
     ];
 
-    let mut fallback = format!("{}: {}", alert.title, alert.message);
+    let mut fallback = format!("{}: {}", alert.title, message);
     if let Some((name, kind)) = alert.actor() {
         use std::fmt::Write;
         fields.push(serde_json::json!({
@@ -45,15 +60,7 @@ pub fn build_payload(alert: &Alert, channel: Option<&str>) -> serde_json::Value 
         }));
         // Screen readers use top-level text, where Slack parses mrkdwn.
         fallback.push_str(". By `");
-        for ch in name.chars() {
-            match ch {
-                '&' => fallback.push_str("&amp;"),
-                '<' => fallback.push_str("&lt;"),
-                '>' => fallback.push_str("&gt;"),
-                '`' => fallback.push('ˋ'),
-                _ => fallback.push(ch),
-            }
-        }
+        fallback.push_str(&escape_mrkdwn(name));
         write!(fallback, " ({kind})`").unwrap();
     }
     if alert.dry_run {
@@ -104,7 +111,7 @@ pub fn build_payload(alert: &Alert, channel: Option<&str>) -> serde_json::Value 
             "type": "section",
             "text": {
                 "type": "mrkdwn",
-                "text": clipped(alert.message.clone(), 3000)
+                "text": clipped(message.into_owned(), 3000)
             }
         }),
         serde_json::json!({
@@ -144,7 +151,7 @@ pub fn build_payload(alert: &Alert, channel: Option<&str>) -> serde_json::Value 
         "text": clipped(fallback, 40000),
         "blocks": blocks,
     });
-    if alert.actor().is_some() {
+    if alert.has_untrusted_text() {
         payload["parse"] = serde_json::json!("none");
     }
 
