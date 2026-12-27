@@ -526,8 +526,10 @@ sudo chown 998:999 .prefixd/routers/key
 sudo chmod 600 .prefixd/routers/key
 ```
 
-`peer` is the speaker and `local` the router in their BGP session. User 998 in the
-container runs the reader, and the key must be readable for that user only.
+`peer` is the speaker and `local` the router in their BGP session. `peer` must be the
+speaker that prefixd uses. With another speaker of the same router, the page would talk
+about the rules of that one. User 998 in the container runs the reader, and the key must
+be readable for that user only.
 
 Add the file to the end of `COMPOSE_FILE` in `.env` and start the container. This
 restarts the controller once; active rules stay:

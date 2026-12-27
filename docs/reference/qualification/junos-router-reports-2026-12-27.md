@@ -14,8 +14,9 @@ reader affects bans. **No packets were sent, so nothing here shows dropped traff
 | Item | Value |
 | --- | --- |
 | Run | 2026-12-27, 00:25Z to 01:20Z on vJunos and 01:27Z to 01:37Z on cJunosEvolved, on a shared and busy host |
-| Build | Controller, reader and dashboard images built from the branch before release |
-| Repeated | On vJunos after two reviews had changed the code. 02:07Z to 02:42Z: every row for vJunos and for the files, except the ban times, "still adding it" and the row for one read right after the rule. 03:21Z to 03:27Z with the final code: the rows for the kinds of rules, before the first export and for a waiting rule |
+| Builds | Controller, reader and dashboard from one commit each: `b21b6676` for the run above, `6fd6b9d3` and `cdc402a5` for the repeats |
+| Repeated with `6fd6b9d3` | On vJunos, 02:07Z to 02:42Z, after a review had changed the code: every row for vJunos and for the files, except "still adding it" and the row for one read right after the rule |
+| Repeated with `cdc402a5` | On vJunos, 03:21Z to 03:27Z, after a second review: only the rows for the kinds of rules, before the first export and for a waiting rule |
 | Router | vJunos-router 25.4R1.12, then cJunosEvolved 25.2R1.8-EVO; AS 64500, `198.51.100.9` |
 | Speaker | rustbgpd 0.90.3, AS 64501, `198.51.100.10`, one eBGP session over IPv4 with IPv4 and IPv6 FlowSpec |
 | Router policy and login | The [guarded recipe](../vendors.md#juniper-junos--guarded-recipe) and the key-only account from the [setup guide](../../how-to/juniper.md), over port 830 |
@@ -25,6 +26,12 @@ reader affects bans. **No packets were sent, so nothing here shows dropped traff
 The setup guide was followed from an empty clone, with the lab's management address
 and one Compose file more for the differences above. Its two `sudo` lines were run in
 a container instead. The reader connected at the first try.
+
+**Junos Evolved, the ban times and the separation were tested with the first build
+only.** Two later changes were tested without a router: a read counts only when it began
+after the export was first seen, so a new rule can wait for one read more, and a file
+that cannot be read for a moment does not make an old report new. rustbgpd 0.90.3 was
+the shipped speaker during the runs; a newer one was not tested here.
 
 ## What the page said
 

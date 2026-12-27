@@ -3183,7 +3183,9 @@ peer that the rule is exported to, from the reports of the optional
 
 An empty list means that no current export is known: before the first export read,
 while a withdrawal is pending, in dry run, on a standby and with GoBGP. A file that is
-there but cannot be used gives `unusable_report`, not `no_report`. No other endpoint
+there but cannot be used gives `unusable_report`, not `no_report`. A read counts only
+when it began after the controller first saw the export. After a session restart, the
+answer can still be about the old session until the next export read. No other endpoint
 has this field, and it changes no health state.
 
 ### Withdraw Mitigation

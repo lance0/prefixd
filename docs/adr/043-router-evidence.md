@@ -3,7 +3,7 @@
 ## Status
 
 Accepted 2026-12-22. The one-shot check exists as `prefixd-router-check`. The
-amendment of 2026-12-26 is accepted, not built yet. See the [Junos qualification](../reference/qualification/junos-router-evidence-2026-12-22.md).
+amendment of 2026-12-26 is built. See the [Junos qualification](../reference/qualification/junos-router-evidence-2026-12-22.md).
 
 ## Context
 
@@ -106,6 +106,9 @@ loads reports every five seconds in its own task and compares in memory when a
 page asks. Bans, withdrawals, expiry, renewal, reconciliation and readiness never
 use a report or wait for one. A report cannot cause a write.
 
+Every signed-in user sees the answers, as with the export evidence on the same page.
+New for a viewer are the name of the router, its Junos version and the reason codes.
+
 ### Any Junos version, with a label
 
 Accept every Junos version whose replies parse completely and agree. Outside
@@ -152,17 +155,21 @@ operator test stays the [test with a receiver](../how-to/router-test-junos.md).
 - A report names both BGP addresses and counts only for the exported peer with
   that router address. Two reports for one peer make both unknown. The reader
   refuses two configurations for one router address.
-- A read must begin after the rule was created and the session came up. The
-  controller must also have first seen the report after the export of the rule. The
-  session, the export and the 15 seconds are measured by its monotonic clock.
+- A read must begin after the rule was created, the session came up and the
+  controller first saw the rule exported to this peer. So a "refused" for a withdrawn
+  rule does not count for the same rule made again. The session, the export and the
+  15 seconds are measured by the controller's monotonic clock.
 - A report from the future when first seen is rejected for good. So is one when the
   wall clock and the monotonic clock moved apart by more than 2 seconds since. One
   already there when the controller starts does not count until the next one replaces it.
+  A pass that cannot read the file or list the folder answers "unknown" and changes
+  none of this. A report that is new after such a pass waits for the next one too.
 - A report expires after two of its own intervals plus 30 seconds, by its time
   stamp or by the monotonic clock, whichever is first. A failed read replaces
   the last good one. A pending withdrawal ends the claim.
 - Claims are about a matching rule, not about who installed it. After a new ban
-  with the same match and action, an old entry is still a matching rule.
+  with the same match and action, an old entry that a later read still finds is a
+  matching rule.
 - Reports live in a small tmpfs volume. The reader empties it at start, renames
   complete files into place, and removes a report when it stops or cannot write.
   A report has a schema version and a size limit.
