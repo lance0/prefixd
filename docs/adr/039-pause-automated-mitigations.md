@@ -3,8 +3,9 @@
 ## Status
 
 Accepted 2026-12-20; section 6's first PR is built, with the
-[amendment](#amendment-2026-12-20-as-built) below, and the dashboard controls
-with a [second one](#amendment-2026-12-25-dashboard-controls). Extends [ADR 010](010-signal-driven-architecture.md),
+[amendment](#amendment-2026-12-20-as-built) below, the dashboard controls
+with a [second one](#amendment-2026-12-25-dashboard-controls), and the expected
+revision with a [third one](#amendment-2026-12-26-expected-revision). Extends [ADR 010](010-signal-driven-architecture.md),
 [ADR 011](011-reconciliation-loop.md), [ADR 027](027-blackhole-mitigations.md),
 [ADR 036](036-unban-hold.md) and [ADR 038](038-lifecycle-database-budget.md).
 
@@ -238,3 +239,39 @@ the controls add no API and no new state.
   revision while the dialog is open and again right before it sends. The API takes
   no expected revision, so a pause that starts between that read and the resume can
   still be ended by it. An expected revision in the API would close this gap.
+
+## Amendment 2026-12-26: Expected revision
+
+The third API gap from the previous amendment is closed without changing a
+request that omits the new field.
+
+- **Optional `expected_revision`.** `POST /v1/automation/pause` and
+  `POST /v1/automation/resume` accept an optional integer `expected_revision` in
+  their JSON body. The controller checks it in the same fenced transaction as the
+  change, while holding the POP's control row `FOR UPDATE`, before any update or
+  audit insert. A total order therefore decides one winner when two admins send
+  the same revision.
+- **A mismatch is a coded refusal.** A different stored revision answers `409`
+  with `code: "conflict_automation_revision"` and a message naming the stored and
+  expected revisions. The transaction rolls back, so the row and `audit_log` stay
+  exactly as they were; no control row is created for a never-paused POP either.
+  This check runs before the repeat rule: a stale revision is refused even when
+  the POP already has the requested paused or active state.
+- **Omitted keeps the old contract.** Without `expected_revision`, pause and
+  resume apply to the current row with the previous last-writer and repeat
+  behavior, and every existing client keeps working.
+- **Dashboard and CLI send what they showed.** The dashboard sends the revision
+  it displayed for pause and resume, and the server decides, so there is no
+  extra `GET /v1/automation` before a resume. When a `409
+  conflict_automation_revision` arrives, it reads `GET /v1/automation` again,
+  shows who paused in between (or that the state changed again) through the
+  existing dialog, and keeps the typed reason in the field. If that read fails
+  or answers `unknown`, it shows the generic changed message and refreshes
+  health detail, so a retry does not send the old revision again.
+  `prefixdctl automation resume` reads the review once, shows it, and sends the
+  revision of exactly that pause; `prefixdctl automation pause` sends no
+  revision so an emergency pause is never refused. On the coded conflict the
+  CLI reads `GET /v1/automation` once to say nothing was changed, that the
+  pause is another one than the one shown, and who started it and when; if that
+  read fails it names `prefixdctl automation status`. Admins do not pass
+  revision numbers.

@@ -20,6 +20,24 @@ pub struct AutomationControl {
 }
 
 impl AutomationControl {
+    /// Refuse an automation change with a coded conflict when the stored
+    /// revision differs from `expected_revision`. `None` accepts any revision.
+    pub(crate) fn check_expected_revision(
+        &self,
+        expected_revision: Option<i64>,
+    ) -> crate::error::Result<()> {
+        if let Some(expected) = expected_revision.filter(|expected| *expected != self.revision) {
+            return Err(crate::error::PrefixdError::conflict(
+                crate::error::ConflictCause::AutomationRevision,
+                format!(
+                    "automation revision is {}, not the expected {expected}; read GET /v1/automation and repeat",
+                    self.revision
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// A POP without a row was never paused. Only for a read that succeeded: a
     /// failed read is unknown, never this.
     pub fn never_paused(pop: &str) -> Self {
