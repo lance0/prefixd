@@ -152,7 +152,10 @@ async fn conflict_refusal(
             )
         }
         Ok(state) if state["state"] == "active" => {
-            format!("Automation is active now{}.", revision_suffix(&state))
+            return CliError::failure(format!(
+                "{status}: {detail}. Nothing was changed. Automation is already active{}.",
+                revision_suffix(&state)
+            ));
         }
         _ => {
             return CliError::failure(format!(
