@@ -220,6 +220,10 @@ pub struct RouterSessionNews {
     pub established_again: usize,
     pub disabled: usize,
     pub removed: usize,
+    /// True when `router_session_down` cleared with no confirmed-down peers
+    /// tracked on the current speaker target (for example after moving to a
+    /// different speaker target while the incident was open).
+    pub untracked_clearance: bool,
 }
 
 /// Bound and strip control characters from a speaker-provided peer description.
@@ -310,6 +314,15 @@ pub fn format_router_sessions_cleared(
     Some(format!("Router sessions at {pop}: {body}."))
 }
 
+/// Format clearance when `router_session_down` clears on a speaker target that
+/// tracks none of the peers that opened the incident (for example after a
+/// drained target move). Never reports those sessions as established again.
+pub fn format_router_sessions_cleared_untracked(pop: &str) -> String {
+    format!(
+        "Router sessions at {pop}: no down sessions tracked on this speaker target; recovery is not confirmed."
+    )
+}
+
 impl RouterSessionNews {
     /// Detail sentence for an open controller alert, escaping peer descriptions
     /// with `escape_description`.
@@ -338,15 +351,15 @@ impl RouterSessionNews {
     }
 
     fn cleared_suffix(&self, pop: &str) -> String {
-        match format_router_sessions_cleared(
-            pop,
-            self.established_again,
-            self.disabled,
-            self.removed,
-        ) {
-            Some(detail) => format!(". {detail}"),
-            None => String::new(),
+        if let Some(detail) =
+            format_router_sessions_cleared(pop, self.established_again, self.disabled, self.removed)
+        {
+            return format!(". {detail}");
         }
+        if self.untracked_clearance {
+            return format!(". {}", format_router_sessions_cleared_untracked(pop));
+        }
+        String::new()
     }
 
     pub fn has_descriptions(&self) -> bool {

@@ -348,7 +348,12 @@ before a controller restart or takeover still counts.
   again.
 - Only the active fence epoch evaluates and writes; a standby sends nothing and
   stale epochs are rejected. On takeover, adopt the open incident and persisted
-  peers and restart all holds from new samples. Commit peer state changes and
+  peers and restart all holds from new samples. A peer row counts as confirmed
+  down only together with an open controller incident carrying
+  `router_session_down`; an orphaned `confirmed_down` row (for example after a
+  drained speaker target transfer away and back) is treated as armed and not
+  down and cleared on the next commit without resetting running holds on
+  periodic rereads. Commit peer state changes and
   incident transitions in one transaction; after an uncertain write, reread
   both before notifying.
 
@@ -368,4 +373,7 @@ sending `operations.degraded` if another controller cause remains and
 `operations.recovered` on resolution. Resolution text distinguishes peers that
 established again from disabled or removed peers (for example: `Router sessions
 at east: 2 established again; 1 disabled, 1 removed.`) and never calls a
-retired peer healthy or claims router enforcement.
+retired peer healthy or claims router enforcement. If `router_session_down`
+clears on a speaker target that tracks none of the earlier confirmed-down peers
+(for example after a target transfer), resolution text states that no down
+sessions are tracked on this speaker target and recovery is not confirmed.

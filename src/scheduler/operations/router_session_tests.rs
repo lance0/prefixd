@@ -1342,3 +1342,237 @@ async fn postgres_restart_takeover_fence_and_unchanged_pass_zero_writes() {
         recovered.message
     );
 }
+
+/// Drained move to another speaker target with an open `router_session_down`
+/// incident clears the cause on the new target without saying a session is
+/// established again; moving back to the old target (whose row still says
+/// `confirmed_down = true` while no incident is open) must not alert when the
+/// router is Established and must correct the row, and when the router is down
+/// must wait the full hold (including across a 60-second reread) and send
+/// exactly one alert.
+#[tokio::test(start_paused = true)]
+async fn speaker_target_move_away_and_back_with_router_up_and_down() {
+    // Helper to build a controller bound to a specific speaker target_id on the same repo.
+    fn controller_for_target_id(
+        repo: Arc<dyn RepositoryTrait>,
+        pop: &str,
+        target_id: Uuid,
+        reconcile_seconds: u32,
+    ) -> Arc<AppState> {
+        let mut settings: Settings =
+            crate::config::parse_yaml(include_str!("../../../configs/prefixd.yaml")).unwrap();
+        settings.pop = pop.into();
+        settings.bgp.mode = BgpMode::Mock;
+        settings.bgp.rustbgpd = None;
+        settings.mode = OperationMode::Enforced;
+        settings.http.auth.mode = AuthMode::None;
+        settings.timers.reconciliation_interval_seconds = reconcile_seconds;
+        settings.alerting = alerting(vec![webhook("http://127.0.0.1:9/ops".into(), true)]);
+        let target = SpeakerTarget::from_config(&settings.bgp).unwrap();
+        let binding = crate::domain::VerifiedSpeakerBinding::new(pop.into(), target_id, target);
+        AppState::new(
+            settings,
+            Inventory::new(vec![]),
+            Playbooks { playbooks: vec![] },
+            repo,
+            Arc::new(crate::bgp::MockAnnouncer::new()),
+            ".".into(),
+        )
+        .unwrap()
+        .with_speaker_binding(binding)
+        .unwrap()
+    }
+
+    let target_a_id = Uuid::new_v4();
+    let target_b_id = Uuid::new_v4();
+
+    // --- Part 1: move A -> B while incident open -> clears on B without saying established again;
+    // then move B -> A with router Established -> zero alerts, row corrected. ---
+    let repo = Arc::new(MockRepository::new());
+    let state_a = controller_for_target_id(repo.clone(), "east", target_a_id, 30);
+    let mut rig_a = SessionRig::new(state_a);
+
+    rig_a
+        .sample_and_step(Some(Ok(vec![established("192.0.2.1")])))
+        .await
+        .unwrap();
+    pass(30 * SEC).await;
+    rig_a
+        .sample_and_step(Some(Ok(vec![peer(
+            "192.0.2.1",
+            SessionState::Idle,
+            PeerAdminState::MaxPrefixLatched,
+            Some("edge-1"),
+        )])))
+        .await
+        .unwrap();
+    pass(60 * SEC).await;
+    rig_a
+        .sample_and_step(Some(Ok(vec![peer(
+            "192.0.2.1",
+            SessionState::Idle,
+            PeerAdminState::MaxPrefixLatched,
+            Some("edge-1"),
+        )])))
+        .await
+        .unwrap();
+    assert!(open_controller(&*repo, "east").await.is_some());
+    let _opened_a = rig_a.next_alert(0).await;
+
+    // Drained transfer A -> B: controller now starts bound to target B while target A's row remains.
+    let state_b = controller_for_target_id(repo.clone(), "east", target_b_id, 30);
+    let mut rig_b = SessionRig::new(state_b);
+
+    // Target B knows no peers: adopts open incident and clears it after the 60 s hold.
+    rig_b
+        .sample_and_step(Some(Ok(vec![established("192.0.2.9")])))
+        .await
+        .unwrap();
+    assert!(open_controller(&*repo, "east").await.is_some());
+    pass(60 * SEC).await;
+    rig_b
+        .sample_and_step(Some(Ok(vec![established("192.0.2.9")])))
+        .await
+        .unwrap();
+    assert!(open_controller(&*repo, "east").await.is_none());
+    let recovered_b = rig_b.next_alert(0).await;
+    assert_eq!(recovered_b.event_type, AlertEventType::OperationsRecovered);
+    assert_eq!(
+        recovered_b.message,
+        "Operations recovered at east: router session down. \
+         Router sessions at east: no down sessions tracked on this speaker target; recovery is not confirmed."
+    );
+    assert!(
+        !recovered_b
+            .message
+            .to_lowercase()
+            .contains("established again"),
+        "{}",
+        recovered_b.message
+    );
+
+    // Target A's old row still says confirmed_down = true in storage.
+    let stale_a_rows = repo
+        .router_session_peers("east", target_a_id)
+        .await
+        .unwrap();
+    assert_eq!(stale_a_rows.len(), 1);
+    assert!(stale_a_rows[0].confirmed_down);
+
+    // Transfer back B -> A (reusing target A's target_id) with router 192.0.2.1 Established.
+    let state_a_up = controller_for_target_id(repo.clone(), "east", target_a_id, 30);
+    let mut rig_a_up = SessionRig::new(state_a_up);
+    rig_a_up
+        .sample_and_step(Some(Ok(vec![established("192.0.2.1")])))
+        .await
+        .unwrap();
+    pass(30 * SEC).await;
+    rig_a_up
+        .sample_and_step(Some(Ok(vec![established("192.0.2.1")])))
+        .await
+        .unwrap();
+    assert!(
+        open_controller(&*repo, "east").await.is_none(),
+        "an orphaned confirmed_down row must not open an incident for an Established router"
+    );
+    assert_eq!(rig_a_up.evaluator.queued, 0);
+    let corrected = repo
+        .router_session_peers("east", target_a_id)
+        .await
+        .unwrap();
+    assert_eq!(corrected.len(), 1);
+    assert!(!corrected[0].confirmed_down);
+    assert_eq!(corrected[0].down_state, None);
+    assert_eq!(corrected[0].description, None);
+
+    // --- Part 2: transfer back B -> A with router DOWN and a 120 s hold
+    // (reconciliation_interval_seconds = 60, crossing the 60-second reread).
+    // Must wait the full 120 s hold and send exactly one alert. ---
+    let repo2 = Arc::new(MockRepository::new());
+    let target_a2_id = Uuid::new_v4();
+    let state_a2 = controller_for_target_id(repo2.clone(), "east", target_a2_id, 60);
+    // Seed the orphaned confirmed_down = true row on target A with no open incident.
+    repo2.seed_router_session_peer(
+        "east",
+        target_a2_id,
+        RouterSessionPeer {
+            peer_address: "192.0.2.1".into(),
+            confirmed_down: true,
+            down_state: Some("max_prefix_latched".into()),
+            description: Some("edge-1".into()),
+        },
+    );
+
+    let mut rig_a2 = SessionRig::new(state_a2);
+    // t = 0: router is down -> treated as armed and not down; full 120 s hold starts.
+    rig_a2
+        .sample_and_step(Some(Ok(vec![down(
+            "192.0.2.1",
+            SessionState::Active,
+            Some("edge-1"),
+        )])))
+        .await
+        .unwrap();
+    assert!(open_controller(&*repo2, "east").await.is_none());
+    assert_eq!(rig_a2.evaluator.queued, 0);
+
+    // Even if storage still held confirmed_down = true when the 60-second periodic
+    // reread runs, the reread must NOT reset the running down hold.
+    repo2.seed_router_session_peer(
+        "east",
+        target_a2_id,
+        RouterSessionPeer {
+            peer_address: "192.0.2.1".into(),
+            confirmed_down: true,
+            down_state: Some("max_prefix_latched".into()),
+            description: Some("edge-1".into()),
+        },
+    );
+    pass(60 * SEC).await;
+    rig_a2
+        .sample_and_step(Some(Ok(vec![down(
+            "192.0.2.1",
+            SessionState::Connect,
+            Some("edge-1"),
+        )])))
+        .await
+        .unwrap();
+    assert!(
+        open_controller(&*repo2, "east").await.is_none(),
+        "halfway through 120 s hold must not open early"
+    );
+    assert_eq!(rig_a2.evaluator.queued, 0);
+
+    // t = 119 s: still inside full 120 s hold.
+    pass(59 * SEC).await;
+    rig_a2
+        .sample_and_step(Some(Ok(vec![down(
+            "192.0.2.1",
+            SessionState::Idle,
+            Some("edge-1"),
+        )])))
+        .await
+        .unwrap();
+    assert!(open_controller(&*repo2, "east").await.is_none());
+    assert_eq!(rig_a2.evaluator.queued, 0);
+
+    // t = 120 s: full hold complete (not reset by the 60 s reread) -> opens with exactly one alert.
+    pass(SEC).await;
+    rig_a2
+        .sample_and_step(Some(Ok(vec![down(
+            "192.0.2.1",
+            SessionState::Active,
+            Some("edge-1"),
+        )])))
+        .await
+        .unwrap();
+    let incident2 = open_controller(&*repo2, "east").await.unwrap();
+    assert_eq!(incident2.causes, vec![CAUSE_ROUTER_SESSION_DOWN]);
+    assert_eq!(
+        incident2.detail.as_deref(),
+        Some("Router sessions at east: 1 down (192.0.2.1 (edge-1))")
+    );
+    assert_eq!(rig_a2.evaluator.queued, 1);
+    let alert2 = rig_a2.next_alert(0).await;
+    assert_eq!(alert2.event_type, AlertEventType::OperationsDegraded);
+}

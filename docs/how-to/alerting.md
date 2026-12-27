@@ -823,6 +823,10 @@ Operations recovered at east: router session down. Router sessions at east: 2 es
 ```
 
 Disabled and removed peers are never reported as established again or healthy.
+If the controller moves to a different speaker target while
+`router_session_down` is open, the cause clears after the hold without
+reporting earlier sessions as established again (`no down sessions tracked on
+this speaker target; recovery is not confirmed`).
 
 ## Send a test alert
 

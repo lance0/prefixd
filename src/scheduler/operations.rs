@@ -216,8 +216,8 @@ pub(super) fn speaker(
         snapshot.peer_sessions_sequence = snapshot.peer_sessions_sequence.wrapping_add(1);
         let sequence = snapshot.peer_sessions_sequence;
         snapshot.peer_sessions = Some(match (result, sample_peers) {
-            (None, _) => PeerSessionsSample::Unsupported { sequence, observed },
-            (Some(Err(_)), _) => PeerSessionsSample::Failed { sequence, observed },
+            (None, _) => PeerSessionsSample::Unsupported { sequence },
+            (Some(Err(_)), _) => PeerSessionsSample::Failed { sequence },
             (Some(Ok(_)), Some(peers)) => PeerSessionsSample::Observed {
                 sequence,
                 observed,
@@ -820,29 +820,8 @@ impl IncidentEvaluator {
         }
     }
 
-    /// Read all open rows for the POP under a short deadline. `stop` abandons it.
-    #[cfg(test)]
-    async fn read_open(
-        state: &AppState,
-        stop: &watch::Receiver<bool>,
-    ) -> crate::error::Result<Vec<OperationsIncident>> {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let read = async {
-            let repo = state.repo.clone().for_bounded_reads(deadline)?;
-            repo.open_operations_incidents(&state.settings.pop).await
-        };
-        let mut stop = stop.clone();
-        tokio::select! {
-            biased;
-            _ = stop.wait_for(|stop| *stop) => Err(PrefixdError::ShuttingDown),
-            read = tokio::time::timeout_at(deadline, read) => {
-                read.map_err(|_| PrefixdError::DatabaseBudgetExceeded)?
-            }
-        }
-    }
-
     /// Read open incidents and (when bound to a speaker target) persisted
-    /// router peers under one short deadline.
+    /// router peers under one short deadline. `stop` abandons it.
     async fn read_state(
         state: &AppState,
         target_id: Option<Uuid>,
@@ -908,7 +887,13 @@ impl IncidentEvaluator {
                 .map(|(open, peers)| {
                     self.adopt(open);
                     if let Some(peers) = peers {
-                        self.router_sessions.adopt_peers(peers);
+                        let has_open_router_cause = self
+                            .controller
+                            .recorded_causes
+                            .iter()
+                            .any(|cause| cause == CAUSE_ROUTER_SESSION_DOWN);
+                        self.router_sessions
+                            .adopt_peers(peers, has_open_router_cause);
                     }
                     self.controller.last_reread = Some(now);
                     self.detector.last_reread = Some(now);
@@ -933,7 +918,7 @@ impl IncidentEvaluator {
         for kind in OperationsIncidentKind::ALL {
             if kind == OperationsIncidentKind::Controller {
                 let step_now = Instant::now();
-                let router_eval = self.router_sessions.evaluate(
+                let mut router_eval = self.router_sessions.evaluate(
                     pop,
                     target_id,
                     effective_peer_sample.as_ref(),
@@ -945,13 +930,28 @@ impl IncidentEvaluator {
                 signals.router_session_hold_satisfied = router_eval.hold_satisfied;
                 signals.complete &= router_eval.read_complete;
                 let action = self.decide_kind(kind, &signals, step_now, recovery_hold);
+                let had_recorded_router_cause = self
+                    .controller
+                    .recorded_causes
+                    .iter()
+                    .any(|cause| cause == CAUSE_ROUTER_SESSION_DOWN);
+                let router_cleared = had_recorded_router_cause
+                    && match &action {
+                        IncidentAction::Resolve(_) => true,
+                        IncidentAction::Upsert(causes) => !causes
+                            .iter()
+                            .any(|cause| cause == CAUSE_ROUTER_SESSION_DOWN),
+                        IncidentAction::None => false,
+                    };
+                if router_cleared && router_eval.cleared_detail.is_none() {
+                    router_eval.news.untracked_clearance = true;
+                    router_eval.cleared_detail =
+                        Some(crate::domain::format_router_sessions_cleared_untracked(pop));
+                }
                 let detail_only_update = matches!(action, IncidentAction::None)
                     && self.controller.incident_id.is_some()
-                    && self
-                        .controller
-                        .recorded_causes
-                        .iter()
-                        .any(|cause| cause == CAUSE_ROUTER_SESSION_DOWN)
+                    && had_recorded_router_cause
+                    && router_eval.open_detail.is_some()
                     && router_eval.open_detail != self.controller.recorded_detail;
                 let peer_changes = target_id
                     .map(|_| &router_eval.changes)
@@ -1295,28 +1295,20 @@ fn effective_peer_sample(snapshot: &Snapshot) -> Option<PeerSessionsSample> {
     match snapshot.speaker {
         None => None,
         Some(SpeakerSample::Unsupported(_)) => Some(match &snapshot.peer_sessions {
-            Some(PeerSessionsSample::Unsupported { sequence, observed }) => {
-                PeerSessionsSample::Unsupported {
-                    sequence: *sequence,
-                    observed: *observed,
-                }
-            }
+            Some(PeerSessionsSample::Unsupported { sequence }) => PeerSessionsSample::Unsupported {
+                sequence: *sequence,
+            },
             _ => PeerSessionsSample::Unsupported {
                 sequence: snapshot.peer_sessions_sequence,
-                observed: Instant::now(),
             },
         }),
         Some(SpeakerSample::Observed(stream)) if stream.failures > 0 => {
             Some(match &snapshot.peer_sessions {
-                Some(PeerSessionsSample::Failed { sequence, observed }) => {
-                    PeerSessionsSample::Failed {
-                        sequence: *sequence,
-                        observed: *observed,
-                    }
-                }
+                Some(PeerSessionsSample::Failed { sequence }) => PeerSessionsSample::Failed {
+                    sequence: *sequence,
+                },
                 _ => PeerSessionsSample::Failed {
                     sequence: snapshot.peer_sessions_sequence,
-                    observed: stream.observed,
                 },
             })
         }
@@ -1618,7 +1610,7 @@ pub(super) mod incident_evaluator_tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let (_sender, stop) = watch::channel(false);
         assert!(matches!(
-            IncidentEvaluator::read_open(&state, &stop).await,
+            IncidentEvaluator::read_state(&state, None, &stop).await,
             Err(PrefixdError::DatabaseBudgetExceeded)
         ));
     }
@@ -1639,7 +1631,7 @@ pub(super) mod incident_evaluator_tests {
         let (_sender, stop) = watch::channel(false);
         tokio::time::pause();
         assert!(matches!(
-            IncidentEvaluator::read_open(&state, &stop).await,
+            IncidentEvaluator::read_state(&state, None, &stop).await,
             Err(PrefixdError::Database(sqlx::Error::PoolTimedOut))
         ));
         tokio::time::resume();

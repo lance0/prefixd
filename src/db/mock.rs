@@ -1175,6 +1175,20 @@ impl MockRepository {
             .count()
     }
 
+    /// Seed or overwrite one persisted `router_session_peers` row directly.
+    #[cfg(test)]
+    pub fn seed_router_session_peer(
+        &self,
+        pop: &str,
+        target_id: Uuid,
+        peer: crate::domain::RouterSessionPeer,
+    ) {
+        self.router_session_peers.lock().unwrap().insert(
+            (pop.to_string(), target_id, peer.peer_address.clone()),
+            peer,
+        );
+    }
+
     fn detector_event_ids(&self) -> std::collections::HashSet<Uuid> {
         self.events
             .lock()

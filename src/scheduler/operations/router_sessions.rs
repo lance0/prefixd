@@ -23,11 +23,9 @@ use super::ConditionSignal;
 pub(crate) enum PeerSessionsSample {
     Unsupported {
         sequence: u64,
-        observed: Instant,
     },
     Failed {
         sequence: u64,
-        observed: Instant,
     },
     Observed {
         sequence: u64,
@@ -36,33 +34,30 @@ pub(crate) enum PeerSessionsSample {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RetireReason {
-    Disabled,
-    Removed,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TrackedPeer {
     confirmed_down: bool,
     down_state: Option<String>,
     description: Option<String>,
+    /// True when PostgreSQL still holds `confirmed_down = true` for this peer
+    /// even though no controller incident currently carries `router_session_down`.
+    /// Cleared in the next peer commit without resetting running holds.
+    needs_persist_clear: bool,
     down_since: Option<Instant>,
     recovery_since: Option<Instant>,
     retire_since: Option<Instant>,
-    retire_reason: Option<RetireReason>,
 }
 
 impl TrackedPeer {
-    fn from_row(row: RouterSessionPeer) -> Self {
+    fn from_row(row: RouterSessionPeer, needs_persist_clear: bool) -> Self {
         Self {
             confirmed_down: row.confirmed_down,
             down_state: row.down_state,
             description: row.description,
+            needs_persist_clear,
             down_since: None,
             recovery_since: None,
             retire_since: None,
-            retire_reason: None,
         }
     }
 
@@ -76,7 +71,19 @@ impl TrackedPeer {
         self.down_since = None;
         self.recovery_since = None;
         self.retire_since = None;
-        self.retire_reason = None;
+    }
+}
+
+fn normalize_adopted_peer(row: RouterSessionPeer, orphaned_confirmed: bool) -> RouterSessionPeer {
+    if orphaned_confirmed {
+        RouterSessionPeer {
+            peer_address: row.peer_address,
+            confirmed_down: false,
+            down_state: None,
+            description: None,
+        }
+    } else {
+        row
     }
 }
 
@@ -123,15 +130,29 @@ impl RouterSessionTracker {
         self.cleared_in_episode.clear();
     }
 
-    /// Adopt persisted armed/confirmed peers from PostgreSQL. On initial load
-    /// or after an uncertain write (`!loaded`), every hold starts fresh from
-    /// new samples; on periodic reread (`loaded`), unchanged peers keep their
-    /// running holds.
-    pub(super) fn adopt_peers(&mut self, rows: Vec<RouterSessionPeer>) {
+    /// Adopt persisted armed/confirmed peers from PostgreSQL. A peer is
+    /// confirmed down only together with an open controller incident that has
+    /// `router_session_down`; any orphaned `confirmed_down` row is treated as
+    /// armed and not down and queued to be cleared on the next commit. On
+    /// initial load or after an uncertain write (`!loaded`), every hold starts
+    /// fresh from new samples; on periodic reread (`loaded`), unchanged peers
+    /// (after normalizing any orphaned row) keep their running holds.
+    pub(super) fn adopt_peers(
+        &mut self,
+        rows: Vec<RouterSessionPeer>,
+        has_open_router_cause: bool,
+    ) {
         if !self.loaded {
             self.peers = rows
                 .into_iter()
-                .map(|row| (row.peer_address.clone(), TrackedPeer::from_row(row)))
+                .map(|row| {
+                    let orphaned = row.confirmed_down && !has_open_router_cause;
+                    let effective = normalize_adopted_peer(row, orphaned);
+                    (
+                        effective.peer_address.clone(),
+                        TrackedPeer::from_row(effective, orphaned),
+                    )
+                })
                 .collect();
             self.last_observed_at = None;
             self.loaded = true;
@@ -139,10 +160,15 @@ impl RouterSessionTracker {
         }
         let mut adopted = BTreeMap::new();
         for row in rows {
-            let key = row.peer_address.clone();
+            let orphaned = row.confirmed_down && !has_open_router_cause;
+            let effective = normalize_adopted_peer(row, orphaned);
+            let key = effective.peer_address.clone();
             let entry = match self.peers.remove(&key) {
-                Some(existing) if existing.matches_row(&row) => existing,
-                _ => TrackedPeer::from_row(row),
+                Some(mut existing) if existing.matches_row(&effective) => {
+                    existing.needs_persist_clear = orphaned;
+                    existing
+                }
+                _ => TrackedPeer::from_row(effective, orphaned),
             };
             adopted.insert(key, entry);
         }
@@ -217,6 +243,7 @@ impl RouterSessionTracker {
                     established_again,
                     disabled,
                     removed,
+                    untracked_clearance: false,
                 },
             }
         };
@@ -274,6 +301,7 @@ impl RouterSessionTracker {
                             established_again,
                             disabled,
                             removed,
+                            untracked_clearance: false,
                         },
                     };
                 }
@@ -313,13 +341,20 @@ impl RouterSessionTracker {
                             tracked.down_since = None;
                             tracked.recovery_since = None;
                             let since = *tracked.retire_since.get_or_insert(*observed);
-                            tracked.retire_reason = Some(RetireReason::Disabled);
                             if observed.duration_since(since) >= hold {
                                 retired_now.push((
                                     peer_name.to_string(),
                                     tracked.confirmed_down,
                                     RouterSessionClearance::Disabled,
                                 ));
+                            } else if tracked.needs_persist_clear {
+                                tracked.needs_persist_clear = false;
+                                changes.upserts.push(RouterSessionPeer {
+                                    peer_address: peer_name.to_string(),
+                                    confirmed_down: false,
+                                    down_state: None,
+                                    description: None,
+                                });
                             }
                         }
                         continue;
@@ -333,10 +368,10 @@ impl RouterSessionTracker {
                                         confirmed_down: false,
                                         down_state: None,
                                         description: None,
+                                        needs_persist_clear: false,
                                         down_since: None,
                                         recovery_since: None,
                                         retire_since: None,
-                                        retire_reason: None,
                                     },
                                 );
                                 changes.upserts.push(RouterSessionPeer {
@@ -348,16 +383,25 @@ impl RouterSessionTracker {
                             }
                             Some(tracked) if !tracked.confirmed_down => {
                                 tracked.clear_timers();
+                                if tracked.needs_persist_clear {
+                                    tracked.needs_persist_clear = false;
+                                    changes.upserts.push(RouterSessionPeer {
+                                        peer_address: peer_name.to_string(),
+                                        confirmed_down: false,
+                                        down_state: None,
+                                        description: None,
+                                    });
+                                }
                             }
                             Some(tracked) => {
                                 tracked.down_since = None;
                                 tracked.retire_since = None;
-                                tracked.retire_reason = None;
                                 let since = *tracked.recovery_since.get_or_insert(*observed);
                                 if observed.duration_since(since) >= hold {
                                     tracked.confirmed_down = false;
                                     tracked.down_state = None;
                                     tracked.description = None;
+                                    tracked.needs_persist_clear = false;
                                     tracked.clear_timers();
                                     changes.upserts.push(RouterSessionPeer {
                                         peer_address: peer_name.to_string(),
@@ -385,13 +429,13 @@ impl RouterSessionTracker {
                     let down_state = status.admin_state.down_state_name().map(str::to_owned);
                     let description = sanitize_peer_description(status.description.as_deref());
                     tracked.retire_since = None;
-                    tracked.retire_reason = None;
                     if !tracked.confirmed_down {
                         let since = *tracked.down_since.get_or_insert(*observed);
                         if observed.duration_since(since) >= hold {
                             tracked.confirmed_down = true;
                             tracked.down_state = down_state.clone();
                             tracked.description = description.clone();
+                            tracked.needs_persist_clear = false;
                             tracked.clear_timers();
                             next_cleared.remove(peer_name);
                             changes.upserts.push(RouterSessionPeer {
@@ -399,6 +443,14 @@ impl RouterSessionTracker {
                                 confirmed_down: true,
                                 down_state,
                                 description,
+                            });
+                        } else if tracked.needs_persist_clear {
+                            tracked.needs_persist_clear = false;
+                            changes.upserts.push(RouterSessionPeer {
+                                peer_address: peer_name.to_string(),
+                                confirmed_down: false,
+                                down_state: None,
+                                description: None,
                             });
                         }
                     } else {
@@ -427,13 +479,20 @@ impl RouterSessionTracker {
                         tracked.down_since = None;
                         tracked.recovery_since = None;
                         let since = *tracked.retire_since.get_or_insert(*observed);
-                        tracked.retire_reason = Some(RetireReason::Removed);
                         if observed.duration_since(since) >= hold {
                             retired_now.push((
                                 peer_name,
                                 tracked.confirmed_down,
                                 RouterSessionClearance::Removed,
                             ));
+                        } else if tracked.needs_persist_clear {
+                            tracked.needs_persist_clear = false;
+                            changes.upserts.push(RouterSessionPeer {
+                                peer_address: peer_name,
+                                confirmed_down: false,
+                                down_state: None,
+                                description: None,
+                            });
                         }
                     }
                 }
@@ -479,6 +538,7 @@ impl RouterSessionTracker {
                         established_again,
                         disabled,
                         removed,
+                        untracked_clearance: false,
                     },
                 }
             }

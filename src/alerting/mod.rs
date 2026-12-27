@@ -453,6 +453,7 @@ impl Alert {
                     established_again: router_sessions.established_again,
                     disabled: router_sessions.disabled,
                     removed: router_sessions.removed,
+                    untracked_clearance: router_sessions.untracked_clearance,
                 })
             } else {
                 None
@@ -6379,6 +6380,7 @@ destinations:
         established_again: 0,
         disabled: 0,
         removed: 0,
+        untracked_clearance: false,
     };
 
     fn operations_incident(resolved: bool) -> crate::domain::OperationsIncident {
@@ -7101,6 +7103,7 @@ destinations:
                 established_again: 2,
                 disabled: 1,
                 removed: 1,
+                untracked_clearance: false,
             },
         );
         assert_eq!(
@@ -7115,6 +7118,7 @@ destinations:
                 established_again: 0,
                 disabled: 1,
                 removed: 0,
+                untracked_clearance: false,
             },
         );
         assert_eq!(
@@ -7123,5 +7127,19 @@ destinations:
         );
         assert!(!disabled_only.message.contains("established again"));
         assert!(!disabled_only.message.contains("connected again"));
+
+        let untracked = Alert::operations_incident(
+            &resolved_incident,
+            &NO_NEWS,
+            &RouterSessionNews {
+                untracked_clearance: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            untracked.message,
+            "Operations recovered at east: router session down. Router sessions at east: no down sessions tracked on this speaker target; recovery is not confirmed."
+        );
+        assert!(!untracked.message.contains("established again"));
     }
 }
