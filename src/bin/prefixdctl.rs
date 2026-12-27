@@ -6686,12 +6686,12 @@ mod tests {
             let (base, server) = stalling_server(None, in_body, reached.clone()).await;
             let client = Client::new(base, None).unwrap();
             let request = client.get::<serde_json::Value>("/v1/events");
+            let started = tokio::time::Instant::now();
             tokio::pin!(request);
             tokio::select! {
                 result = &mut request => panic!("finished before the server stalled: {result:?}"),
                 () = reached.notified() => {}
             }
-            let started = tokio::time::Instant::now();
             tokio::time::pause();
             let result = tokio::time::timeout(READ_TIMEOUT * 2, &mut request)
                 .await
@@ -6726,12 +6726,12 @@ mod tests {
                 },
                 OutputFormat::Table,
             );
+            let started = tokio::time::Instant::now();
             tokio::pin!(pause);
             tokio::select! {
                 result = &mut pause => panic!("finished before the server stalled: {result:?}"),
                 () = reached.notified() => {}
             }
-            let started = tokio::time::Instant::now();
             tokio::time::pause();
             let result = tokio::time::timeout(CHANGE_TIMEOUT * 2, &mut pause)
                 .await
@@ -6819,12 +6819,12 @@ mod tests {
                         format,
                         &mut out,
                     );
+                    let started = tokio::time::Instant::now();
                     tokio::pin!(command);
                     tokio::select! {
                         result = &mut command => panic!("finished before the second batch stalled: {result:?}"),
                         () = reached.notified() => {}
                     }
-                    let started = tokio::time::Instant::now();
                     tokio::time::pause();
                     let result = tokio::time::timeout(CHANGE_TIMEOUT * 2, &mut command)
                         .await
