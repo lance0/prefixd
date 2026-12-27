@@ -13,7 +13,8 @@
     "minimum": "0.88.0",
     "qualified": [
       "0.88.0",
-      "0.90.3"
+      "0.90.3",
+      "0.90.4"
     ]
   },
   "releases": {
@@ -132,6 +133,16 @@
               "when": "before",
               "text": "Ensure incident clients accept router_session_down and optional detail.",
               "guide": "docs/how-to/upgrading.md#router-session-alerts-and-migration-047"
+            },
+            {
+              "when": "after",
+              "text": "A plain docker compose up -d with the new Compose file can restart the speaker, so schedule it for a quiet window.",
+              "guide": "docs/how-to/upgrading.md#docker-compose-upgrade"
+            },
+            {
+              "when": "after",
+              "text": "Move rustbgpd to 0.90.4 when a BGP session restart is safe.",
+              "guide": "docs/how-to/upgrading.md#move-rustbgpd-to-0904"
             },
             {
               "when": "after",

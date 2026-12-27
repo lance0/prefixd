@@ -557,8 +557,13 @@ async fn shutdown_signal() {
 }
 
 #[cfg(test)]
+#[path = "../tests/common/log_capture.rs"]
+mod test_support;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{CapturedLogs, capture};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const ALL_TASK_NAMES: [&str; 6] = [
@@ -569,32 +574,6 @@ mod tests {
         "lease renewal",
         "scrubber controller",
     ];
-
-    #[derive(Clone, Default)]
-    struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl LogBuffer {
-        fn text(&self) -> String {
-            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-        }
-    }
-
-    impl std::io::Write for LogBuffer {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
-        type Writer = Self;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
 
     fn spawn_pending() -> tokio::task::JoinHandle<()> {
         tokio::spawn(std::future::pending::<()>())
@@ -662,12 +641,12 @@ mod tests {
                     Some(handles.remove(0)),
                     Some(handles.remove(0)),
                 );
-                let logs = LogBuffer::default();
+                let logs = CapturedLogs::default();
                 let subscriber = tracing_subscriber::fmt()
                     .with_ansi(false)
                     .with_writer(logs.clone())
                     .finish();
-                let _guard = tracing::subscriber::set_default(subscriber);
+                let _guard = capture(subscriber);
                 let server = std::future::pending::<anyhow::Result<()>>();
                 let result = tokio::time::timeout(
                     Duration::from_secs(1),
@@ -762,12 +741,12 @@ mod tests {
             Some(lease),
             Some(tokio::spawn(async {})),
         );
-        let logs = LogBuffer::default();
+        let logs = CapturedLogs::default();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
             .with_writer(logs.clone())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = capture(subscriber);
         tokio::time::timeout(
             Duration::from_secs(1),
             serve_with_supervision(async { Ok(()) }, tasks, || true),

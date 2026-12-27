@@ -349,7 +349,7 @@ complete RPC attempts are bounded separately.
 
 `proto/rustbgpd.proto` is the unmodified `rustbgpd.proto` asset of the
 rustbgpd `v0.88.0` release. prefixd uses nothing that
-v0.89 to v0.90.3 add. `just proto` checks the file offline against the
+v0.89 to v0.90.4 add. `just proto` checks the file offline against the
 release checksum.
 This is a protocol baseline, not
 proof that an arbitrary binary reporting that version has passed the deployment
@@ -389,9 +389,11 @@ never reconnects no longer holds selection. `MarkReplayComplete` releases only
 the separate End-of-RIB replay grace window. The shipped config's commented
 example neighbor sets `graceful_restart = false`; keep it off on peers that do
 not support Graceful Restart, and enable it only on real peers that support it.
-With Graceful Restart on, use v0.90.3: on v0.88.0, a FlowSpec rule
+With Graceful Restart on, use v0.90.4: on v0.88.0, a FlowSpec rule
 or host blackhole removed around that hold
-[can stay at a router until it ends](../how-to/upgrading.md#move-rustbgpd-to-0903).
+[can stay at a router until it ends](../how-to/upgrading.md#move-rustbgpd-to-0903),
+and on v0.90.3 a slow-reading client receiving its first table in pages
+[could keep a withdrawn FlowSpec rule while other routes kept changing](../how-to/upgrading.md#move-rustbgpd-to-0904).
 v0.90.1 fixes the v0.90.0 limits after a planned restart for clients with both
 IPv4 and IPv6 and very large tables: first tables go out in pages, and a client
 no longer keeps a withdrawn route when its first table stops early. With
@@ -422,7 +424,7 @@ rule as its own only when owner, key, community and revision match a durable
 row. Any other destination-less local rule, guarded by another owner or
 unowned, is an occupied key that affects every victim of its family, or of both
 families when it has no prefix component. The speaker contract is unchanged;
-the released fixtures cover it on v0.88.0 and v0.90.3.
+the released fixtures cover it on v0.88.0, v0.90.3 and v0.90.4.
 
 [Manual scrubber diversion](../how-to/scrubber-diversion.md) is disabled by
 default. It requires configured per-POP profiles, qualified forwarding and export
@@ -517,11 +519,11 @@ safely. This does not change route injection or withdrawal. See the
 ## Released controller qualification
 
 The scoped controller promotion is released: v0.88.0 is the minimum controller
-contract version, for global and VPN paths alike. Compose pins v0.90.3, which is
+contract version, for global and VPN paths alike. Compose pins v0.90.4, which is
 also the default local fixture version. CI runs the lifecycle, TTL and restart
 suite against each released image in
 [releases.json](../../tests/fixtures/rustbgpd/releases.json), the qualified
-releases: v0.88.0 and v0.90.3. It also checks that startup refuses the
+releases: v0.88.0, v0.90.3 and v0.90.4. It also checks that startup refuses the
 released v0.87.0 image. Image OCI source revisions match the dereferenced
 release-tag commits. This qualifies the local controller boundary on Linux
 amd64, independently of router interoperability.
@@ -531,6 +533,7 @@ Run the same isolated suite locally with Docker available:
 ```bash
 PREFIXD_RUSTBGPD_TEST_VERSION=0.88.0 scripts/test-rustbgpd.sh
 PREFIXD_RUSTBGPD_TEST_VERSION=0.90.3 scripts/test-rustbgpd.sh
+PREFIXD_RUSTBGPD_TEST_VERSION=0.90.4 scripts/test-rustbgpd.sh
 # each run includes the v0.87.0 refusal
 ```
 

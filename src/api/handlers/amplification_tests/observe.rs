@@ -167,7 +167,7 @@ async fn a_corroborating_signal_never_passes_a_group_for_an_observing_playbook()
             let pop = &f.state.settings.pop;
             for paused in [true, false] {
                 f.repo
-                    .set_automation(pop, paused, "admin", Some("maintenance"), None)
+                    .set_automation(pop, paused, "admin", Some("maintenance"), None, None)
                     .await
                     .unwrap();
                 corroborate(&f).await;
