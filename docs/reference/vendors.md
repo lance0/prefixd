@@ -1058,8 +1058,9 @@ profile selection does not change it.
 To investigate the historical GoBGP path on a **fresh, isolated** test deployment:
 
 ```bash
-# Replace the documentation peer in configs/gobgp.conf before starting.
-# GoBGP listens on BGP port 179, AS 65010; its RPC port is private.
+# Add a neighbor to configs/gobgp.conf before starting; the file has a
+# commented example. GoBGP listens on BGP port 179, AS 65010; its RPC port is
+# private.
 
 # Start the explicit compatibility profile; do not enable rustbgpd alongside it.
 docker compose --profile gobgp up -d --pull always --no-build

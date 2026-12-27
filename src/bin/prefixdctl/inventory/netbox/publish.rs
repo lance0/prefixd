@@ -102,7 +102,7 @@ fn admin_required() -> CliError {
 
 async fn reload(client: &Client, text: &str) -> Result<Option<CliError>, CliError> {
     let resp = client
-        .post_response("/v1/config/reload", &serde_json::json!({}))
+        .post_change_response("/v1/config/reload", &serde_json::json!({}))
         .await?;
     if resp.status() == reqwest::StatusCode::FORBIDDEN {
         return Ok(Some(admin_required()));

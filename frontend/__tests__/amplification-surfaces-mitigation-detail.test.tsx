@@ -288,7 +288,7 @@ describe("manual rule dialog", () => {
     fireEvent.submit(within(dialog).getByLabelText(/^Reason/).closest("form")!)
     await waitFor(() => expect(router?.push).toHaveBeenCalledWith(`/mitigations/${sourcePortRule.mitigation_id}`))
     expect(JSON.parse(controller.calls("POST", "/v1/mitigations")[0].body ?? "")).toEqual({
-      victim_ip: "203.0.113.10", protocol: "udp", action: "discard", ttl_seconds: 300,
+      victim_ip: "203.0.113.10", protocol: "udp", action: "discard", ttl_seconds: 1800,
       reason: "NTP and CLDAP reflection", src_prefix: "198.51.100.0/24", src_ports: [389, 123],
     })
   })
@@ -318,7 +318,7 @@ describe("manual rule dialog", () => {
     const preview = screen.getByRole("region", { name: "What will be added" })
     expect(preview).toHaveTextContent("match destination 203.0.112.0/22 protocol udp destination-port 443 then rate-limit 8.0 Mbps")
     expect(preview).toHaveTextContent("Limit UDP port 443 to 8 Mbps")
-    expect(preview).toHaveTextContent("Ends after 5 minutes")
+    expect(preview).toHaveTextContent(/Ends at .+, after 30 minutes/)
     expect(preview).toHaveTextContent("across the whole destination")
     fill(/^Destination ports/, "invalid")
     expect(preview).toHaveTextContent("Enter a destination and an action to see the rule.")
@@ -329,7 +329,7 @@ describe("manual rule dialog", () => {
     expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
     fireEvent.click(screen.getByRole("button", { name: "Create anyway" }))
     await waitFor(() => expect(router.push).toHaveBeenCalledWith("/mitigations/subnet"))
-    expect(JSON.parse(controller.calls("POST", "/v1/mitigations")[0].body ?? "")).toMatchObject({ victim_ip: "203.0.112.0/22", protocol: "udp", dst_ports: [443], action: "police", rate_bps: 8_000_000, ttl_seconds: 300 })
+    expect(JSON.parse(controller.calls("POST", "/v1/mitigations")[0].body ?? "")).toMatchObject({ victim_ip: "203.0.112.0/22", protocol: "udp", dst_ports: [443], action: "police", rate_bps: 8_000_000, ttl_seconds: 1800 })
   })
 
   it("names the source on the panel and page without offering history for any destination", async () => {

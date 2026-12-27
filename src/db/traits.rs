@@ -1193,10 +1193,11 @@ pub trait RepositoryTrait: Send + Sync {
         group: &SignalGroup,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<SignalGroup>;
-    /// Refresh open groups without writing a pass. Resolution changes only status and wins over expiry.
+    /// Recompute from locked membership. Resolution changes only status and wins over expiry.
     async fn update_signal_group(
         &self,
         group: &SignalGroup,
+        refresh: crate::db::GroupRefresh,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()>;
     /// Publish a fresh pass only if the name and the stamp read still match. Holds every
@@ -1207,6 +1208,7 @@ pub trait RepositoryTrait: Send + Sync {
     async fn corroborate_signal_group(
         &self,
         group: &SignalGroup,
+        half_life: u32,
         fingerprint: &[u8; 32],
         gates: &[AutomationGate<'_>],
         whole_group: bool,

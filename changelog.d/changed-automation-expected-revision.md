@@ -6,5 +6,6 @@
   answer `409 conflict_automation_revision` without changing the row or writing
   an audit entry when the POP's revision changed meanwhile. Without the field
   the request behaves as before. The dashboard shows who paused in between and
-  keeps the typed reason. See the [API
+  keeps the typed reason; the CLI reads the current state after the refusal to
+  show who paused and why. See the [API
   reference](../docs/reference/api.md#automation-pause).

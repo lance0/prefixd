@@ -672,8 +672,8 @@ still apply. None of these cancels a running query after 25 seconds. A proxy
 that keeps acknowledging traffic needs its own client disconnect policy.
 
 The published port suits iBGP and IPv4 eBGP routers several hops away. For eBGP
-across hops, set multihop on both sides. In `configs/gobgp.conf`, inside that
-neighbor:
+across hops, set multihop on both sides. Add a neighbor to `configs/gobgp.conf`
+and put this inside it:
 
 ```toml
   [neighbors.ebgp-multihop.config]
@@ -728,7 +728,7 @@ second MAC address on the port.
 
 ### GoBGP Configuration
 
-`configs/gobgp.conf`:
+Add a neighbor to `configs/gobgp.conf`:
 
 ```toml
 [global.config]

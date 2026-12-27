@@ -204,10 +204,9 @@ async fn an_observing_playbook_changes_nothing_real_on_any_ingest_route() {
 /// Startup logs the takeover warning of a hand-edited file and keeps going.
 #[tokio::test]
 async fn startup_warns_what_may_take_over() {
-    use tokio::io::{AsyncBufReadExt, BufReader};
     let ctx = common::TestContext::new().await;
     let mut settings = ctx.state.settings.clone();
-    settings.http.listen = "127.0.0.1:0".into();
+    common::controller::ephemeral(&mut settings);
     let directory = tempfile::tempdir().unwrap();
     let inventory = serde_saphyr::to_string(&common::test_inventory()).unwrap();
     for (name, yaml) in [
@@ -223,29 +222,21 @@ async fn startup_warns_what_may_take_over() {
     ] {
         common::write_yaml(directory.path(), name, &yaml);
     }
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixd"))
-        .arg("--config")
-        .arg(directory.path())
-        .env("DATABASE_URL", &settings.storage.connection_string)
-        .stdout(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let warned = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        while let Some(line) = lines.next_line().await.unwrap() {
-            if line.contains("may go to discard playbook") {
-                return line;
-            }
-        }
-        panic!("the controller stopped without the warning");
-    })
-    .await
-    .expect("startup warned in time");
+    let mut controller = common::controller::Controller::spawn(
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixd"))
+            .arg("--config")
+            .arg(directory.path())
+            .env("DATABASE_URL", &settings.storage.connection_string),
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let warned = controller
+        .wait_for(deadline, "startup warning", "may go to discard playbook")
+        .await;
     assert!(
         warned.contains("trial") && warned.contains("real"),
         "{warned}"
     );
+    controller.stop().await;
 }
 
 /// A real process records a live ban on its own connections, and starts again
@@ -253,14 +244,8 @@ async fn startup_warns_what_may_take_over() {
 #[tokio::test]
 async fn a_restarted_controller_keeps_and_adds_records() {
     let ctx = common::TestContext::new().await;
-    // The probe socket closes at the end of the statement.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
     let mut settings = ctx.state.settings.clone();
-    settings.http.listen = format!("127.0.0.1:{port}");
+    common::controller::ephemeral(&mut settings);
     settings.http.auth.mode = prefixd::config::AuthMode::None;
     settings.mode = OperationMode::Enforced;
     settings.correlation.enabled = false;
@@ -276,21 +261,21 @@ async fn a_restarted_controller_keeps_and_adds_records() {
     ] {
         common::write_yaml(directory.path(), name, &yaml);
     }
-    let base = format!("http://127.0.0.1:{port}/v1");
-    let client = reqwest::Client::new();
-    let read = async |path: &str| -> Option<Value> {
-        let answer = client.get(format!("{base}{path}")).send().await.ok()?;
-        answer.json().await.ok()
-    };
     for run in 1..3 {
-        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixd"))
-            .arg("--config")
-            .arg(directory.path())
-            .env("DATABASE_URL", &settings.storage.connection_string)
-            .stdout(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let mut controller = common::controller::Controller::spawn(
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixd"))
+                .arg("--config")
+                .arg(directory.path())
+                .env("DATABASE_URL", &settings.storage.connection_string),
+        );
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let address = controller.address(deadline).await;
+        let base = format!("http://{address}/v1");
+        let client = reqwest::Client::new();
+        let read = async |path: &str| -> Option<Value> {
+            let answer = client.get(format!("{base}{path}")).send().await.ok()?;
+            answer.json().await.ok()
+        };
         let recorded = async {
             while read("/ready")
                 .await
@@ -315,8 +300,7 @@ async fn a_restarted_controller_keeps_and_adds_records() {
             }
             read("/playbooks/observations/rules").await.unwrap()
         };
-        let page = tokio::time::timeout(std::time::Duration::from_secs(60), recorded);
-        let page = page.await.expect("the ban was recorded");
+        let page = controller.until(deadline, "recorded ban", recorded).await;
         assert_eq!(page["count"], run, "{page}");
         assert_eq!(page["observations"][0]["result"], "would_apply", "{page}");
         let own: i64 = sqlx::query_scalar(
@@ -326,6 +310,6 @@ async fn a_restarted_controller_keeps_and_adds_records() {
         .await
         .unwrap();
         assert!((1..=2).contains(&own), "{own}");
-        child.kill().await.unwrap();
+        controller.stop().await;
     }
 }

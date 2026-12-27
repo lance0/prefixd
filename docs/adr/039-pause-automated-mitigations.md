@@ -262,7 +262,10 @@ request that omits the new field.
   behavior, and every existing client keeps working.
 - **Dashboard and CLI send what they saw.** The dashboard sends the revision it
   displayed for both pause and resume. When a `409 conflict_automation_revision`
-  arrives, it reads `GET /v1/automation` again, shows who paused or resumed in
-  between through the existing dialog, and keeps the typed reason in the field.
-  `prefixdctl automation pause` and `prefixdctl automation resume` accept
-  `--expected-revision`; omitting it sends no field.
+  arrives, it reads `GET /v1/automation` again, shows who paused in between (or
+  that the state changed again) through the existing dialog, and keeps the
+  typed reason in the field. `prefixdctl automation pause` and `prefixdctl
+  automation resume` accept `--expected-revision`; omitting it sends no field.
+  After the refusal the CLI reads `GET /v1/automation` to show the current state
+  and, when paused, who paused and why; if that read fails, the refusal still
+  stands.

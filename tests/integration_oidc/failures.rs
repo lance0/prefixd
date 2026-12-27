@@ -571,18 +571,18 @@ async fn a_missing_secret_fails_check_and_startup_without_contacting_the_issuer(
     let text = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{text}");
     assert!(!text.contains(SECRET));
-    let mut child = command(false, Some(SECRET.as_ref()))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    tokio::select! {
-        connected = tokio::time::timeout(Duration::from_secs(20), database.accept()) => {
-            connected.expect("startup reaches the database").unwrap();
-        }
-        _ = issuer.accept() => panic!("startup contacted the issuer"),
-    }
-    child.kill().await.unwrap();
+    let mut child =
+        common::controller::Controller::spawn(&mut command(false, Some(SECRET.as_ref())));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let _connected = child
+        .until(deadline, "database connection", async {
+            tokio::select! {
+                connected = database.accept() => connected.expect("startup reaches the database"),
+                _ = issuer.accept() => panic!("startup contacted the issuer"),
+            }
+        })
+        .await;
+    child.stop().await;
 }
 
 #[tokio::test]

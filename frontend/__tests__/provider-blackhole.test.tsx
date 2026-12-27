@@ -1,6 +1,6 @@
 import { Suspense } from "react"
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
 import { BlackholeDialog } from "@/components/dashboard/blackhole-dialog"
 import { RulesView } from "@/components/dashboard/rules-view"
@@ -56,6 +56,10 @@ const clickTwice = async (name: string) => {
   await settle()
 }
 const type = (label: RegExp, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } })
+
+// Near midnight an end is on the next day, and then its date is shown too.
+beforeEach(() => vi.useFakeTimers({ now: new Date("2026-12-26T12:00:00Z"), toFake: ["Date"] }))
+afterEach(() => vi.useRealTimers())
 
 beforeEach(() => {
   vi.stubGlobal("matchMedia", vi.fn((media: string) => ({ media, matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() })))
@@ -498,7 +502,8 @@ describe("the settings before the confirmation", () => {
       expect(screen.getByText(/could not be read again/)).toBeInTheDocument()
       answer.resolve(without("transit-a"))
       expect(await screen.findByRole("alert")).toHaveTextContent("transit-a is not in the configuration any more.")
-      expect(screen.queryByText(/could not be read again/)).not.toBeInTheDocument()
+      // The note goes in a later render than the new settings come.
+      await waitFor(() => expect(screen.queryByText(/could not be read again/)).not.toBeInTheDocument())
     })
 
     it.each([

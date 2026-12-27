@@ -203,7 +203,10 @@ async fn reconciliation_ignores_an_observing_playbooks_gate() {
             .await
             .unwrap();
         seeded.derived_confidence = 0.5;
-        f.repo.update_signal_group(&seeded, None).await.unwrap();
+        f.repo
+            .update_signal_group(&seeded, crate::db::GroupRefresh::Members(0), None)
+            .await
+            .unwrap();
 
         set_mode(&f, "plain", mode).await;
         crate::scheduler::ReconciliationLoop::new(

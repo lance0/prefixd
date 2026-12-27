@@ -7,16 +7,16 @@ enable VPN inventory reads: 13 for `ipv4` and 14 for `ipv6`. GoBGP refuses
 VPN requests before an RPC.
 
 The Compose stack ships rustbgpd 0.90.3, and the rustbgpd neighbor must also
-list `l3vpn_ipv4_flowspec` and/or `l3vpn_ipv6_flowspec`; the shipped
-`configs/rustbgpd.toml` only enables the global families. A v0.24.0 controller
-has no VPN code and silently ignores `bgp.vpn_scopes`, so verify the controller
-image digest and that the running settings expose the scope before debugging
-the router.
+list `l3vpn_ipv4_flowspec` and/or `l3vpn_ipv6_flowspec`; the commented example
+neighbor in `configs/rustbgpd.toml` only enables the global families. A v0.24.0
+controller has no VPN code and silently ignores `bgp.vpn_scopes`, so verify the
+controller image digest and that the running settings expose the scope before
+debugging the router.
 
-If you write your own `[[neighbors]]` entry, set `graceful_restart = false`
-as in the shipped example. rustbgpd defaults to `true`. With Graceful
-Restart, the router may keep stale rules after the speaker stops. This is
-separate from lease expiry on a running speaker. Check the router's stale
+Uncomment the example `[[neighbors]]` entry or write your own, and set
+`graceful_restart = false` as in the example. rustbgpd defaults to `true`. With
+Graceful Restart, the router may keep stale rules after the speaker stops. This
+is separate from lease expiry on a running speaker. Check the router's stale
 route policy too.
 
 The current implementation covers discard, police, manual destination DSCP

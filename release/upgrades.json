@@ -119,6 +119,24 @@
           }
         }
       ]
+    },
+    "0.33.0": {
+      "upgrades": [
+        {
+          "from": "0.32.0",
+          "guide": "docs/how-to/upgrading.md#v0320--0330",
+          "migration": {"kind": "none", "schema_before": 46},
+          "compose": "images_only",
+          "points": [
+            {
+              "when": "after",
+              "text": "Remove the example router neighbor from an existing speaker config and recreate the speaker.",
+              "guide": "docs/how-to/upgrading.md#example-router-neighbor"
+            }
+          ],
+          "not_shown": {}
+        }
+      ]
     }
   }
 }

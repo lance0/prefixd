@@ -49,7 +49,7 @@ function SavedNotice({ saved: { prefix, withdrawn, warning } }: { saved: Saved }
       <p className="font-medium">{isWarning ? <><span className={MONO}>{prefix}</span> is protected now, but some rules for it can still be there.</> : <><span className={MONO}>{prefix}</span> is protected now.</>}</p>
       {isWarning ? <p className="wrap-anywhere">{warning}</p> : null}
       {withdrawn.length > 0 ? <p>{withdrawn.length === 1 ? "This rule was" : "These rules were"} withdrawn: {withdrawn.map((id, index) => <span key={id}>{index > 0 ? ", " : ""}<Link href={`/mitigations/${id}`} className={`font-mono text-xs wrap-anywhere ${LINK}`}>{id}</Link></span>)}</p> : null}
-      <p className="text-muted-foreground">Only blackholes and rules for networks are withdrawn. Other rules for a single address stay until they end.</p>
+      <p className="text-muted-foreground">Blackholes and rules for networks are withdrawn. A scrubber diversion only starts to end now; <Link href="/scrubbers" className={LINK}>Scrubbers</Link> shows when it is gone. Other rules for a single address stay until they end.</p>
       {isWarning ? <p><Link href="/mitigations?status=all" className={LINK}>Look at all rules</Link></p> : null}
     </div>
   )
@@ -76,10 +76,10 @@ function Consequences({ network, existing }: { network: Network; existing: Safel
       {existing ? <p>It is protected already. Who, when and the reason are replaced.</p> : null}
       <p>From then on there is no new rule for it, at every location that shares this database.</p>
       <p>This also ends the open attacks on it at every location, which Reports lists. Their traffic can go on. Removing the entry later does not open them again.</p>
-      {!isKnown ? <p className="text-warning">How many live rules are withdrawn is not known, because the rules could not be read. Blackholes and rules for networks that overlap it are.</p> : ended.length === 0 ? <p>No live rule here is withdrawn.</p> : (
+      {!isKnown ? <p className="text-warning">How many live rules are withdrawn is not known, because the rules could not be read. Overlapping blackholes, rules for networks and scrubber diversions are.</p> : ended.length === 0 ? <p>No live rule here is withdrawn.</p> : (
         <div><p className="font-medium text-warning">{rulesWords(ended.length)} here {ended.length === 1 ? "is" : "are"} withdrawn:</p><RuleLinks rules={ended} /></div>
       )}
-      {staying.length > 0 ? <div><p>{rulesWords(staying.length)} {staying.length === 1 ? "stays" : "stay"} until {staying.length === 1 ? "it ends" : "they end"}, because only blackholes and rules for networks are withdrawn. Withdraw {staying.length === 1 ? "it" : "them"} by hand if {staying.length === 1 ? "it" : "they"} must go now:</p><RuleLinks rules={staying} /></div> : null}
+      {staying.length > 0 ? <div><p>{rulesWords(staying.length)} {staying.length === 1 ? "stays" : "stay"} until {staying.length === 1 ? "it ends" : "they end"}, because only blackholes, rules for networks and scrubber diversions are withdrawn. Withdraw {staying.length === 1 ? "it" : "them"} by hand if {staying.length === 1 ? "it" : "they"} must go now:</p><RuleLinks rules={staying} /></div> : null}
       {elsewhere.length > 0 ? <p className="text-muted-foreground">{rulesWords(elsewhere.length)} for it {elsewhere.length === 1 ? "is" : "are"} at other locations. Their own controllers look after them.</p> : null}
     </div>
   )
