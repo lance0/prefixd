@@ -587,19 +587,23 @@ That recipe covers the router side only; see
 
 ## Take it out again
 
-Keep this order. Do not start by stopping prefixd.
+Keep this order. Do not start by stopping prefixd. For pausing automation, bulk
+withdrawal, emergency recovery or removing provider blackholes and scrubber
+diversions, see [The way back](way-back.md).
 
 1. Stop your detector from sending events.
 2. Withdraw every active rule:
 
    ```bash
-   pctl mitigations list --status active
+   pctl mitigations list --status active,escalated,withdrawing --all
    pctl mitigations withdraw <id> --reason "taking FlowSpec out"
    ```
 
 3. Check that nothing is left: the list in step 2 says `No mitigations found.`, which
    covers blackholes too, `speaker flowspec` says `No FlowSpec routes`, and `inetflow.0`
-   and `inet6flow.0` are empty on the router.
+   and `inet6flow.0` are empty on the router. If you enabled optional blackholes above,
+   also confirm `speaker rib received 0.0.0.0 -a ipv4_unicast` (and `ipv6_unicast`) and
+   `show route 203.0.113.10/32 exact` on the router hold no prefixd discard route.
 4. Remove the router configuration. Use your own interface name. The two
    `routing-options` lines delete **all** flow settings, so if you had others, delete only
    `term-order` and `interface-group`:

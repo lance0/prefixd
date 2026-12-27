@@ -72,7 +72,7 @@ separates Established-peer dispositions from configured peers without a session.
 Missing session state is reported as unobserved.
 
 [Manual mitigation](docs/cookbook/manual-mitigation.md) · [Dry-run rollout](docs/cookbook/dry-run-rollout.md) ·
-[Troubleshooting](docs/how-to/troubleshooting.md)
+[The way back](docs/how-to/way-back.md) · [Troubleshooting](docs/how-to/troubleshooting.md)
 
 ### Automation and integration
 
