@@ -9,11 +9,16 @@ use uuid::Uuid;
 use crate::domain::detector::{Evidence, WatchEvidence};
 use crate::domain::{
     CAUSE_DETECTOR_SILENT, CAUSE_DETECTOR_TRAFFIC_STALE, CAUSE_RECONCILIATION_FAILING,
-    CAUSE_SPEAKER_OBSERVATION, CAUSE_WITHDRAWAL_PENDING, DetectorNews, OperationsIncident,
-    OperationsIncidentKind, OperationsIncidentTransition, WatchLiveness, WatchTraffic,
+    CAUSE_ROUTER_SESSION_DOWN, CAUSE_SPEAKER_OBSERVATION, CAUSE_WITHDRAWAL_PENDING,
+    ControllerIncidentWrite, ControllerOperationsCommit, ControllerOperationsCommitResult,
+    DetectorNews, OperationsIncident, OperationsIncidentKind, OperationsIncidentTransition,
+    RouterSessionNews, RouterSessionPeer, WatchLiveness, WatchTraffic,
 };
 use crate::error::PrefixdError;
 use crate::{bgp::PeerStatus, fence::Turn, state::AppState};
+
+mod router_sessions;
+use router_sessions::{PeerSessionsSample, RouterSessionTracker};
 
 const DETECTOR_CAUSES: [&str; 2] = [CAUSE_DETECTOR_SILENT, CAUSE_DETECTOR_TRAFFIC_STALE];
 
@@ -103,6 +108,11 @@ pub(crate) struct Snapshot {
     pub token_expiry_ok: Option<bool>,
     pub token_expiry: Option<TokenExpirySample>,
     pub peers: Option<prometheus::GaugeVec>,
+    /// Monotonic counter incremented on every `operations::speaker` call in
+    /// this epoch so the evaluator distinguishes fresh reads from repeated
+    /// five-second ticks over the same snapshot.
+    peer_sessions_sequence: u64,
+    pub(crate) peer_sessions: Option<PeerSessionsSample>,
     /// Open attacks by coverage; `None` until read and after a failed read. One
     /// coverage is missing if only its attacks could not be read.
     pub attacks: Option<Vec<(crate::domain::AttackCoverage, usize)>>,
@@ -189,6 +199,11 @@ pub(super) fn speaker(
         }
         None => None,
     };
+    let sample_peers = match result {
+        Some(Ok(peers)) => Some(Arc::new(peers.clone())),
+        _ => None,
+    };
+    let observed = Instant::now();
     publish(state, turn, |snapshot, now| {
         let last = match snapshot.speaker {
             Some(SpeakerSample::Observed(last)) => Some(last),
@@ -197,6 +212,18 @@ pub(super) fn speaker(
         snapshot.speaker = Some(match result {
             None => SpeakerSample::Unsupported(now),
             Some(read) => SpeakerSample::Observed(Stream::next(last, read.is_ok(), now)),
+        });
+        snapshot.peer_sessions_sequence = snapshot.peer_sessions_sequence.wrapping_add(1);
+        let sequence = snapshot.peer_sessions_sequence;
+        snapshot.peer_sessions = Some(match (result, sample_peers) {
+            (None, _) => PeerSessionsSample::Unsupported { sequence },
+            (Some(Err(_)), _) => PeerSessionsSample::Failed { sequence },
+            (Some(Ok(_)), Some(peers)) => PeerSessionsSample::Observed {
+                sequence,
+                observed,
+                peers,
+            },
+            (Some(Ok(_)), None) => unreachable!("Ok always carries peers"),
         });
         if matches!(result, Some(Ok(_))) {
             // Empty success retires all peers. Drop the previous family after unlocking.
@@ -327,6 +354,7 @@ impl IncidentSignals {
                 self.withdrawal,
                 self.speaker,
                 self.reconciliation,
+                self.router_session,
                 self.detector_silent.signal,
                 self.detector_traffic.signal,
             ]
@@ -384,6 +412,10 @@ pub(crate) struct IncidentSignals {
     pub withdrawal: ConditionSignal,
     pub speaker: ConditionSignal,
     pub reconciliation: ConditionSignal,
+    pub router_session: ConditionSignal,
+    /// True when the last confirmed-down router peer just cleared after its
+    /// full recovery or retirement hold on fresh samples.
+    pub router_session_hold_satisfied: bool,
     pub detector_silent: DetectorSignal,
     pub detector_traffic: DetectorSignal,
 }
@@ -414,6 +446,7 @@ struct ClassSlot {
     /// Recovered causes that stay active until the write that clears them commits.
     staged: Vec<String>,
     recorded_causes: Vec<String>,
+    recorded_detail: Option<String>,
     incident_id: Option<Uuid>,
     /// `None` until the first read, and again after any failed write for this
     /// class: an unknown COMMIT outcome means the durable row must be read again.
@@ -428,12 +461,14 @@ impl ClassSlot {
         }
         self.incident_id = Some(transition.incident.incident_id);
         self.recorded_causes = causes;
+        self.recorded_detail = transition.incident.detail;
     }
 
     fn note_resolved(&mut self) {
         self.staged.clear();
         self.incident_id = None;
         self.recorded_causes.clear();
+        self.recorded_detail = None;
         self.active.clear();
     }
 
@@ -459,6 +494,7 @@ pub(crate) struct IncidentEvaluator {
     withdrawal_since: Option<Instant>,
     controller: ClassSlot,
     detector: ClassSlot,
+    router_sessions: RouterSessionTracker,
     last_cleanup: Option<Instant>,
     /// Committed transitions waiting for the alerting lock, in commit order.
     alerts: Option<AlertQueue>,
@@ -523,6 +559,11 @@ impl IncidentEvaluator {
                 }
             }
         }
+        if kind == OperationsIncidentKind::Controller
+            && self.controller.incident_id != open.as_ref().map(|open| open.incident_id)
+        {
+            self.router_sessions.clear_episode_outcomes();
+        }
         let slot = self.slot_mut(kind);
         match open {
             Some(open) => {
@@ -532,10 +573,12 @@ impl IncidentEvaluator {
                     slot.active.entry(cause.clone()).or_insert(None);
                 }
                 slot.recorded_causes = open.causes;
+                slot.recorded_detail = open.detail;
                 slot.incident_id = Some(open.incident_id);
             }
             None => {
                 slot.recorded_causes.clear();
+                slot.recorded_detail = None;
                 slot.incident_id = None;
             }
         }
@@ -658,11 +701,16 @@ impl IncidentEvaluator {
 
     /// Whether a degradation is still inside its confirmation hold.
     fn holding(&self) -> bool {
-        self.withdrawal_since.is_some()
+        (self.withdrawal_since.is_some()
             && !self
                 .controller
                 .active
-                .contains_key(CAUSE_WITHDRAWAL_PENDING)
+                .contains_key(CAUSE_WITHDRAWAL_PENDING))
+            || (self.router_sessions.confirming_down()
+                && !self
+                    .controller
+                    .active
+                    .contains_key(CAUSE_ROUTER_SESSION_DOWN))
     }
 
     pub(crate) fn decide_kind(
@@ -693,6 +741,9 @@ impl IncidentEvaluator {
                 if signals.reconciliation == ConditionSignal::Degraded {
                     confirmed.push(CAUSE_RECONCILIATION_FAILING.to_string());
                 }
+                if signals.router_session == ConditionSignal::Degraded {
+                    confirmed.push(CAUSE_ROUTER_SESSION_DOWN.to_string());
+                }
             }
             OperationsIncidentKind::Detector => {
                 for cause in DETECTOR_CAUSES {
@@ -722,6 +773,11 @@ impl IncidentEvaluator {
                 continue;
             };
             if signal == ConditionSignal::Healthy {
+                if cause == CAUSE_ROUTER_SESSION_DOWN && signals.router_session_hold_satisfied {
+                    // Each affected peer already completed the full hold on fresh samples.
+                    recovered.push(cause);
+                    continue;
+                }
                 let mut since = healthy_since.unwrap_or(now);
                 if let Some(broken_at) = broken_at(signals, &cause) {
                     since = since.max(broken_at);
@@ -764,15 +820,17 @@ impl IncidentEvaluator {
         }
     }
 
-    /// Read all open rows for the POP under a short deadline. `stop` abandons it.
-    async fn read_open(
+    /// Read open incidents and (when bound to a speaker target) persisted
+    /// router peers under one short deadline. `stop` abandons it.
+    async fn read_state(
         state: &AppState,
+        target_id: Option<Uuid>,
         stop: &watch::Receiver<bool>,
-    ) -> crate::error::Result<Vec<OperationsIncident>> {
+    ) -> crate::error::Result<(Vec<OperationsIncident>, Option<Vec<RouterSessionPeer>>)> {
         let deadline = Instant::now() + Duration::from_secs(3);
         let read = async {
             let repo = state.repo.clone().for_bounded_reads(deadline)?;
-            repo.open_operations_incidents(&state.settings.pop).await
+            repo.operations_state(&state.settings.pop, target_id).await
         };
         let mut stop = stop.clone();
         tokio::select! {
@@ -795,12 +853,17 @@ impl IncidentEvaluator {
         if state.is_dry_run() || state.is_shutting_down() {
             return Ok(false);
         }
+        let target_id = state
+            .verified_speaker_binding()?
+            .map(|binding| binding.target_id());
         let (_, epoch) = turn.held();
         let snapshot = state.observations.current(Some(epoch));
         let mut signals = signals_for(state, &snapshot);
         if !signals.first_pass {
             return Ok(false);
         }
+        let freshness = freshness(state);
+        let effective_peer_sample = effective_peer_sample(&snapshot);
         let now = Instant::now();
         // Memory can go stale: a previous owner's late COMMIT can open, rewrite
         // or resolve a row, and so can an ambiguous COMMIT of our own.
@@ -808,14 +871,25 @@ impl IncidentEvaluator {
             self.slot(kind)
                 .last_reread
                 .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(60))
-        });
+        }) || (target_id.is_some() && !self.router_sessions.is_loaded());
         let mut reread = Ok(());
         if needs_reread {
-            reread = Self::read_open(state, stop).await.map(|open| {
-                self.adopt(open);
-                self.controller.last_reread = Some(now);
-                self.detector.last_reread = Some(now);
-            });
+            reread = Self::read_state(state, target_id, stop)
+                .await
+                .map(|(open, peers)| {
+                    self.adopt(open);
+                    if let Some(peers) = peers {
+                        let has_open_router_cause = self
+                            .controller
+                            .recorded_causes
+                            .iter()
+                            .any(|cause| cause == CAUSE_ROUTER_SESSION_DOWN);
+                        self.router_sessions
+                            .adopt_peers(peers, has_open_router_cause);
+                    }
+                    self.controller.last_reread = Some(now);
+                    self.detector.last_reread = Some(now);
+                });
         }
         if let Err(error) = reread {
             // Write nothing, but this step's evidence still counts: an
@@ -823,6 +897,8 @@ impl IncidentEvaluator {
             let evidence = state.detector_watches.evidence(&state.fence, epoch);
             let now = Instant::now();
             self.judge_detectors(evidence.as_ref(), &mut signals);
+            self.router_sessions
+                .observe_unwritten(effective_peer_sample.as_ref(), freshness, now);
             self.observe(&signals, now);
             return Err(error);
         }
@@ -831,16 +907,178 @@ impl IncidentEvaluator {
         );
         let pop = &state.settings.pop;
         let mut write_error: Option<PrefixdError> = None;
-        let mut detector_evidence: Option<Evidence> = None;
         for kind in OperationsIncidentKind::ALL {
-            if kind == OperationsIncidentKind::Detector {
-                // Read the watches right before the detector class acts (after
-                // any controller write finishes), so a reset or removed watch
-                // during a slow controller write cannot open a detector page
-                // from an older read.
-                detector_evidence = state.detector_watches.evidence(&state.fence, epoch);
-                self.judge_detectors(detector_evidence.as_ref(), &mut signals);
+            if kind == OperationsIncidentKind::Controller {
+                let step_now = Instant::now();
+                let mut router_eval = self.router_sessions.evaluate(
+                    pop,
+                    target_id,
+                    effective_peer_sample.as_ref(),
+                    freshness,
+                    recovery_hold,
+                    step_now,
+                );
+                signals.router_session = router_eval.signal;
+                signals.router_session_hold_satisfied = router_eval.hold_satisfied;
+                signals.complete &= router_eval.read_complete;
+                let action = self.decide_kind(kind, &signals, step_now, recovery_hold);
+                let had_recorded_router_cause = self
+                    .controller
+                    .recorded_causes
+                    .iter()
+                    .any(|cause| cause == CAUSE_ROUTER_SESSION_DOWN);
+                let router_cleared = had_recorded_router_cause
+                    && match &action {
+                        IncidentAction::Resolve(_) => true,
+                        IncidentAction::Upsert(causes) => !causes
+                            .iter()
+                            .any(|cause| cause == CAUSE_ROUTER_SESSION_DOWN),
+                        IncidentAction::None => false,
+                    };
+                if router_cleared && router_eval.cleared_detail.is_none() {
+                    router_eval.news.untracked_clearance = true;
+                    router_eval.cleared_detail =
+                        Some(crate::domain::format_router_sessions_cleared_untracked(pop));
+                }
+                let detail_only_update = matches!(action, IncidentAction::None)
+                    && self.controller.incident_id.is_some()
+                    && had_recorded_router_cause
+                    && router_eval.open_detail.is_some()
+                    && router_eval.open_detail != self.controller.recorded_detail;
+                let peer_changes = target_id
+                    .map(|_| &router_eval.changes)
+                    .filter(|changes| !changes.is_empty());
+                let written = if matches!(action, IncidentAction::None)
+                    && !detail_only_update
+                    && peer_changes.is_none()
+                {
+                    let router_remains = self
+                        .controller
+                        .active
+                        .contains_key(CAUSE_ROUTER_SESSION_DOWN);
+                    self.router_sessions.apply(router_eval, router_remains);
+                    Ok(())
+                } else {
+                    let expected = self
+                        .controller
+                        .incident_id
+                        .map(|id| (id, self.controller.recorded_causes.as_slice()));
+                    let recorded_causes = self.controller.recorded_causes.clone();
+                    let incident_write = match &action {
+                        IncidentAction::None if detail_only_update => {
+                            ControllerIncidentWrite::Upsert {
+                                causes: &recorded_causes,
+                                detail: router_eval.open_detail.as_deref(),
+                                expected,
+                            }
+                        }
+                        IncidentAction::None => ControllerIncidentWrite::None,
+                        IncidentAction::Upsert(causes) => {
+                            let detail = causes
+                                .iter()
+                                .any(|cause| cause == CAUSE_ROUTER_SESSION_DOWN)
+                                .then_some(router_eval.open_detail.as_deref())
+                                .flatten();
+                            ControllerIncidentWrite::Upsert {
+                                causes,
+                                detail,
+                                expected,
+                            }
+                        }
+                        IncidentAction::Resolve(incident_id) => ControllerIncidentWrite::Resolve {
+                            incident_id: *incident_id,
+                            causes: &recorded_causes,
+                            detail: router_eval.cleared_detail.as_deref(),
+                        },
+                    };
+                    let commit = ControllerOperationsCommit {
+                        peer_changes,
+                        incident: incident_write,
+                    };
+                    state
+                        .repo
+                        .commit_controller_operations(pop, &commit, Some(turn.held()), Some(stop))
+                        .await
+                        .map(|result| match result {
+                            ControllerOperationsCommitResult::PeersOnly => {
+                                let router_remains = self
+                                    .controller
+                                    .active
+                                    .contains_key(CAUSE_ROUTER_SESSION_DOWN);
+                                self.router_sessions.apply(router_eval, router_remains);
+                            }
+                            ControllerOperationsCommitResult::Upsert(transition) => {
+                                if transition.stale {
+                                    self.controller.note_unconfirmed();
+                                    self.router_sessions.mark_unloaded();
+                                    if transition.incident.is_open() {
+                                        self.adopt_slot(kind, Some(transition.incident));
+                                    }
+                                    return;
+                                }
+                                if transition.opened || transition.updated {
+                                    broadcast_incident(state, &transition.incident, "open");
+                                    self.alert(
+                                        state,
+                                        &transition.incident,
+                                        &DetectorNews::default(),
+                                        &router_eval.news,
+                                    );
+                                } else if transition.detail_updated {
+                                    broadcast_incident(state, &transition.incident, "open");
+                                }
+                                let router_remains = transition
+                                    .incident
+                                    .causes
+                                    .iter()
+                                    .any(|cause| cause == CAUSE_ROUTER_SESSION_DOWN);
+                                let causes = transition.incident.causes.clone();
+                                self.controller.note_upsert(transition, causes);
+                                self.router_sessions.apply(router_eval, router_remains);
+                            }
+                            ControllerOperationsCommitResult::Resolved(Some(incident)) => {
+                                broadcast_incident(state, &incident, "resolved");
+                                self.alert(
+                                    state,
+                                    &incident,
+                                    &DetectorNews::default(),
+                                    &router_eval.news,
+                                );
+                                self.controller.note_resolved();
+                                self.router_sessions.apply(router_eval, false);
+                            }
+                            ControllerOperationsCommitResult::Resolved(None) => {
+                                self.controller.note_unconfirmed();
+                                self.router_sessions.mark_unloaded();
+                            }
+                        })
+                };
+                if let Err(error) = written {
+                    self.controller.note_unconfirmed();
+                    self.router_sessions.mark_unloaded();
+                    if matches!(
+                        error,
+                        PrefixdError::Standby
+                            | PrefixdError::FenceLost
+                            | PrefixdError::ShuttingDown
+                    ) {
+                        self.write_error_logged = false;
+                        return Err(error);
+                    }
+                    if should_warn(&error, &mut self.controller.last_busy_warning) {
+                        tracing::warn!(%error, kind = %kind, "operations incident write failed");
+                    }
+                    self.write_error_logged = true;
+                    write_error.get_or_insert(error);
+                }
+                continue;
             }
+            // Read the watches right before the detector class acts (after
+            // any controller write finishes), so a reset or removed watch
+            // during a slow controller write cannot open a detector page
+            // from an older read.
+            let detector_evidence = state.detector_watches.evidence(&state.fence, epoch);
+            self.judge_detectors(detector_evidence.as_ref(), &mut signals);
             // Taken after the database waits above, which must not count as health.
             let step_now = Instant::now();
             let action = self.decide_kind(kind, &signals, step_now, recovery_hold);
@@ -879,7 +1117,12 @@ impl IncidentEvaluator {
                             if transition.opened || transition.updated {
                                 broadcast_incident(state, &transition.incident, "open");
                                 let news = self.detector_news(detector_evidence.as_ref());
-                                self.alert(state, &transition.incident, &news);
+                                self.alert(
+                                    state,
+                                    &transition.incident,
+                                    &news,
+                                    &RouterSessionNews::default(),
+                                );
                             }
                             self.slot_mut(kind).note_upsert(transition, causes);
                         })
@@ -901,7 +1144,7 @@ impl IncidentEvaluator {
                             Some(incident) => {
                                 broadcast_incident(state, &incident, "resolved");
                                 let news = self.detector_news(detector_evidence.as_ref());
-                                self.alert(state, &incident, &news);
+                                self.alert(state, &incident, &news, &RouterSessionNews::default());
                                 self.slot_mut(kind).note_resolved();
                             }
                             // The row is gone or changed: read it again before acting.
@@ -988,9 +1231,19 @@ impl IncidentEvaluator {
     /// Queue a committed transition for the alert destinations that opted in.
     /// The step never waits: the send does not block. An evaluator built
     /// without a queue starts its own on first use.
-    fn alert(&mut self, state: &AppState, incident: &OperationsIncident, news: &DetectorNews) {
+    fn alert(
+        &mut self,
+        state: &AppState,
+        incident: &OperationsIncident,
+        news: &DetectorNews,
+        router_sessions: &RouterSessionNews,
+    ) {
         let sender = self.alerts.get_or_insert_with(|| alert_queue(state));
-        let _ = sender.send(crate::alerting::Alert::operations_incident(incident, news));
+        let _ = sender.send(crate::alerting::Alert::operations_incident(
+            incident,
+            news,
+            router_sessions,
+        ));
         #[cfg(test)]
         {
             self.queued += 1;
@@ -1019,11 +1272,40 @@ fn broadcast_incident(state: &AppState, incident: &OperationsIncident, status: &
                 kind: incident.kind,
                 status: status.into(),
                 causes: incident.causes.clone(),
+                detail: incident.detail.clone(),
                 opened_at: incident.opened_at,
                 updated_at: incident.updated_at,
                 resolved_at: incident.resolved_at,
             },
         });
+}
+
+/// Pair `snapshot.speaker` with `snapshot.peer_sessions` so a synthetic
+/// snapshot that marks `speaker` failed or unsupported never presents a stale
+/// peer inventory as observed.
+fn effective_peer_sample(snapshot: &Snapshot) -> Option<PeerSessionsSample> {
+    match snapshot.speaker {
+        None => None,
+        Some(SpeakerSample::Unsupported(_)) => Some(match &snapshot.peer_sessions {
+            Some(PeerSessionsSample::Unsupported { sequence }) => PeerSessionsSample::Unsupported {
+                sequence: *sequence,
+            },
+            _ => PeerSessionsSample::Unsupported {
+                sequence: snapshot.peer_sessions_sequence,
+            },
+        }),
+        Some(SpeakerSample::Observed(stream)) if stream.failures > 0 => {
+            Some(match &snapshot.peer_sessions {
+                Some(PeerSessionsSample::Failed { sequence }) => PeerSessionsSample::Failed {
+                    sequence: *sequence,
+                },
+                _ => PeerSessionsSample::Failed {
+                    sequence: snapshot.peer_sessions_sequence,
+                },
+            })
+        }
+        Some(SpeakerSample::Observed(_)) => snapshot.peer_sessions.clone(),
+    }
 }
 
 fn signals_for(state: &AppState, snapshot: &Snapshot) -> IncidentSignals {
@@ -1085,6 +1367,8 @@ fn signals_for(state: &AppState, snapshot: &Snapshot) -> IncidentSignals {
         withdrawal,
         speaker,
         reconciliation,
+        router_session: ConditionSignal::Unknown,
+        router_session_hold_satisfied: false,
         // `judge_detectors` fills these in from the watches.
         detector_silent: DetectorSignal::UNKNOWN,
         detector_traffic: DetectorSignal::UNKNOWN,
@@ -1097,6 +1381,7 @@ fn signal_for(signals: &IncidentSignals, cause: &str) -> ConditionSignal {
         CAUSE_WITHDRAWAL_PENDING => signals.withdrawal,
         CAUSE_SPEAKER_OBSERVATION => signals.speaker,
         CAUSE_RECONCILIATION_FAILING => signals.reconciliation,
+        CAUSE_ROUTER_SESSION_DOWN => signals.router_session,
         CAUSE_DETECTOR_SILENT => signals.detector_silent.signal,
         CAUSE_DETECTOR_TRAFFIC_STALE => signals.detector_traffic.signal,
         _ => ConditionSignal::Unknown,
@@ -1299,6 +1584,8 @@ pub async fn run_withdrawal_observer(state: Arc<AppState>) {
 
 #[cfg(test)]
 mod detector_incident_tests;
+#[cfg(test)]
+mod router_session_tests;
 
 #[cfg(test)]
 pub(super) mod incident_evaluator_tests {
@@ -1315,7 +1602,7 @@ pub(super) mod incident_evaluator_tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let (_sender, stop) = watch::channel(false);
         assert!(matches!(
-            IncidentEvaluator::read_open(&state, &stop).await,
+            IncidentEvaluator::read_state(&state, None, &stop).await,
             Err(PrefixdError::DatabaseBudgetExceeded)
         ));
     }
@@ -1336,7 +1623,7 @@ pub(super) mod incident_evaluator_tests {
         let (_sender, stop) = watch::channel(false);
         tokio::time::pause();
         assert!(matches!(
-            IncidentEvaluator::read_open(&state, &stop).await,
+            IncidentEvaluator::read_state(&state, None, &stop).await,
             Err(PrefixdError::Database(sqlx::Error::PoolTimedOut))
         ));
         tokio::time::resume();
@@ -1377,6 +1664,8 @@ pub(super) mod incident_evaluator_tests {
             withdrawal,
             speaker,
             reconciliation,
+            router_session: ConditionSignal::Healthy,
+            router_session_hold_satisfied: false,
             detector_silent: NO_WATCH,
             detector_traffic: NO_WATCH,
         }
@@ -1389,12 +1678,14 @@ pub(super) mod incident_evaluator_tests {
                 pop: "pop-a".into(),
                 kind: OperationsIncidentKind::Controller,
                 causes,
+                detail: None,
                 opened_at: Timestamp::now(),
                 updated_at: Timestamp::now(),
                 resolved_at: None,
             },
             opened: true,
             updated: false,
+            detail_updated: false,
             stale: false,
         }
     }
@@ -1623,6 +1914,7 @@ pub(super) mod incident_evaluator_tests {
             pop: "pop-a".into(),
             kind: OperationsIncidentKind::Controller,
             causes: vec![CAUSE_RECONCILIATION_FAILING.into()],
+            detail: None,
             opened_at: Timestamp::now(),
             updated_at: Timestamp::now(),
             resolved_at: None,
@@ -1721,6 +2013,12 @@ pub(super) mod incident_evaluator_tests {
     pub(super) fn healthy_snapshot(state: &AppState) -> Snapshot {
         Snapshot {
             speaker: Some(SpeakerSample::Observed(stream(0))),
+            peer_sessions_sequence: 1,
+            peer_sessions: Some(PeerSessionsSample::Observed {
+                sequence: 1,
+                observed: Instant::now(),
+                peers: Arc::new(Vec::new()),
+            }),
             reconciliation: Some(stream(0)),
             sample_success: Some(true),
             backlog: Some(BacklogSample {

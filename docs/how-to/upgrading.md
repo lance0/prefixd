@@ -92,6 +92,46 @@ with the copy. Fix the new version and resume forward, or follow the
 After success, check the dashboard and reconciliation before removing the
 named old copy. Schedule speaker and Compose file changes separately.
 
+## Router session alerts and migration 047
+
+After 0.32.0, a router peer that prefixd previously saw enabled and Established
+opens `router_session_down` on the POP's `controller` operations incident when
+it stays down for at least a minute (60 seconds or two reconciliation
+intervals, whichever is longer), even when no mitigation rule is active. A peer
+that never connected stays visible in health detail and `prefixdctl doctor`
+without paging. No new configuration setting is added.
+
+Migration 047 moves the database from schema 46 to schema 47:
+
+- Adds an optional nullable `detail TEXT` column to `operations_incidents`
+  (catalog-only; rewrites no rows) and updates both
+  `operations_incidents_causes_check` and
+  `operations_incidents_open_kind_causes_check` to allow `router_session_down`
+  in the `controller` class. Both constraint checks scan `operations_incidents`
+  (30 days of resolved rows) once under an `ACCESS EXCLUSIVE` lock bounded by
+  the usual [lock wait limit](#postgresql-migrations-029-to-039).
+- Creates `router_session_peers` keyed by `(pop, target_id, peer_address)` with
+  a foreign key to `speaker_targets(target_id)` to persist armed peers and
+  confirmed outages across restarts and takeovers. Creating the table locks no
+  data table and writes rows only when peer state changes.
+
+Actions before and during upgrade:
+
+- **Stop all controllers together.** Migration 047 is one-way; older binaries
+  refuse schema 47 at startup. Stop the active controller and every standby
+  sharing the database, take and verify a backup at schema 46, and upgrade all
+  controllers together with the dashboard following the
+  [v0.32.0 → 0.33.0 path](#v0320--0330).
+- **Accept `router_session_down` and optional `detail` in clients.** Consumers
+  of `operations.incidents[].causes`, WebSocket `operations_incident` frames,
+  and webhook `causes` arrays must accept `router_session_down` and the
+  optional `detail` string. Existing dashboards ignore `detail` and display
+  unknown cause codes directly.
+- **Go back only by restore.** There is no down migration. Stop every writer,
+  compare restored rules and withdrawals with live routes on the speaker, and
+  follow the [database downgrade procedure](#database-schema-version-and-downgrade).
+  Never edit `schema_migrations` to start an older binary.
+
 ## Database migrations 040 to 046
 
 Upgrading from 0.31.1 applies migrations 040 through 046 in one start, moving the
@@ -117,6 +157,62 @@ and upgrade all controllers together with the dashboard following the
   `mitigations` and `observed_rules` for constraint checks; rewrites no rows.
 - [Migration 046](#ready-record-and-migration-046): creates `controller_ready` and
   locks no existing table.
+
+## Example router neighbor
+
+The shipped `configs/rustbgpd.toml` and `configs/gobgp.conf` now keep the
+documentation neighbor `192.0.2.1` (AS 65001) in a commented block. A fresh
+speaker starts without a BGP peer, so prefixd reports no configured routers
+instead of an idle placeholder. Existing installs keep the old neighbor in
+their mounted config until it is removed and the speaker is recreated.
+
+Remove the example neighbor from the active speaker config:
+
+1. In `configs/rustbgpd.toml` (or `configs/gobgp.conf`), delete or comment out
+   the `[[neighbors]]` block for `192.0.2.1` and AS 65001. Keep every block for
+   a real router. For a different router, uncomment the new example block only
+   after replacing its address and AS.
+2. Check the speaker config before replacing the container:
+
+   ```bash
+   docker compose run --rm --no-deps rustbgpd rustbgpd --check --strict /etc/rustbgpd/config.toml
+   ```
+
+3. Recreate the speaker so the container reads the new file:
+
+   ```bash
+   docker compose --profile rustbgpd up -d --no-build --force-recreate rustbgpd
+   ```
+
+   For GoBGP:
+
+   ```bash
+   docker compose --profile gobgp up -d --no-build --force-recreate gobgp
+   ```
+
+   [Recreating the speaker ends its BGP sessions and withdraws its rules; prefixd
+   announces active mitigations again](../tutorials/quickstart.md#peer-with-a-router).
+   Rules added by another tool do not come back.
+
+If Git refuses to replace an edited speaker config, keep your own file. It also
+holds your AS number, router ID and policies, not only the neighbors. For
+rustbgpd (for GoBGP, use `configs/gobgp.conf`):
+
+```bash
+cp configs/rustbgpd.toml ../rustbgpd.toml.mine
+git restore configs/rustbgpd.toml
+# check out the release here, as the upgrade steps say
+cp ../rustbgpd.toml.mine configs/rustbgpd.toml
+```
+
+Then remove only the example neighbor from it, as above. The release changes
+nothing else in these files.
+
+Existing installs that keep the old example neighbor keep its old behavior:
+the speaker reports the peer as Idle, `prefixdctl doctor` fails on it, and an
+active enforced rule is reported as unexported. Removing the block moves health,
+the dashboard, `prefixdctl status` and `prefixdctl doctor` to the no-router
+messages and removes the fake peer from metrics and alerts.
 
 ## Dashboard CSV exports
 
@@ -5688,6 +5784,19 @@ prefixdctl migrations
 ---
 
 ## Version-Specific Notes
+
+### v0.32.0 → 0.33.0
+
+**Read first.** These changes need action:
+- [Router session alerts and migration 047](#router-session-alerts-and-migration-047): stop all controllers sharing the database, back up at schema 46, upgrade controllers and dashboard together (one-way migration to schema 47), and accept `router_session_down` and optional `detail` in incident consumers.
+- [Example router neighbor](#example-router-neighbor): remove the example `192.0.2.1` neighbor from an existing speaker config and recreate the speaker. Recreating the speaker ends its BGP sessions and withdraws its rules; prefixd announces active mitigations again.
+
+Stop every controller sharing the database, verify a PostgreSQL backup at
+schema 46, pull the new controller and dashboard images, start the active
+controller to apply migration 047, verify schema **47/47** in
+`prefixdctl status`, and then start any standby controllers. To go back, stop
+every controller and restore the schema 46 backup following the
+[database downgrade procedure](#database-schema-version-and-downgrade).
 
 ### v0.31.1 → 0.32.0
 

@@ -65,13 +65,8 @@ async fn no_ca_certificates_stop_neither_mitigation_nor_local_sign_in() {
     use argon2::PasswordHasher;
     for sso in [false, true] {
         let ctx = TestContext::new().await;
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
         let mut settings = ctx.state.settings.clone();
-        settings.http.listen = format!("127.0.0.1:{port}");
+        common::controller::ephemeral(&mut settings);
         settings.http.auth.mode = AuthMode::Credentials;
         settings.alerting = serde_json::from_value(json!({"destinations": [{
             "type": "generic", "url": format!("https://alerts.example.org/{ALERT_SECRET}"),
@@ -110,37 +105,32 @@ async fn no_ca_certificates_stop_neither_mitigation_nor_local_sign_in() {
         .await;
 
         let directory = tempfile::tempdir().unwrap();
-        let log = directory.path().join("controller.log");
-        let output = std::fs::File::create(&log).unwrap();
-        let mut child = controller(directory.path(), &settings, true)
-            .stdout(output.try_clone().unwrap())
-            .stderr(output)
-            .spawn()
-            .unwrap();
-        let logs = || std::fs::read_to_string(&log).unwrap();
+        let mut process = common::controller::Controller::spawn(&mut controller(
+            directory.path(),
+            &settings,
+            true,
+        ));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        let address = process.address(deadline).await;
         // This test process does not use the empty bundle.
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
-        let url = |path: &str| format!("http://127.0.0.1:{port}{path}");
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !http
-            .get(url("/v1/ready"))
-            .send()
-            .await
-            .is_ok_and(|reply| reply.status().is_success())
-        {
-            let exited = child.try_wait().unwrap();
-            assert!(exited.is_none(), "sso={sso}: {exited:?}\n{}", logs());
-            assert!(
-                Instant::now() < deadline,
-                "sso={sso}: never ready\n{}",
-                logs()
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-
+        let url = |path: &str| format!("http://{address}{path}");
+        process
+            .until(deadline, "ready", async {
+                while !http
+                    .get(url("/v1/ready"))
+                    .send()
+                    .await
+                    .is_ok_and(|reply| reply.status().is_success())
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await;
+        let logs = || process.output();
         let begun = Instant::now();
         let reply = http
             .post(url("/v1/events"))
@@ -218,9 +208,13 @@ async fn no_ca_certificates_stop_neither_mitigation_nor_local_sign_in() {
             format!("/login?sso_error={error}")
         );
 
-        assert!(child.try_wait().unwrap().is_none(), "{}", logs());
-        child.kill().await.unwrap();
-        let text = logs();
+        assert!(
+            process.try_wait().unwrap().is_none(),
+            "{}",
+            process.output()
+        );
+        process.stop().await;
+        let text = process.output();
         let errors = text.matches("alerts cannot be sent").count();
         assert_eq!(errors, 2, "one at startup and one at reload: {text}");
         assert_eq!(text.contains("SSO sign-in does not work"), sso, "{text}");

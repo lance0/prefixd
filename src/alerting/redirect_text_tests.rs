@@ -557,6 +557,7 @@ fn longest_alerts() -> Vec<(AlertEventType, Alert)> {
         pop: long.clone(),
         kind: crate::domain::OperationsIncidentKind::Detector,
         causes: vec![CAUSE_DETECTOR_SILENT.into()],
+        detail: None,
         opened_at: jiff::Timestamp::now(),
         updated_at: jiff::Timestamp::now(),
         resolved_at: None,
@@ -572,7 +573,8 @@ fn longest_alerts() -> Vec<(AlertEventType, Alert)> {
         is_check_removed: false,
         is_source_unknown: false,
     };
-    let degraded = Alert::operations_incident(&incident, &news);
+    let no_routers = crate::domain::RouterSessionNews::default();
+    let degraded = Alert::operations_incident(&incident, &news, &no_routers);
     let recovered = Alert::operations_incident(
         &OperationsIncident {
             resolved_at: Some(jiff::Timestamp::now()),
@@ -583,6 +585,7 @@ fn longest_alerts() -> Vec<(AlertEventType, Alert)> {
             is_source_unknown: true,
             ..news
         },
+        &no_routers,
     );
 
     let mut config_reloaded = created.clone();

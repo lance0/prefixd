@@ -72,9 +72,12 @@ async fn read_with(
     if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err("NetBox API token contains invalid characters".into());
     }
-    let client = Client::with_builder(origin.clone(), Some(token.to_owned()), || {
-        builder().timeout(limits.timeout)
-    })?;
+    let client = Client::with_builder(
+        origin.clone(),
+        Some(token.to_owned()),
+        limits.timeout,
+        builder,
+    )?;
     let (snapshot, version) = scan(&client, &origin, None, limits).await?;
     let (_, repeated) = scan(&client, &origin, Some(&snapshot), limits).await?;
     if repeated != version {

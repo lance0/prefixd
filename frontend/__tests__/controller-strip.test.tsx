@@ -140,6 +140,21 @@ describe("controller strip", () => {
     await settle()
     expect(screen.getByRole("status")).toHaveTextContent(/: speaker observation failing\.$/)
     expect(screen.queryByRole("link", { name: "See detectors" })).not.toBeInTheDocument()
+
+    served!.operations = {
+      status: "degraded",
+      incidents: [{
+        ...incident,
+        kind: "controller",
+        causes: ["router_session_down", "future_unknown_cause"],
+        detail: "Router sessions at test: 1 down (192.0.2.1 (edge-1))",
+      }],
+    }
+    await act(() => view.mutate()("health-detail"))
+    await settle()
+    expect(screen.getByRole("status")).toHaveTextContent(
+      /: router session down, future_unknown_cause\. Router sessions at test: 1 down \(192\.0\.2\.1 \(edge-1\)\)$/,
+    )
   })
 
   it.each([
@@ -233,6 +248,21 @@ describe("controller strip", () => {
     await waitFor(() => expect(strip()).toHaveTextContent(/^The speaker could not be read\. Whether it holds the rules is not known\./))
     fireEvent.click(screen.getByRole("button", { name: "1 more warning" }))
     expect(await screen.findByRole("dialog", { name: "More warnings" })).toHaveTextContent("An active FlowSpec rule is not exported to any Established router.")
+  })
+
+  it("warns that an active rule is not exported when no router is set up", async () => {
+    served!.status = "degraded"
+    served!.active_mitigations = 1
+    served!.router_sessions = { status: "no_peers", configured: 0, disabled: 0, established: 0, down: [], admin_state: {} }
+    served!.reasons = [{ code: "flowspec_export_unexported", message: "An active FlowSpec rule is committed to no Established peer; see speaker.flowspec_exports.unexported." }]
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent("An active FlowSpec rule is not exported to any Established router.")
+  })
+
+  it("shows no warning when no router is set up and no rule is active", async () => {
+    served!.router_sessions = { status: "no_peers", configured: 0, disabled: 0, established: 0, down: [], admin_state: {} }
+    await show()
+    expect(screen.queryByRole("status")).not.toBeInTheDocument()
   })
 
   it("shows a down router with active rules using its description", async () => {

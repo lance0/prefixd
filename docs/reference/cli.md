@@ -193,11 +193,11 @@ operator token as Operator; a Viewer needs a session. The bootstrap
 
 | Command | Minimum access |
 |---------|----------------|
-| `status`, `peers`, `doctor`, `inventory coverage`, `speaker list-routes`, `mitigations list`, `mitigations get`, `events list`, `events show`, `signal-groups list`, `signal-groups show`, `safelist list`, `scrubbers list`, `diversions list`, `diversions get`, `update verify` | Viewer |
+| `status`, `peers`, `doctor`, `inventory coverage`, `speaker list-routes`, `mitigations list`, `mitigations get`, `events list`, `events show`, `signal-groups list`, `signal-groups show`, `safelist list`, `scrubbers list`, `diversions list`, `diversions get`, `automation status`, `update verify` | Viewer |
 | `mitigations preview`, `mitigations extend`, `mitigations withdraw`, `events preview`, `audit list` | Operator |
 | `mitigations create` | Operator for a global or VPN destination rule; Admin for `--source-only` |
 | `mitigations upstreams` | Admin |
-| `safelist add`, `safelist remove`, `reload`, `scrubbers arm`, `diversions preview`, `diversions create`, `diversions withdraw` | Admin |
+| `safelist add`, `safelist remove`, `reload`, `scrubbers arm`, `diversions preview`, `diversions create`, `diversions withdraw`, `automation pause`, `automation resume` | Admin |
 | `send-corroborator` | Ingest token bound to `--source`, or Admin; an Operator or Viewer token gets `403` |
 | `operators create`, `operators list`, `tokens create`, `tokens list`, `tokens revoke`, `tokens verify`, `migrations`, `rollback` | Local PostgreSQL access; no API token or HTTP role |
 | `version` | Local; no API call |
@@ -329,7 +329,9 @@ count unchanged.
 `Scrubber readiness: unavailable` means the enabled scrubber's profile
 read timed out, not that every profile is unready.
 
-When health is `degraded`, status prints one `Reason: <code>: <message>` line
+A successful empty peer read prints `No BGP peers configured.` followed by a
+sentence that names the guide for connecting a router. When health is `degraded`,
+status prints one `Reason: <code>: <message>` line
 for each entry in the health response's stable `reasons` list (for example
 `router_session_down` when active rules reach no Established enabled router, or
 `flowspec_export_unexported`). For `flowspec_export_unexported` and
@@ -467,7 +469,10 @@ weaker check.
 
 On an `export` row with `read_failed` or `export_budget_exhausted`,
 `last_complete_read` gives the last successful read time or `none`. In JSON
-this is `observed_at` or `null`. It does not date the failure.
+this is `observed_at` or `null`. It does not date the failure. When the
+`roster` row fails as `empty`, the table ends with a line that no router is
+configured and names the guide for connecting a router; JSON keeps the `empty`
+reason and its fields.
 
 Repeat `--expect-peer ADDR=FAMILY` to check the speaker's configured scope
 locally. Use `ipv4_flowspec`, `ipv6_flowspec`, `l3vpn_ipv4_flowspec` or
@@ -1104,14 +1109,21 @@ whole rule.
 
 ### Withdraw Mitigation
 
+To undo rules, stop automation or remove prefixd during an incident, see
+[The way back](../how-to/way-back.md).
+
 ```bash
-# Withdraw with reason; blackholes and FlowSpec rules alike, by ID
+# Single mitigation; blackholes and FlowSpec rules alike, by ID
 prefixdctl mitigations withdraw <id> --reason "false positive"
 
-# Example output:
-# Withdrawn mitigation 7f72a903-63d1-4a4a-a5db-0517e0a7df1d
+# Several mitigations; results print after every 20
+prefixdctl mitigations withdraw <id1> <id2> --reason "false positive wave"
 
-# JSON on stdout, including the operation ID if pending
+# Every active mitigation: lists targets, asks for confirmation (--yes without a terminal)
+prefixdctl mitigations withdraw --all-active --reason "withdraw all"
+prefixdctl mitigations withdraw --all-active --yes --reason "withdraw all"
+
+# JSON on stdout
 prefixdctl mitigations withdraw <id> --reason "false positive" -f json
 ```
 
@@ -1120,7 +1132,7 @@ The CLI refuses a blank reason before sending the request. The authenticated
 API identity supplies the actor. `--operator` is optional, accepted for older
 scripts and ignored; the CLI does not send it.
 
-The command exits 0 only when the controller answers `200`, meaning deletion
+For a single ID, the command exits 0 only when the controller answers `200`, meaning deletion
 completion was committed. A `202` means the withdrawal was saved but completion
 is unconfirmed: the command prints to stderr that it is pending, names the
 `operation_id` and says that prefixd retries until completion, then exits 1. With
@@ -1134,9 +1146,93 @@ the [Exit Codes](#exit-codes) mapping for their response status (for example
 `400` and `422` use 6, `401` and `403` use 4, and `404` uses 5). Only a
 `not_saved` answer with a compatible refusal code says this attempt saved
 nothing and sent no delete. A missing or contradictory code leaves the outcome
-unknown. A transport failure or unreadable required body stays exit 3. See the
+unknown. A transport failure or unreadable required body stays exit 3; a
+connection that was never made says `cannot reach the controller, nothing was
+sent` instead of claiming an unknown outcome. See the
 [withdrawal API](api.md#withdraw-mitigation) for the four outcomes and the
 original immutable actor and reason.
+
+Two or more IDs, or `--all-active`, call `POST /v1/mitigations/withdraw` in
+chunks of at most 20 IDs. Duplicate IDs (including case variants) are sent
+once. In table format each batch's results print as soon as that batch returns;
+`-f json` prints one aggregated document at the end. After a failed batch
+request, no further batch is sent and the remaining IDs are reported as
+`not_sent` (`Not sent`).
+
+`--all-active` reads this controller's POP from `GET /v1/config/settings`, then
+reads every page of active and escalated mitigations for that POP only. It
+covers active FlowSpec rules and blackholes at that POP when the list was read;
+it does not cover scrubber diversions (use `prefixdctl diversions withdraw`) or
+rules added after the list was read. If reading the POP or the list fails,
+nothing is withdrawn. When no active mitigations exist at this POP, `--all-active`
+prints an empty summary and exits 0 (including with `-f json` and without
+`--yes`). Otherwise it lists what it will withdraw and asks for confirmation;
+without a terminal it refuses with exit 2 unless `--yes` is given, and with
+`-f json` without `--yes` it prints `{"targets": [...]}` and exits 2 without
+prompting (even on a terminal). After `--all-active`, if `/v1/automation`
+reports `active`, stderr prints a one-line reminder that new detector reports
+can add rules again; a failed check says nothing and never blocks withdrawal.
+Exit codes:
+
+- `0`: every requested mitigation was withdrawn (or `--all-active` found none).
+- `9`: partial success (at least one withdrawn, others pending, refused,
+  rate-limited (`429`) on a later batch, or not sent, and no unknown outcome).
+- `1`: at least one mitigation had an unknown outcome (lost commit reply,
+  omitted item, malformed response or `500`/`503`), all were pending,
+  rate-limited (`429`) or standby/unavailable (`503`) on the first batch, or a
+  local request/URL error occurred before sending. A lost answer is never
+  reported as success.
+- `3`: controller unreachable or response cut off in transport.
+- `4`: `401` or `403` on any request (wrong role; Operator or Admin required).
+- `6`: `400`/`422` or every requested mitigation was refused (`not_saved` on
+  `200`/`400`/`422`).
+- `2`: invalid arguments, or `--all-active` with targets and without `--yes` in
+  `-f json` or without a terminal.
+
+See the [withdrawal API](api.md#withdraw-mitigation) and
+[bulk withdrawal API](api.md#bulk-withdraw-mitigations).
+
+---
+
+## Automation
+
+Pause and resume automatic detector mitigations at this controller's POP over
+`/v1/automation`, `/v1/automation/pause`, `/v1/automation/review` and
+`/v1/automation/resume` ([Automation Pause](api.md#automation-pause)).
+
+```bash
+# Show whether automation is active or paused (Viewer role or higher)
+prefixdctl automation status
+
+# Pause automatic mitigations at this POP (Admin role)
+prefixdctl automation pause --reason "bad detector reports"
+
+# Review held events and resume (Admin role; --yes required without a terminal)
+prefixdctl automation resume --reason "detector fixed"
+prefixdctl automation resume --yes --reason "detector fixed"
+```
+
+- `automation status` prints the POP state, revision and (for Operator and
+  above) who paused and why. It exits 0 when active or paused, 1 when the state
+  is `unknown` (`503`), 3 on transport error and 4 on `401`/`403`.
+- `automation pause --reason TEXT` commits a durable pause. An already-paused
+  POP exits 0 and reports that the original actor and reason stayed. If
+  `local_drain` is `unknown`, it prints the saved pause on stdout, warns on
+  stderr and exits 9. It exits 1 when the change is not confirmed (`503`), 3 on
+  transport error, 4 on `401`/`403` (Admin required) and 6 on `400`/`422`.
+- `automation resume [--reason TEXT] [--yes]` always reads and displays
+  `GET /v1/automation/review` before resuming; it never skips the review.
+  Without `--yes` it prompts on a terminal in table format and exits 2 without
+  a terminal; with `-f json` and no `--yes` it prints the review JSON and exits
+  2 without prompting (even on a terminal). Immediately before
+  `POST /v1/automation/resume`, it reads the review again and checks that it is
+  still the same pause (state and revision): if someone else already resumed,
+  it prints that automation is active and exits 0 without posting; if another
+  pause replaced it, it refuses with exit 1. If the counts grew during the same
+  pause, it prints the updated counts in one line and continues.
+
+All three subcommands support `-f json` and redact configured credentials from
+both stdout and stderr.
 
 ---
 
@@ -1620,9 +1716,13 @@ prefixdctl -f json safelist add 10.0.0.1/32 --reason "router loopback"
 The authenticated API identity is recorded as `added_by`. `--operator` is
 optional, accepted for older scripts and ignored.
 
-The entry is saved before covered withdrawals run. Table output lists each
-withdrawn mitigation ID on stdout and notes that covered host FlowSpec rules are
-not withdrawn. If the response carries `withdrawal_error`, the command prints
+The entry is saved before covered withdrawals run. The request withdraws
+overlapping blackholes and non-host FlowSpec rules, and active scrubber
+diversions for covered addresses begin draining on the next 5-second scrubber
+pass and stay `withdrawing` until their
+[absence is confirmed](../how-to/scrubber-diversion.md#read-the-evidence-and-failure-state). Table
+output lists each withdrawn mitigation ID on stdout and notes that covered host
+FlowSpec rules are not withdrawn. If the response carries `withdrawal_error`, the command prints
 the warning on stderr, adds the host FlowSpec note there, and exits 9; stdout
 still lists any mitigation IDs that finished withdrawing. Inspect active
 mitigations before treating the address as clear. `-f json` prints the whole
@@ -1967,6 +2067,30 @@ prefixdctl -f json mitigations list
 
 ---
 
+## Request Deadlines
+
+`prefixdctl` closes a request whose controller or proxy does not answer. Reads
+use one default deadline; state changes use a longer one because the controller
+may spend a 5 second database budget per lifecycle turn, a 3 second guarded
+speaker call and, for bulk withdrawal, up to 20 rules in one request.
+
+| Command kind | Limit | On timeout |
+|--------------|-------|------------|
+| Reads not listed below (`status`, `peers`, `mitigations get`, `events show`, `signal-groups show`, `safelist list`, `scrubbers list`, `diversions list`/`get`, `speaker list-routes`, `automation status`, previews) | 15 seconds per request, connecting, headers and body included | Exit 3 with `request failed` |
+| Paged listings (`events list`, `audit list`, `signal-groups list`, `mitigations list`, and the active list read by `mitigations withdraw --all-active`) | 120 seconds per page, body included; each page is a separate request | Exit 3; `--all` prints `output is incomplete` and the cursor to continue |
+| `status` settings read | 3 seconds; the health detail read uses the 15 second default | Warns and keeps the health request's exit code |
+| `mitigations list --router-check` | 15 seconds for the health read, 30 seconds together with the rules read | Exit 3 after the health read, exit 1 with `router check listing timed out` after both |
+| `doctor` | 10 seconds per request | Exit 3 with `doctor request failed` |
+| Changes (`mitigations create`, `extend`, `upstreams`, `withdraw`, `safelist add`/`remove`, `reload`, `scrubbers arm`, `diversions create`/`withdraw`, `automation pause`/`resume`, `send-corroborator`, `inventory import netbox --reload`) | 180 seconds per request, connecting, headers and body included; bulk `mitigations withdraw` sends at most 20 IDs per request | Exit 3 with an unknown outcome and the command that shows the real state; bulk `mitigations withdraw` still prints its summary with withdrawn, unknown and not sent counts |
+| `automation` active warning after withdrawal | 3 seconds | Ignored; never blocks withdrawal |
+| `update check` | 10 seconds per release or health request | Exit 1 |
+| `update verify` | 5 seconds for health detail, 20 seconds for release requests and Docker commands, 300 seconds for configuration and signature captures | Exit 7 or 8 |
+| `inventory import netbox` | 30 seconds per NetBox page, 300 seconds for both scans, 15 seconds for each controller read, 30 seconds for the reload with its check | Import failure, or `reload uncertain` with the candidate left on disk |
+| `rollback` | 5 seconds to connect, 120 seconds before commit, 30 seconds for commit and 30 seconds per statement | Exit 1 |
+| Local commands (`version`, `operators`, `tokens`, `migrations`) | No controller request | Local command's own exit code |
+
+---
+
 ## Exit Codes
 
 | Code | Meaning |
@@ -1974,13 +2098,13 @@ prefixdctl -f json mitigations list
 | 0 | Success |
 | 1 | Any other failure, including a response this table does not name, a local validation or safety refusal, an invalid URL or request before sending, a parse error, a database error, or any `update check` failure; stderr carries the error |
 | 2 | Invalid command-line usage, such as an unknown command, a missing argument, or a token and a session cookie together |
-| 3 | Could not send the request or get the response headers, or a successful response's body that the command needs could not be read; includes a connection failure, timeout, redirect failure or TLS certificate failure |
+| 3 | Could not send the request or get the response headers, or a successful response's body that the command needs could not be read; includes a connection failure, timeout, redirect failure or TLS certificate failure. A change that never connected says nothing was sent; a failure after sending or following a redirect keeps its unknown outcome |
 | 4 | The controller answered `401 Unauthorized` or `403 Forbidden` |
 | 5 | The controller answered `404 Not Found` |
 | 6 | The controller answered `400 Bad Request` or `422 Unprocessable Entity` |
 | 7 | `update verify` refused the release or the upgrade is manual only |
 | 8 | `update verify` could not complete independent verification |
-| 9 | `safelist add` saved the entry, but the response carried `withdrawal_error`; stderr has the warning and stdout has any withdrawn mitigation IDs |
+| 9 | Partial success: `safelist add` saved with `withdrawal_error`, `automation pause` saved with `local_drain: unknown`, or bulk `mitigations withdraw` withdrew some rules while others were pending or refused (with no unknown outcomes) |
 | 10 | `doctor`: at least one check failed |
 | 11 | `doctor`: no check failed, but at least one was unobserved |
 | 12 | `reload`, `safelist add` or an import reload received `409 protection_loss_unconfirmed`; stderr names the impact and confirming command. Import restores the previous file first. |
@@ -1990,8 +2114,13 @@ prefixdctl -f json mitigations list
 codes come from the command's own failure, the HTTP response status, or the
 transport error, not from the error text. Any failure sending a request or
 waiting for response headers, including a server closing before headers or a
-redirect that loops or is refused, uses code 3. A builder error before anything
-is sent, such as an invalid URL, uses code 1. Once a response status arrives, it
+redirect that loops or is refused, uses code 3. A change whose connection was
+never made — refused, no route, name lookup failure, TLS handshake failure, or a
+connect timeout reported as a connect error — exits 3 with `cannot reach the
+controller, nothing was sent` and is not an unknown outcome. A redirect followed
+before a later connection failure, or a timeout after connecting, still leaves
+the outcome unknown. A builder error before anything is sent, such as an invalid
+URL, uses code 1. Once a response status arrives, it
 decides the exit code: 401 and 403 use 4, 404 uses 5, 400 and 422 use 6, other
 error statuses use 1, and a successful response whose body the command does not
 use uses 0, even if the error or unused body is cut off. Code 3 remains for a

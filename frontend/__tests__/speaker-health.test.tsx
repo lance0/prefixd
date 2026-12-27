@@ -486,6 +486,7 @@ describe("speaker observation UI", { timeout: 10_000 }, () => {
     const view = await show(<AdminPage />)
     const status = routers().getByRole("status")
     expect(status).toHaveTextContent("No router is set up")
+    expect(status.querySelector('[data-tone="bad"]')).toBeNull()
 
     servePeers({ status: "observed", peers: [{ peer: "router", address: "192.0.2.1", state: "established", admin_state: "enabled" }] })
     await act(() => view.mutate()("health-peers"))

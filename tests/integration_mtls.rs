@@ -2,7 +2,7 @@ mod common;
 #[path = "common/tls.rs"]
 mod test_tls;
 
-use std::{path::Path, process::Stdio, sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use axum::{body::Body, http::Request};
 use prefixd::{
@@ -224,14 +224,13 @@ async fn invalid_mtls_daemon_exits_before_database_speaker_or_listener_startup()
     let mut settings = mtls_settings();
     settings.http.tls = Some(fixture_tls());
     write_settings(directory.path(), &settings);
-    let mut child = daemon(directory.path(), &database_url)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let connected = tokio::time::timeout(Duration::from_secs(5), database.accept()).await;
-    child.kill().await.unwrap();
-    child.wait().await.unwrap();
+    let mut child =
+        common::controller::Controller::spawn(&mut daemon(directory.path(), &database_url));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let connected = child
+        .until(deadline, "database probe", database.accept())
+        .await;
+    child.stop().await;
     assert!(
         connected.is_ok(),
         "valid configuration must reach the database probe"
@@ -243,10 +242,8 @@ async fn valid_native_mtls_requires_a_client_certificate_and_retains_admin_acces
     let ctx = common::TestContext::new().await;
     let directory = tempfile::tempdir().unwrap();
     write_app_files(directory.path());
-    let reservation = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = reservation.local_addr().unwrap();
     let mut settings = mtls_settings();
-    settings.http.listen = address.to_string();
+    common::controller::ephemeral(&mut settings);
     let (root, leaf, key) = test_tls::loopback_certificates();
     let write = |name, value: &str| {
         let path = directory.path().join(name);
@@ -272,35 +269,28 @@ async fn valid_native_mtls_requires_a_client_certificate_and_retains_admin_acces
         .timeout(Duration::from_secs(2))
         .build()
         .unwrap();
-    drop(reservation);
-    let mut child = daemon(
+    let mut controller = common::controller::Controller::spawn(&mut daemon(
         directory.path(),
         &ctx.state.settings.storage.connection_string,
-    )
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .spawn()
-    .unwrap();
+    ));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let address = controller.address(deadline).await;
     let endpoint = format!("https://{address}");
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if trusted
-                .get(format!("{endpoint}/v1/health"))
-                .send()
-                .await
-                .is_ok()
-            {
-                break;
+    controller
+        .until(deadline, "mTLS ready", async {
+            loop {
+                if trusted
+                    .get(format!("{endpoint}/v1/health"))
+                    .send()
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "mTLS daemon exited before readiness"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("mTLS daemon did not become ready");
+        })
+        .await;
     assert!(
         anonymous
             .get(format!("{endpoint}/v1/health"))
@@ -314,6 +304,5 @@ async fn valid_native_mtls_requires_a_client_certificate_and_retains_admin_acces
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
-    child.kill().await.unwrap();
-    child.wait().await.unwrap();
+    controller.stop().await;
 }

@@ -558,6 +558,7 @@ struct OperationsIncidentRow {
     pop: String,
     kind: String,
     causes: Vec<String>,
+    detail: Option<String>,
     #[sqlx(try_from = "jiff_sqlx::Timestamp")]
     opened_at: Timestamp,
     #[sqlx(try_from = "jiff_sqlx::Timestamp")]
@@ -579,10 +580,30 @@ impl OperationsIncidentRow {
             pop: self.pop,
             kind,
             causes: self.causes,
+            detail: self.detail,
             opened_at: self.opened_at,
             updated_at: self.updated_at,
             resolved_at: self.resolved_at,
         })
+    }
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct RouterSessionPeerRow {
+    peer_address: String,
+    confirmed_down: bool,
+    down_state: Option<String>,
+    description: Option<String>,
+}
+
+impl From<RouterSessionPeerRow> for crate::domain::RouterSessionPeer {
+    fn from(row: RouterSessionPeerRow) -> Self {
+        Self {
+            peer_address: row.peer_address,
+            confirmed_down: row.confirmed_down,
+            down_state: row.down_state,
+            description: row.description,
+        }
     }
 }
 
@@ -1275,6 +1296,50 @@ impl Repository {
         Ok(())
     }
 
+    async fn apply_router_session_peer_changes(
+        connection: &mut PgConnection,
+        pop: &str,
+        changes: &crate::domain::RouterSessionPeerChanges,
+    ) -> Result<()> {
+        for peer in &changes.upserts {
+            sqlx::query(
+                "INSERT INTO router_session_peers (
+                     pop, target_id, peer_address, confirmed_down, down_state, description, updated_at
+                 )
+                 VALUES ($1, $2, $3, $4, $5, $6, now())
+                 ON CONFLICT (pop, target_id, peer_address)
+                 DO UPDATE SET
+                     confirmed_down = EXCLUDED.confirmed_down,
+                     down_state = EXCLUDED.down_state,
+                     description = EXCLUDED.description,
+                     updated_at = now()
+                 WHERE router_session_peers.confirmed_down IS DISTINCT FROM EXCLUDED.confirmed_down
+                    OR router_session_peers.down_state IS DISTINCT FROM EXCLUDED.down_state
+                    OR router_session_peers.description IS DISTINCT FROM EXCLUDED.description",
+            )
+            .bind(pop)
+            .bind(changes.target_id)
+            .bind(&peer.peer_address)
+            .bind(peer.confirmed_down)
+            .bind(peer.down_state.as_deref())
+            .bind(peer.description.as_deref())
+            .execute(&mut *connection)
+            .await?;
+        }
+        if !changes.deletes.is_empty() {
+            sqlx::query(
+                "DELETE FROM router_session_peers
+                 WHERE pop = $1 AND target_id = $2 AND peer_address = ANY($3::text[])",
+            )
+            .bind(pop)
+            .bind(changes.target_id)
+            .bind(&changes.deletes)
+            .execute(&mut *connection)
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Prepare a write of observed rules. One POP's writes follow each other
     /// through COMMIT, so a later one never overtakes one whose reply was lost.
     /// It takes no lock that real work waits for.
@@ -1881,6 +1946,30 @@ impl Repository {
             // rollback; the release ping flushes it.
             connection.return_to_pool().await;
             result
+        })
+        .await
+        .map_err(|_| PrefixdError::DatabaseBudgetExceeded)?
+    }
+
+    /// A bounded read with one REPEATABLE READ snapshot, so two statements
+    /// cannot observe a commit that landed between them.
+    async fn bounded_snapshot_connection(&self) -> Result<ReadConnection> {
+        let Some(deadline) = self.read_deadline else {
+            let transaction = self
+                .pool
+                .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                .await?;
+            return Ok(ReadConnection::ReadOnly(transaction, None));
+        };
+        Self::statement_budget(deadline)?;
+        tokio::time::timeout_at(deadline, async {
+            let mut transaction = self
+                .pool
+                .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                .await?;
+            let budget = Self::statement_budget(deadline)?;
+            let limit = Self::limit_read_statement(&mut transaction, budget).await?;
+            Ok(ReadConnection::ReadOnly(transaction, limit))
         })
         .await
         .map_err(|_| PrefixdError::DatabaseBudgetExceeded)?
@@ -4408,7 +4497,7 @@ impl RepositoryTrait for Repository {
             .incident_write(fence, stop, async |tx| {
                 Self::lock_operations_incident(tx, pop, kind).await?;
                 let existing = sqlx::query_as::<_, OperationsIncidentRow>(
-                    "SELECT incident_id, pop, kind, causes, opened_at, updated_at, resolved_at
+                    "SELECT incident_id, pop, kind, causes, detail, opened_at, updated_at, resolved_at
                      FROM operations_incidents
                      WHERE pop = $1 AND kind = $2 AND resolved_at IS NULL FOR UPDATE",
                 )
@@ -4432,7 +4521,7 @@ impl RepositoryTrait for Repository {
                         let row = sqlx::query_as::<_, OperationsIncidentRow>(
                             "UPDATE operations_incidents SET causes = $2, updated_at = now()
                              WHERE incident_id = $1
-                             RETURNING incident_id, pop, kind, causes, opened_at, updated_at, resolved_at",
+                             RETURNING incident_id, pop, kind, causes, detail, opened_at, updated_at, resolved_at",
                         )
                         .bind(row.incident_id)
                         .bind(&causes)
@@ -4447,7 +4536,7 @@ impl RepositoryTrait for Repository {
                     None => match expected {
                         Some((closed, _)) => {
                             let row = sqlx::query_as::<_, OperationsIncidentRow>(
-                                "SELECT incident_id, pop, kind, causes, opened_at, updated_at, resolved_at
+                                "SELECT incident_id, pop, kind, causes, detail, opened_at, updated_at, resolved_at
                                  FROM operations_incidents
                                  WHERE incident_id = $1 AND pop = $2 AND kind = $3",
                             )
@@ -4468,7 +4557,7 @@ impl RepositoryTrait for Repository {
                             let row = sqlx::query_as::<_, OperationsIncidentRow>(
                                 "INSERT INTO operations_incidents (pop, kind, causes)
                                  VALUES ($1, $2, $3)
-                                 RETURNING incident_id, pop, kind, causes, opened_at, updated_at, resolved_at",
+                                 RETURNING incident_id, pop, kind, causes, detail, opened_at, updated_at, resolved_at",
                             )
                             .bind(pop)
                             .bind(kind_str)
@@ -4485,6 +4574,7 @@ impl RepositoryTrait for Repository {
             incident: row.into_domain()?,
             opened,
             updated,
+            detail_updated: false,
             stale,
         })
     }
@@ -4508,7 +4598,7 @@ impl RepositoryTrait for Repository {
                     "UPDATE operations_incidents SET resolved_at = now(), updated_at = now()
                      WHERE pop = $1 AND kind = $2 AND resolved_at IS NULL AND incident_id = $3
                        AND causes @> $4::text[] AND causes <@ $4::text[]
-                     RETURNING incident_id, pop, kind, causes, opened_at, updated_at, resolved_at",
+                     RETURNING incident_id, pop, kind, causes, detail, opened_at, updated_at, resolved_at",
                 )
                 .bind(pop)
                 .bind(kind_str)
@@ -4525,7 +4615,7 @@ impl RepositoryTrait for Repository {
         self.read_phase("open_operations_incidents", async |db| {
             let mut connection = db.bounded_read_connection().await?;
             let rows = sqlx::query_as::<_, OperationsIncidentRow>(
-                "SELECT incident_id, pop, kind, causes, opened_at, updated_at, resolved_at
+                "SELECT incident_id, pop, kind, causes, detail, opened_at, updated_at, resolved_at
                  FROM operations_incidents
                  WHERE pop = $1 AND resolved_at IS NULL
                  ORDER BY CASE kind WHEN 'controller' THEN 0 ELSE 1 END, opened_at, incident_id",
@@ -4536,6 +4626,219 @@ impl RepositoryTrait for Repository {
             rows.into_iter()
                 .map(OperationsIncidentRow::into_domain)
                 .collect()
+        })
+        .await
+    }
+
+    async fn operations_state(
+        &self,
+        pop: &str,
+        target_id: Option<Uuid>,
+    ) -> Result<(
+        Vec<OperationsIncident>,
+        Option<Vec<crate::domain::RouterSessionPeer>>,
+    )> {
+        self.read_phase("operations_state", async |db| {
+            let mut connection = db.bounded_snapshot_connection().await?;
+            let incidents = sqlx::query_as::<_, OperationsIncidentRow>(
+                "SELECT incident_id, pop, kind, causes, detail, opened_at, updated_at, resolved_at
+                 FROM operations_incidents
+                 WHERE pop = $1 AND resolved_at IS NULL
+                 ORDER BY CASE kind WHEN 'controller' THEN 0 ELSE 1 END, opened_at, incident_id",
+            )
+            .bind(pop)
+            .fetch_all(&mut *connection)
+            .await?;
+            #[cfg(test)]
+            snapshot_read_hook::pause().await;
+            let peers = match target_id {
+                Some(target_id) => {
+                    let rows = sqlx::query_as::<_, RouterSessionPeerRow>(
+                        "SELECT peer_address, confirmed_down, down_state, description
+                         FROM router_session_peers
+                         WHERE pop = $1 AND target_id = $2
+                         ORDER BY peer_address",
+                    )
+                    .bind(pop)
+                    .bind(target_id)
+                    .fetch_all(&mut *connection)
+                    .await?;
+                    Some(rows.into_iter().map(Into::into).collect())
+                }
+                None => None,
+            };
+            let open = incidents
+                .into_iter()
+                .map(OperationsIncidentRow::into_domain)
+                .collect::<Result<Vec<_>>>()?;
+            Ok((open, peers))
+        })
+        .await
+    }
+
+    async fn commit_controller_operations(
+        &self,
+        pop: &str,
+        commit: &crate::domain::ControllerOperationsCommit<'_>,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+        stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<crate::domain::ControllerOperationsCommitResult> {
+        use crate::domain::{
+            ControllerIncidentWrite, ControllerOperationsCommitResult, OperationsIncidentKind,
+        };
+        let normalized_causes = match &commit.incident {
+            ControllerIncidentWrite::Upsert { causes, .. } => {
+                let raw: Vec<&str> = causes.iter().map(String::as_str).collect();
+                Some(
+                    crate::domain::normalize_operations_causes_for_kind(
+                        OperationsIncidentKind::Controller,
+                        &raw,
+                    )
+                    .ok_or_else(|| {
+                        PrefixdError::Config("invalid operations incident cause".into())
+                    })?,
+                )
+            }
+            _ => None,
+        };
+        let peer_changes = commit.peer_changes.filter(|changes| !changes.is_empty());
+        self.incident_write(fence, stop, async |tx| {
+            Self::lock_operations_incident(tx, pop, OperationsIncidentKind::Controller).await?;
+            match &commit.incident {
+                ControllerIncidentWrite::None => {
+                    if let Some(changes) = peer_changes {
+                        Self::apply_router_session_peer_changes(tx, pop, changes).await?;
+                    }
+                    Ok(ControllerOperationsCommitResult::PeersOnly)
+                }
+                ControllerIncidentWrite::Upsert {
+                    detail, expected, ..
+                } => {
+                    let causes = normalized_causes.as_ref().expect("validated above");
+                    let existing = sqlx::query_as::<_, OperationsIncidentRow>(
+                        "SELECT incident_id, pop, kind, causes, detail, opened_at, updated_at, resolved_at
+                         FROM operations_incidents
+                         WHERE pop = $1 AND kind = 'controller' AND resolved_at IS NULL FOR UPDATE",
+                    )
+                    .bind(pop)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    let (row, opened, updated, detail_updated, stale) = match existing {
+                        Some(row)
+                            if !crate::domain::operations_episode_matches(
+                                &row.clone().into_domain()?,
+                                *expected,
+                            ) =>
+                        {
+                            // Stale episode: apply neither peer changes nor incident updates.
+                            (row, false, false, false, true)
+                        }
+                        Some(row) => {
+                            if let Some(changes) = peer_changes {
+                                Self::apply_router_session_peer_changes(tx, pop, changes).await?;
+                            }
+                            let causes_changed = row.causes != *causes;
+                            let detail_changed = row.detail.as_deref() != *detail;
+                            if causes_changed || detail_changed {
+                                let row = sqlx::query_as::<_, OperationsIncidentRow>(
+                                    "UPDATE operations_incidents
+                                     SET causes = $2, detail = $3, updated_at = now()
+                                     WHERE incident_id = $1
+                                     RETURNING incident_id, pop, kind, causes, detail, opened_at, updated_at, resolved_at",
+                                )
+                                .bind(row.incident_id)
+                                .bind(causes)
+                                .bind(*detail)
+                                .fetch_one(&mut *tx)
+                                .await?;
+                                (
+                                    row,
+                                    false,
+                                    causes_changed,
+                                    !causes_changed && detail_changed,
+                                    false,
+                                )
+                            } else {
+                                (row, false, false, false, false)
+                            }
+                        }
+                        None => match expected {
+                            Some((closed, _)) => {
+                                let row = sqlx::query_as::<_, OperationsIncidentRow>(
+                                    "SELECT incident_id, pop, kind, causes, detail, opened_at, updated_at, resolved_at
+                                     FROM operations_incidents
+                                     WHERE incident_id = $1 AND pop = $2 AND kind = 'controller'",
+                                )
+                                .bind(closed)
+                                .bind(pop)
+                                .fetch_optional(&mut *tx)
+                                .await?
+                                .ok_or_else(|| {
+                                    PrefixdError::conflict(
+                                        crate::error::ConflictCause::OperationsIncident,
+                                        "operations incident episode not found",
+                                    )
+                                })?;
+                                (row, false, false, false, true)
+                            }
+                            None => {
+                                if let Some(changes) = peer_changes {
+                                    Self::apply_router_session_peer_changes(tx, pop, changes)
+                                        .await?;
+                                }
+                                let row = sqlx::query_as::<_, OperationsIncidentRow>(
+                                    "INSERT INTO operations_incidents (pop, kind, causes, detail)
+                                     VALUES ($1, 'controller', $2, $3)
+                                     RETURNING incident_id, pop, kind, causes, detail, opened_at, updated_at, resolved_at",
+                                )
+                                .bind(pop)
+                                .bind(causes)
+                                .bind(*detail)
+                                .fetch_one(&mut *tx)
+                                .await?;
+                                (row, true, false, false, false)
+                            }
+                        },
+                    };
+                    Ok(ControllerOperationsCommitResult::Upsert(
+                        OperationsIncidentTransition {
+                            incident: row.into_domain()?,
+                            opened,
+                            updated,
+                            detail_updated,
+                            stale,
+                        },
+                    ))
+                }
+                ControllerIncidentWrite::Resolve {
+                    incident_id,
+                    causes,
+                    detail,
+                } => {
+                    let row = sqlx::query_as::<_, OperationsIncidentRow>(
+                        "UPDATE operations_incidents
+                         SET resolved_at = now(), updated_at = now(), detail = COALESCE($4, detail)
+                         WHERE pop = $1 AND kind = 'controller' AND resolved_at IS NULL
+                           AND incident_id = $2
+                           AND causes @> $3::text[] AND causes <@ $3::text[]
+                         RETURNING incident_id, pop, kind, causes, detail, opened_at, updated_at, resolved_at",
+                    )
+                    .bind(pop)
+                    .bind(incident_id)
+                    .bind(causes)
+                    .bind(*detail)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if row.is_some()
+                        && let Some(changes) = peer_changes
+                    {
+                        Self::apply_router_session_peer_changes(tx, pop, changes).await?;
+                    }
+                    Ok(ControllerOperationsCommitResult::Resolved(
+                        row.map(OperationsIncidentRow::into_domain).transpose()?,
+                    ))
+                }
+            }
         })
         .await
     }
@@ -8937,6 +9240,30 @@ mod unban_plan_under_lock {
 
         pool.close().await;
         container.rm().await.unwrap();
+    }
+}
+
+/// Lets a test commit between the two statements of `operations_state`.
+#[cfg(test)]
+pub(crate) mod snapshot_read_hook {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    #[derive(Clone, Default)]
+    pub(crate) struct Hook {
+        pub(crate) paused: Arc<Notify>,
+        pub(crate) resume: Arc<Notify>,
+    }
+
+    tokio::task_local! {
+        pub(crate) static HOOK: Hook;
+    }
+
+    pub(super) async fn pause() {
+        if let Ok(hook) = HOOK.try_with(Hook::clone) {
+            hook.paused.notify_one();
+            hook.resume.notified().await;
+        }
     }
 }
 

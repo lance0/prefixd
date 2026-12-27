@@ -7,7 +7,11 @@ use prefixd::error::{ApiErrorCode, database_error_text};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+#[path = "prefixdctl/automation.rs"]
+mod automation;
 #[path = "prefixdctl/doctor.rs"]
 mod doctor;
 #[path = "prefixdctl/event_preview.rs"]
@@ -22,6 +26,8 @@ mod rollback;
 mod router_rules;
 #[path = "prefixdctl/update.rs"]
 mod update;
+#[path = "prefixdctl/withdraw.rs"]
+mod withdraw;
 
 #[derive(Subcommand)]
 enum RollbackCommand {
@@ -75,6 +81,9 @@ enum OutputFormat {
 enum Commands {
     #[command(subcommand, hide = true)]
     UpgradeHelper(update::verify::helper::Command),
+    /// Inspect, pause or resume automatic mitigations at this POP
+    #[command(subcommand)]
+    Automation(automation::AutomationCommands),
     /// Inspect or explicitly re-arm configured scrubber profiles
     #[command(subcommand)]
     Scrubbers(ScrubberCommands),
@@ -417,10 +426,23 @@ enum MitigationCommands {
         change: UpstreamChangeArgs,
     },
 
-    /// Withdraw a mitigation
+    /// Withdraw one or more mitigations
     Withdraw {
-        /// Mitigation ID
-        id: String,
+        /// Mitigation IDs (one uses the single route; two or more use the bulk route)
+        #[arg(
+            value_name = "ID",
+            required_unless_present = "all_active",
+            conflicts_with = "all_active"
+        )]
+        ids: Vec<String>,
+
+        /// Withdraw every active mitigation (lists targets and asks for confirmation)
+        #[arg(long)]
+        all_active: bool,
+
+        /// Confirm --all-active without a terminal prompt
+        #[arg(long, requires = "all_active")]
+        yes: bool,
 
         /// Nonblank reason for withdrawal, at most 1,024 UTF-8 bytes
         #[arg(short, long, value_parser = parse_reason)]
@@ -870,6 +892,9 @@ struct MitigationResponse {
     mitigation_id: String,
     status: String,
     customer_id: Option<String>,
+    /// Read for `--all-active`; left out of the JSON output, as before.
+    #[serde(default, skip_serializing)]
+    pop: Option<String>,
     victim_ip: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dst_prefix: Option<String>,
@@ -1573,6 +1598,7 @@ impl HttpFailure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExitCategory {
     Failure,
+    Usage,
     Connection,
     Auth,
     NotFound,
@@ -1588,6 +1614,7 @@ impl ExitCategory {
     fn code(self) -> u8 {
         match self {
             Self::Failure => 1,
+            Self::Usage => 2,
             Self::Connection => 3,
             Self::Auth => 4,
             Self::NotFound => 5,
@@ -1606,6 +1633,8 @@ impl ExitCategory {
 struct CliError {
     category: ExitCategory,
     message: String,
+    /// True only when the request failed before any request bytes were sent.
+    not_sent: bool,
 }
 
 impl CliError {
@@ -1613,6 +1642,7 @@ impl CliError {
         Self {
             category,
             message: message.into(),
+            not_sent: false,
         }
     }
 
@@ -1738,6 +1768,23 @@ fn cause(error: &dyn std::error::Error) -> String {
         .to_string()
 }
 
+/// Default deadline for requests that only read, covering connect, headers and
+/// body. The controller's bounded reads allow at most 5 s (health detail,
+/// doctor, event and manual previews, audit list, automation review/read,
+/// observations, and the 3 s credential lookup); 15 s leaves margin. Paged
+/// listings keep their own 120 s per-page deadline (`PAGE_TIMEOUT`).
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Deadline for requests that change state, applied once in
+/// [`Client::change_request`]. The longest bounded server change is a 20-ID
+/// bulk withdrawal: each ID has a 5 s database budget (`db::budget::TOTAL`) and
+/// one 3 s guarded speaker call (`bgp::GUARDED_RPC_DEADLINE`), 20 * 8 s = 160 s.
+/// An automation pause spends 5 s on its database change, waits up to 10 s for
+/// the lifecycle mutex (`LOCAL_DRAIN_TIMEOUT`) and 5 s on its read. A detector
+/// unban is bounded by 13 s (`UNBAN_REQUEST_TIMEOUT`) plus 0.9 s end grace.
+/// 180 s covers them.
+const CHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
 struct Client {
     base_url: String,
     token: Option<String>,
@@ -1746,6 +1793,9 @@ struct Client {
     /// only plain HTTP works.
     no_https: Option<String>,
     session_cookie: Option<String>,
+    /// Set by the first redirect. A connect error is then no proof that nothing
+    /// was sent: a request reached a server before.
+    redirected: Arc<AtomicBool>,
 }
 
 impl Client {
@@ -1753,18 +1803,29 @@ impl Client {
     /// does not need one, so fall back to a client that trusts none. It still
     /// checks certificates, so every HTTPS request fails.
     fn new(base_url: String, token: Option<String>) -> Result<Self, String> {
-        Self::with_builder(base_url, token, reqwest::Client::builder)
+        let redirected = Arc::new(AtomicBool::new(false));
+        let mut client = Self::with_builder(base_url, token, READ_TIMEOUT, || {
+            let redirected = Arc::clone(&redirected);
+            reqwest::Client::builder().redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                redirected.store(true, Ordering::Relaxed);
+                reqwest::redirect::Policy::default().redirect(attempt)
+            }))
+        })?;
+        client.redirected = redirected;
+        Ok(client)
     }
 
     fn with_builder(
         base_url: String,
         token: Option<String>,
+        timeout: std::time::Duration,
         builder: impl Fn() -> reqwest::ClientBuilder,
     ) -> Result<Self, String> {
-        let (http, no_https) = match builder().build() {
+        let build = || builder().timeout(timeout);
+        let (http, no_https) = match build().build() {
             Ok(http) => (http, None),
             Err(error) => {
-                let http = builder()
+                let http = build()
                     .tls_certs_only([])
                     .build()
                     .map_err(|e| format!("cannot build the HTTP client: {}", cause(&e)))?;
@@ -1777,6 +1838,7 @@ impl Client {
             http,
             no_https,
             session_cookie: None,
+            redirected: Arc::default(),
         })
     }
 
@@ -1800,7 +1862,14 @@ impl Client {
         } else {
             ExitCategory::Connection
         };
-        CliError::new(category, message)
+        // A connect error means that no request bytes were written, unless an
+        // earlier request of a redirect was.
+        let not_sent = error.is_connect() && !self.redirected.load(Ordering::Relaxed);
+        CliError {
+            category,
+            message,
+            not_sent,
+        }
     }
 
     /// The credential each request sends, named for error messages.
@@ -1864,8 +1933,37 @@ impl Client {
         response_json(resp).await
     }
 
-    async fn delete_response(&self, path: &str) -> Result<reqwest::Response, CliError> {
-        self.request(reqwest::Method::DELETE, path)
+    /// Every state-changing request gets the longer deadline here.
+    fn change_request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        self.request(method, path).timeout(CHANGE_TIMEOUT)
+    }
+
+    async fn post_change_response(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<reqwest::Response, CliError> {
+        self.change_request(reqwest::Method::POST, path)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| self.request_failed(e))
+    }
+
+    async fn post_change<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T, CliError> {
+        let resp = self.post_change_response(path, body).await?;
+        if !resp.status().is_success() {
+            return Err(response_error(resp, self.credential()).await);
+        }
+        response_json(resp).await
+    }
+
+    async fn delete_change_response(&self, path: &str) -> Result<reqwest::Response, CliError> {
+        self.change_request(reqwest::Method::DELETE, path)
             .send()
             .await
             .map_err(|e| self.request_failed(e))
@@ -1920,7 +2018,8 @@ fn secrets(token: Option<&str>, cookie: Option<&str>) -> Vec<String> {
         .into_iter()
         .flat_map(|header| header.split(';'))
         .filter_map(|pair| pair.split_once('='))
-        .map(|(_, value)| value.trim())
+        // Without its quotes: JSON output escapes them.
+        .map(|(_, value)| value.trim().trim_matches('"'))
         .filter(|value| value.len() >= 8);
     let mut secrets: Vec<String> = token
         .into_iter()
@@ -1947,6 +2046,64 @@ fn diagnostic(text: &str) -> std::io::Result<()> {
     let mut stderr = std::io::stderr().lock();
     writeln!(stderr, "{text}")?;
     stderr.flush()
+}
+
+/// Return text with configured credentials redacted.
+fn redact_secrets(text: &str) -> String {
+    redact(text, SECRETS.get().map_or(&[], Vec::as_slice))
+}
+
+/// Print a line to stdout with configured credentials redacted.
+fn println_redacted(text: &str) {
+    println!("{}", redact_secrets(text));
+}
+
+/// A request that never connected sent nothing, so its outcome is known.
+fn cannot_reach_controller(error: CliError) -> CliError {
+    CliError {
+        category: ExitCategory::Connection,
+        message: format!("cannot reach the controller, nothing was sent: {error}"),
+        not_sent: true,
+    }
+}
+
+/// A state-changing request whose transport failed may have reached the
+/// controller. Name the command that shows the current state.
+fn change_outcome_unknown(error: CliError, action: &str, check: &str) -> CliError {
+    if error.category != ExitCategory::Connection {
+        return error;
+    }
+    if error.not_sent {
+        return cannot_reach_controller(error);
+    }
+    CliError::new(
+        error.category,
+        format!("{action} outcome unknown: {error}. {check}"),
+    )
+}
+
+/// Ask a yes/no confirmation on stderr and read one line from `reader`.
+fn confirm_prompt_from(
+    prompt: &str,
+    mut reader: impl std::io::BufRead,
+    mut writer: impl std::io::Write,
+) -> Result<bool, CliError> {
+    write!(writer, "{prompt}").map_err(|e| CliError::failure(format!("prompt failed: {e}")))?;
+    writer
+        .flush()
+        .map_err(|e| CliError::failure(format!("prompt failed: {e}")))?;
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|e| CliError::failure(format!("could not read confirmation: {e}")))?;
+    let answer = line.trim().to_ascii_lowercase();
+    Ok(matches!(answer.as_str(), "y" | "yes"))
+}
+
+fn confirm_prompt(prompt: &str) -> Result<bool, CliError> {
+    let stdin = std::io::stdin();
+    let stderr = std::io::stderr();
+    confirm_prompt_from(prompt, stdin.lock(), stderr.lock())
 }
 
 #[tokio::main]
@@ -2065,7 +2222,7 @@ async fn main() -> ExitCode {
     );
     let client = |api| {
         let mut client = if verifying {
-            Client::with_builder(api, token, || {
+            Client::with_builder(api, token, READ_TIMEOUT, || {
                 reqwest::Client::builder()
                     .no_proxy()
                     .redirect(reqwest::redirect::Policy::none())
@@ -2122,6 +2279,9 @@ async fn main() -> ExitCode {
             }
             Commands::Update(UpdateCommands::Verify(args)) => {
                 return Ok(update::verify::run(args, format, &client(cli.api)?).await);
+            }
+            Commands::Automation(command) => {
+                automation::run(&client(cli.api)?, command, format).await
             }
             Commands::Scrubbers(command) => cmd_scrubbers(&client(cli.api)?, command).await,
             Commands::Diversions(command) => cmd_diversions(&client(cli.api)?, command).await,
@@ -2227,11 +2387,18 @@ async fn cmd_scrubbers(client: &Client, command: ScrubberCommands) -> Result<(),
                 return Err("invalid profile identifier".into());
             }
             client
-                .post(
+                .post_change(
                     &format!("/v1/scrubbers/{profile}/arm"),
                     &serde_json::json!({"revision":revision}),
                 )
-                .await?
+                .await
+                .map_err(|error| {
+                    change_outcome_unknown(
+                        error,
+                        "scrubber arm",
+                        "Check `prefixdctl scrubbers list` and audit before retrying.",
+                    )
+                })?
         }
     };
     println!(
@@ -2327,6 +2494,9 @@ fn require_vpn_diversion_preview<'a>(
     Ok(confirmation)
 }
 
+const DIVERSION_CREATE_CHECK: &str =
+    "Check `prefixdctl diversions list` and audit before retrying.";
+
 async fn submit_diversion(
     client: &Client,
     mut body: serde_json::Value,
@@ -2342,7 +2512,12 @@ async fn submit_diversion(
                     return Err("diversion confirmation changed; preview and confirm the complete VPN rule again".into());
                 }
                 body["diversion"]["confirmation"] = confirmation.into();
-                client.post("/v1/vpn/diversions", &body).await
+                client
+                    .post_change("/v1/vpn/diversions", &body)
+                    .await
+                    .map_err(|error| {
+                        change_outcome_unknown(error, "diversion create", DIVERSION_CREATE_CHECK)
+                    })
             }
         };
     }
@@ -2350,7 +2525,12 @@ async fn submit_diversion(
         None => client.post("/v1/diversions/preview", &body).await,
         Some(confirmation) => {
             body["confirmation"] = confirmation.into();
-            client.post("/v1/diversions", &body).await
+            client
+                .post_change("/v1/diversions", &body)
+                .await
+                .map_err(|error| {
+                    change_outcome_unknown(error, "diversion create", DIVERSION_CREATE_CHECK)
+                })
         }
     }
 }
@@ -2384,7 +2564,7 @@ async fn cmd_withdraw_diversion(
 ) -> Result<serde_json::Value, CliError> {
     let path = format!("/v1/diversions/{id}/withdraw");
     let resp = client
-        .post_response(&path, &serde_json::json!({ "reason": reason }))
+        .post_change_response(&path, &serde_json::json!({ "reason": reason }))
         .await
         .map_err(|error| unreadable_withdrawal_answer(DIVERSION_WITHDRAWAL, None, error))?;
     let status = resp.status();
@@ -2423,6 +2603,8 @@ const SETTINGS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 
 /// Most per-item detail lines `status` prints under one heading.
 const STATUS_DETAIL_LINES: usize = 32;
+const ROUTER_GUIDE: &str =
+    "https://github.com/lance0/prefixd/blob/main/docs/tutorials/quickstart.md#peer-with-a-router";
 
 /// Human lines for degraded health reasons, including the bounded export reason
 /// from the existing speaker summary when an unexported condition is reported.
@@ -2505,7 +2687,9 @@ fn router_session_lines(sessions: &RouterSessionsHealth) -> Vec<String> {
             }
             lines
         }
-        "no_peers" => vec!["  No BGP peers configured".into()],
+        "no_peers" => vec![format!(
+            "  No BGP peers configured. To connect a router, see {ROUTER_GUIDE}"
+        )],
         "unknown" => vec!["  Router session state unknown".into()],
         "error" => vec!["  Router session state unavailable".into()],
         _ => vec!["  Router session state unknown".into()],
@@ -2937,7 +3121,13 @@ async fn cmd_manual_mitigation(
         if let Some(warning) = manual_preview_warning(&preview) {
             let _ = diagnostic(&format!("warning: {warning}"));
         }
-        client.post(path, &body).await?
+        client.post_change(path, &body).await.map_err(|error| {
+            change_outcome_unknown(
+                error,
+                "mitigation create",
+                "Check `prefixdctl mitigations list --status active` and audit before retrying.",
+            )
+        })?
     } else if preview["outcome"] == "admissible" {
         preview
     } else {
@@ -3048,12 +3238,18 @@ async fn cmd_change_upstreams(
         body["ttl_seconds"] = serde_json::json!(ttl_seconds);
     }
     let path = format!("/v1/mitigations/{id}/upstreams");
-    let resp = client.post_response(&path, &body).await?;
+    let check = format!("Check `prefixdctl mitigations get {id}` and audit before retrying.");
+    let resp = client
+        .post_change_response(&path, &body)
+        .await
+        .map_err(|error| change_outcome_unknown(error, "upstream change", &check))?;
     let status = resp.status();
     if !status.is_success() {
         return Err(response_error(resp, client.credential()).await);
     }
-    let value: serde_json::Value = response_json(resp).await?;
+    let value: serde_json::Value = response_json(resp)
+        .await
+        .map_err(|error| change_outcome_unknown(error, "upstream change", &check))?;
     if status == StatusCode::ACCEPTED || value["announcement_outcome"] == "unconfirmed" {
         let warning = if value["status"] == "withdrawn" {
             "warning: change saved, but the blackhole was withdrawn; prefixd will not add it again"
@@ -3144,7 +3340,12 @@ async fn cmd_mitigations(
         } => {
             let path = format!("/v1/mitigations/{id}/extend");
             let body = serde_json::json!({ "ttl_seconds": ttl_seconds, "reason": reason });
-            let response: ExtendMitigationResponse = client.post(&path, &body).await?;
+            let check =
+                format!("Check `prefixdctl mitigations get {id}` and audit before retrying.");
+            let response: ExtendMitigationResponse = client
+                .post_change(&path, &body)
+                .await
+                .map_err(|error| change_outcome_unknown(error, "mitigation extend", &check))?;
             match format {
                 OutputFormat::Json => {
                     println!("{}", serde_json::to_string_pretty(&response).unwrap());
@@ -3169,8 +3370,20 @@ async fn cmd_mitigations(
             cmd_change_upstreams(client, id, change, format).await?;
         }
 
-        MitigationCommands::Withdraw { id, reason, .. } => {
-            cmd_withdraw_mitigation(client, &id, reason, format).await?;
+        MitigationCommands::Withdraw {
+            ids,
+            all_active,
+            yes,
+            reason,
+            ..
+        } => {
+            if all_active {
+                withdraw::cmd_withdraw_all_active(client, reason, yes, format).await?;
+            } else if ids.len() == 1 {
+                cmd_withdraw_mitigation(client, &ids[0], reason, format).await?;
+            } else {
+                withdraw::cmd_withdraw_bulk(client, ids, reason, format).await?;
+            }
         }
     }
 
@@ -3272,6 +3485,9 @@ fn unreadable_withdrawal_answer(
     if status.is_none() && error.category != ExitCategory::Connection {
         return error;
     }
+    if status.is_none() && error.not_sent {
+        return cannot_reach_controller(error);
+    }
     let status = status.map(|s| format!(" ({s})")).unwrap_or_default();
     let WithdrawalSubject { name, check } = subject;
     CliError::new(
@@ -3280,6 +3496,110 @@ fn unreadable_withdrawal_answer(
             "{name} outcome unknown{status}: {error}. Check {check} and audit before retrying; do not recreate the rule."
         ),
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WithdrawalErrorKind {
+    NotSaved,
+    AuthRefusal,
+    Unknown,
+}
+
+fn classify_withdrawal_error(
+    failure: &HttpFailure,
+    body: &serde_json::Value,
+) -> WithdrawalErrorKind {
+    match body["withdrawal"].as_str() {
+        Some("not_saved") if failure.confirms_refusal() => WithdrawalErrorKind::NotSaved,
+        None if failure.auth_refusal() => WithdrawalErrorKind::AuthRefusal,
+        _ => WithdrawalErrorKind::Unknown,
+    }
+}
+
+fn format_withdrawal_http_error(
+    status: reqwest::StatusCode,
+    body: &serde_json::Value,
+    credential: Option<&str>,
+    include_role_hint: bool,
+) -> (CliError, bool) {
+    let failure = HttpFailure::new(status, body);
+    let detail = body["error"]
+        .as_str()
+        .map(human_text)
+        .filter(|text| !text.trim().is_empty());
+    let retry_after = (status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+        .then(|| body["retry_after_seconds"].as_u64())
+        .flatten()
+        .map(|seconds| format!(" Retry after {seconds}s."));
+    let retry = retry_after.as_deref().unwrap_or("");
+    match classify_withdrawal_error(&failure, body) {
+        WithdrawalErrorKind::AuthRefusal => {
+            let err = if include_role_hint && status == reqwest::StatusCode::FORBIDDEN {
+                automation::role_error(
+                    status,
+                    body,
+                    credential,
+                    "withdraw mitigations",
+                    "Operator or Admin",
+                )
+            } else {
+                format_http_error(failure, detail, credential)
+            };
+            (err, true)
+        }
+        WithdrawalErrorKind::NotSaved => {
+            if include_role_hint
+                && status == reqwest::StatusCode::FORBIDDEN
+                && failure.auth_refusal()
+            {
+                let err = automation::role_error(
+                    status,
+                    body,
+                    credential,
+                    "withdraw mitigations",
+                    "Operator or Admin",
+                );
+                return (err, true);
+            }
+            let message = match detail.as_deref() {
+                Some(text) if text.ends_with('.') => {
+                    format!(
+                        "withdrawal not saved: {text}{retry} This attempt saved nothing and sent no delete."
+                    )
+                }
+                Some(text) => {
+                    format!(
+                        "withdrawal not saved: {text}.{retry} This attempt saved nothing and sent no delete."
+                    )
+                }
+                None => format!(
+                    "withdrawal not saved.{retry} This attempt saved nothing and sent no delete."
+                ),
+            };
+            (format_http_error(failure, Some(message), credential), true)
+        }
+        WithdrawalErrorKind::Unknown => {
+            let message = match detail.as_deref() {
+                Some(text) if text.ends_with('.') => {
+                    format!(
+                        "withdrawal outcome unknown: {text} Check pending withdrawals and audit before retrying; do not recreate the rule."
+                    )
+                }
+                Some(text) => {
+                    format!(
+                        "withdrawal outcome unknown: {text}. Check pending withdrawals and audit before retrying; do not recreate the rule."
+                    )
+                }
+                None => "withdrawal outcome unknown. Check pending withdrawals and audit before retrying; do not recreate the rule.".to_owned(),
+            };
+            (format_http_error(failure, Some(message), credential), false)
+        }
+    }
+}
+
+fn valid_pending_withdrawal(mitigation_status: Option<&str>, operation_id: Option<&str>) -> bool {
+    matches!(mitigation_status, Some("active" | "escalated"))
+        && operation_id.is_some_and(|op| uuid::Uuid::parse_str(op).is_ok())
 }
 
 async fn cmd_withdraw_mitigation(
@@ -3291,26 +3611,14 @@ async fn cmd_withdraw_mitigation(
     let path = format!("/v1/mitigations/{id}/withdraw");
     let body = serde_json::json!({ "reason": reason });
     let resp = client
-        .post_response(&path, &body)
+        .post_change_response(&path, &body)
         .await
         .map_err(|error| unreadable_withdrawal_answer(MITIGATION_WITHDRAWAL, None, error))?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
-        let failure = HttpFailure::new(status, &body);
-        let detail = body["error"].as_str().map(human_text);
-        let message = match body["withdrawal"].as_str() {
-            Some("not_saved") if failure.confirms_refusal() => Some(format!(
-                "withdrawal not saved: {} This attempt saved nothing and sent no delete.",
-                detail.as_deref().unwrap_or_default()
-            )),
-            None if failure.auth_refusal() => detail,
-            _ => Some(format!(
-                "withdrawal outcome unknown: {} Check pending withdrawals and audit before retrying; do not recreate the rule.",
-                detail.as_deref().unwrap_or_default()
-            )),
-        };
-        return Err(format_http_error(failure, message, client.credential()));
+        let (err, _) = format_withdrawal_http_error(status, &body, client.credential(), false);
+        return Err(err);
     }
     let answer: serde_json::Value = response_json(resp).await.map_err(|error| {
         unreadable_withdrawal_answer(MITIGATION_WITHDRAWAL, Some(status), error)
@@ -3327,25 +3635,24 @@ async fn cmd_withdraw_mitigation(
             (reqwest::StatusCode::OK, Some("withdrawn" | "expired"), None) => {
                 match format {
                     OutputFormat::Json => {
-                        println!("{}", serde_json::to_string_pretty(&answer).unwrap());
+                        println_redacted(&serde_json::to_string_pretty(&answer).unwrap());
                     }
                     OutputFormat::Table => {
-                        println!("Withdrawn mitigation {}", human_text(id));
+                        println_redacted(&format!("Withdrawn mitigation {}", human_text(id)));
                         let upstreams = answer["upstreams"].as_array();
                         for line in upstream_lines(upstreams.map_or(&[], Vec::as_slice)) {
-                            println!("{line}");
+                            println_redacted(&line);
                         }
                     }
                 }
                 return Ok(());
             }
-            (
-                reqwest::StatusCode::ACCEPTED,
-                Some(last @ ("active" | "escalated")),
-                Some(operation),
-            ) if answer["withdrawal"] == "pending" && uuid::Uuid::parse_str(operation).is_ok() => {
+            (reqwest::StatusCode::ACCEPTED, Some(last), Some(operation))
+                if answer["withdrawal"] == "pending"
+                    && valid_pending_withdrawal(Some(last), Some(operation)) =>
+            {
                 if matches!(format, OutputFormat::Json) {
-                    println!("{}", serde_json::to_string_pretty(&answer).unwrap());
+                    println_redacted(&serde_json::to_string_pretty(&answer).unwrap());
                 }
                 return Err(CliError::failure(format!(
                     "withdrawal pending for {} (operation_id {operation}). Saved; prefixd retries until completion. Don't create the rule again. Last known status: {last}.",
@@ -3413,7 +3720,10 @@ async fn cmd_safelist(
             if let Some(digest) = &confirm_protection_loss {
                 body["confirm_protection_loss"] = serde_json::json!(digest);
             }
-            let resp = client.post_response("/v1/safelist", &body).await?;
+            let resp = client
+                .post_change_response("/v1/safelist", &body)
+                .await
+                .map_err(safelist_connection_unknown)?;
             if !resp.status().is_success() {
                 return Err(safelist_add_http_error(resp, client, format, |digest| {
                     safelist_add_retry_command(client, format, &prefix, reason.as_deref(), digest)
@@ -3466,7 +3776,10 @@ async fn cmd_safelist(
 
         SafelistCommands::Remove { prefix } => {
             let path = format!("/v1/safelist/{}", urlencoding::encode(&prefix));
-            let resp = client.delete_response(&path).await?;
+            let resp = client
+                .delete_change_response(&path)
+                .await
+                .map_err(safelist_connection_unknown)?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
@@ -3869,6 +4182,22 @@ fn safelist_unknown_outcome(
     ))
 }
 
+/// A safelist change whose transport failed may have reached the controller.
+fn safelist_connection_unknown(error: CliError) -> CliError {
+    if error.category != ExitCategory::Connection {
+        return error;
+    }
+    if error.not_sent {
+        return cannot_reach_controller(error);
+    }
+    CliError::new(
+        error.category,
+        format!(
+            "safelist change outcome unknown: {error}. Check the entries and covered rules first with `prefixdctl safelist list` and `prefixdctl mitigations list --status active --all`, then retry."
+        ),
+    )
+}
+
 /// Admin safelist add error mapping: preserve the protection-loss refusal and
 /// give lost commitment its own recovery commands.
 async fn safelist_add_http_error(
@@ -3919,7 +4248,11 @@ async fn cmd_reload(
         Some(digest) => serde_json::json!({ "confirm_protection_loss": digest }),
         None => serde_json::json!({}),
     };
-    let resp = client.post_response("/v1/config/reload", &body).await?;
+    const RELOAD_CHECK: &str = "Check `prefixdctl audit list --action config.reload --limit 1` and the running configuration before retrying.";
+    let resp = client
+        .post_change_response("/v1/config/reload", &body)
+        .await
+        .map_err(|error| change_outcome_unknown(error, "reload", RELOAD_CHECK))?;
     if !resp.status().is_success() {
         return Err(protection_loss_or_http_error(
             resp,
@@ -3930,7 +4263,9 @@ async fn cmd_reload(
         )
         .await);
     }
-    let resp: ReloadResponse = response_json(resp).await?;
+    let resp: ReloadResponse = response_json(resp)
+        .await
+        .map_err(|error| change_outcome_unknown(error, "reload", RELOAD_CHECK))?;
 
     match format {
         OutputFormat::Json => {
@@ -4014,8 +4349,15 @@ async fn cmd_send_corroborator(
     }
 
     let resp: CorroboratorResponse = client
-        .post("/v1/signals/corroborator", &serde_json::Value::Object(body))
-        .await?;
+        .post_change("/v1/signals/corroborator", &serde_json::Value::Object(body))
+        .await
+        .map_err(|error| {
+            change_outcome_unknown(
+                error,
+                "corroborator send",
+                "Check `prefixdctl signal-groups list` and events before retrying.",
+            )
+        })?;
 
     match format {
         OutputFormat::Json => {
@@ -4774,6 +5116,24 @@ mod tests {
             32
         );
         assert_eq!(lines.last().unwrap(), "  and 8 more");
+    }
+
+    #[test]
+    fn status_no_peers_points_to_the_router_guide() {
+        let lines = router_session_lines(&RouterSessionsHealth {
+            status: "no_peers".into(),
+            configured: Some(0),
+            disabled: Some(0),
+            established: Some(0),
+            admin_state: None,
+            down: Vec::new(),
+        });
+        assert_eq!(
+            lines,
+            vec![format!(
+                "  No BGP peers configured. To connect a router, see {ROUTER_GUIDE}"
+            )]
+        );
     }
 
     #[test]
@@ -5843,6 +6203,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_quoted_cookie_value_is_redacted_from_json() {
+        let cookie = "session=\"secret_value_888888\"";
+        let echoed = serde_json::json!({ "error": format!("bad cookie {cookie}") }).to_string();
+        let shown = redact(&echoed, &secrets(None, Some(cookie)));
+        assert!(!shown.contains("secret_value_888888"), "{shown}");
+    }
+
     #[tokio::test]
     async fn actor_flags_are_optional_ignored_and_bare_auth_failures_are_named() {
         use std::sync::{Arc, Mutex};
@@ -6289,10 +6657,262 @@ mod tests {
 
         let (base, server) = body_response_server(201, "Created", b"{", 100, false).await;
         let client = Client::new(base, None).unwrap();
-        let result = client.delete_response("/body").await;
+        let result = client.delete_change_response("/body").await;
         server.abort();
         let _ = server.await;
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// Serve one successful bulk withdrawal response when `first_batch` is
+    /// given, then accept one request that either stays silent or sends headers
+    /// and stops. `reached` fires after the stalled request arrived.
+    async fn stalling_server(
+        first_batch: Option<Vec<String>>,
+        in_body: bool,
+        reached: std::sync::Arc<tokio::sync::Notify>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Some(ids) = first_batch {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_request(&mut socket).await;
+                let results: Vec<serde_json::Value> = ids
+                    .iter()
+                    .map(|id| serde_json::json!({"mitigation_id": id, "status": "withdrawn"}))
+                    .collect();
+                let body = serde_json::json!({
+                    "withdrawn": results.len(),
+                    "pending": 0,
+                    "failed": 0,
+                    "unknown": 0,
+                    "results": results,
+                })
+                .to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                socket.flush().await.unwrap();
+            }
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            if in_body {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"incomplete\"",
+                    )
+                    .await
+                    .unwrap();
+                socket.flush().await.unwrap();
+            }
+            reached.notify_one();
+            std::future::pending::<()>().await;
+        });
+        (format!("http://{addr}"), server)
+    }
+
+    #[tokio::test]
+    async fn read_requests_use_the_default_deadline_for_headers_and_body() {
+        for in_body in [false, true] {
+            let reached = std::sync::Arc::new(tokio::sync::Notify::new());
+            let (base, server) = stalling_server(None, in_body, reached.clone()).await;
+            let client = Client::new(base, None).unwrap();
+            let request = client.get::<serde_json::Value>("/v1/events");
+            let started = tokio::time::Instant::now();
+            tokio::pin!(request);
+            tokio::select! {
+                result = &mut request => panic!("finished before the server stalled: {result:?}"),
+                () = reached.notified() => {}
+            }
+            tokio::time::pause();
+            let result = tokio::time::timeout(READ_TIMEOUT * 2, &mut request)
+                .await
+                .expect("the default read deadline ends the request");
+            assert!(
+                started.elapsed() >= READ_TIMEOUT,
+                "in_body={in_body}: {:?}",
+                started.elapsed()
+            );
+            tokio::time::resume();
+            let error = result.unwrap_err();
+            assert_eq!(error.code(), 3, "in_body={in_body}: {error}");
+            assert!(
+                error.to_string().contains("request failed"),
+                "in_body={in_body}: {error}"
+            );
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn change_requests_use_the_longer_deadline_for_headers_and_body() {
+        for in_body in [false, true] {
+            let reached = std::sync::Arc::new(tokio::sync::Notify::new());
+            let (base, server) = stalling_server(None, in_body, reached.clone()).await;
+            let client = Client::new(base, None).unwrap();
+            let pause = automation::run(
+                &client,
+                automation::AutomationCommands::Pause {
+                    reason: "stalled".into(),
+                },
+                OutputFormat::Table,
+            );
+            let started = tokio::time::Instant::now();
+            tokio::pin!(pause);
+            tokio::select! {
+                result = &mut pause => panic!("finished before the server stalled: {result:?}"),
+                () = reached.notified() => {}
+            }
+            tokio::time::pause();
+            let result = tokio::time::timeout(CHANGE_TIMEOUT * 2, &mut pause)
+                .await
+                .expect("the change deadline ends the pause");
+            assert!(
+                started.elapsed() >= CHANGE_TIMEOUT,
+                "in_body={in_body}: {:?}",
+                started.elapsed()
+            );
+            tokio::time::resume();
+            let error = result.unwrap_err();
+            let message = error.to_string();
+            assert_eq!(error.code(), 3, "in_body={in_body}: {error}");
+            assert!(
+                message.contains("automation pause outcome unknown"),
+                "in_body={in_body}: {message}"
+            );
+            assert!(
+                message.contains("prefixdctl automation status"),
+                "in_body={in_body}: {message}"
+            );
+            assert!(
+                !message.contains("not saved"),
+                "in_body={in_body}: {message}"
+            );
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_failure_after_a_redirect_is_not_marked_not_sent() {
+        use tokio::io::AsyncWriteExt;
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            let reply = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{closed_addr}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+        });
+        let client = Client::new(base, None).unwrap();
+        let result = automation::run(
+            &client,
+            automation::AutomationCommands::Pause {
+                reason: "redirected".into(),
+            },
+            OutputFormat::Table,
+        )
+        .await;
+        server.await.unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), 3, "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains("automation pause outcome unknown"),
+            "{message}"
+        );
+        assert!(!message.contains("nothing was sent"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn bulk_withdraw_summary_appears_after_a_timeout() {
+        let ids: Vec<String> = (1..=45)
+            .map(|i| format!("00000000-0000-4000-8000-{i:012}"))
+            .collect();
+        for in_body in [false, true] {
+            for format in [OutputFormat::Table, OutputFormat::Json] {
+                let reached = std::sync::Arc::new(tokio::sync::Notify::new());
+                let (base, server) =
+                    stalling_server(Some(ids[..20].to_vec()), in_body, reached.clone()).await;
+                let client = Client::new(base, None).unwrap();
+                let mut out = Vec::new();
+                let result = {
+                    let command = withdraw::cmd_withdraw_bulk_to(
+                        &client,
+                        ids.clone(),
+                        "stalled".into(),
+                        format,
+                        &mut out,
+                    );
+                    let started = tokio::time::Instant::now();
+                    tokio::pin!(command);
+                    tokio::select! {
+                        result = &mut command => panic!("finished before the second batch stalled: {result:?}"),
+                        () = reached.notified() => {}
+                    }
+                    tokio::time::pause();
+                    let result = tokio::time::timeout(CHANGE_TIMEOUT * 2, &mut command)
+                        .await
+                        .expect("the change deadline ends the batch");
+                    assert!(
+                        started.elapsed() >= CHANGE_TIMEOUT,
+                        "in_body={in_body}: {:?}",
+                        started.elapsed()
+                    );
+                    tokio::time::resume();
+                    result
+                };
+                let error = result.unwrap_err();
+                let message = error.to_string();
+                assert_eq!(error.code(), 3, "in_body={in_body}: {error}");
+                assert!(
+                    message.contains("withdrawal outcome unknown"),
+                    "in_body={in_body}: {message}"
+                );
+                assert!(
+                    message.contains("Check pending withdrawals and audit"),
+                    "in_body={in_body}: {message}"
+                );
+                assert!(
+                    !message.contains("not saved"),
+                    "in_body={in_body}: {message}"
+                );
+                let text = String::from_utf8_lossy(&out);
+                match format {
+                    OutputFormat::Json => {
+                        let summary: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        assert_eq!(summary["withdrawn"], 20, "{summary}");
+                        assert_eq!(summary["pending"], 0, "{summary}");
+                        assert_eq!(summary["failed"], 0, "{summary}");
+                        assert_eq!(summary["unknown"], 20, "{summary}");
+                        assert_eq!(summary["not_sent"], 5, "{summary}");
+                        assert_eq!(summary["results"].as_array().unwrap().len(), 45);
+                    }
+                    OutputFormat::Table => {
+                        assert!(
+                            text.contains(
+                                "Summary: 20 withdrawn, 0 pending, 0 failed, 20 unknown, 5 not sent"
+                            ),
+                            "{text}"
+                        );
+                        assert!(text.contains("Unknown outcome for"), "{text}");
+                        assert!(text.contains("Not sent "), "{text}");
+                    }
+                }
+                server.abort();
+                let _ = server.await;
+            }
+        }
     }
 
     #[tokio::test]
@@ -7402,7 +8022,7 @@ mod tests {
     }
 
     async fn delete_error(client: &Client, path: &str) -> CliError {
-        let resp = client.delete_response(path).await.unwrap();
+        let resp = client.delete_change_response(path).await.unwrap();
         let status = resp.status();
         assert!(!status.is_success(), "expected an error response");
         let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
@@ -7832,6 +8452,25 @@ mod tests {
             server.abort();
             let message = cli_error(result, exit);
             assert!(!message.contains("raw-server-detail") && !message.contains("not saved"));
+        }
+    }
+
+    #[test]
+    fn confirm_prompt_accepts_only_yes() {
+        for (input, expected) in [
+            ("y\n", true),
+            ("YES\n", true),
+            ("  Yes  \n", true),
+            ("n\n", false),
+            ("no\n", false),
+            ("\n", false),
+            ("", false),
+        ] {
+            let mut out = Vec::new();
+            let accepted =
+                confirm_prompt_from("Proceed? [y/N]: ", input.as_bytes(), &mut out).unwrap();
+            assert_eq!(accepted, expected, "input={input:?}");
+            assert_eq!(String::from_utf8(out).unwrap(), "Proceed? [y/N]: ");
         }
     }
 }
