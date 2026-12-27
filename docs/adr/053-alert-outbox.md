@@ -1,6 +1,6 @@
 # ADR 053: Durable alert delivery in PostgreSQL
 
-**Accepted with the changes below, 2026-12-26. Design only.**
+**Proposed, 2026-12-26. Design only.**
 
 ## Context
 
@@ -27,7 +27,7 @@ The controller fence belongs to one location and speaker. One database can hold 
 ## Decision
 
 Store rule and operations notifications in a PostgreSQL outbox. V1 is deliberately small; derived warnings, dashboard and admin API come later without changing tables.
-Delivery is best-effort post-commit, never blocking or undoing a state change; failures are logged and counted.
+Derive notifications from committed changes. A failed scan or insert cannot block or undo a rule change.
 
 ### 1. Location and destination identity
 
@@ -70,16 +70,64 @@ alert_deliveries
 
 `created_at` is the state-transition time (the state/alert timestamp), not the worker's insert time; a delayed enqueue still ages from the transition and may already be expired. `payload` is an explicit allowlist of existing `Alert` fields: event type, severity, title, message, source, timestamp, mitigation/victim/customer identities, vector, action, pop, dry-run, incident identity/kind, causes and their text, incident times and actor. No arbitrary extension, request data, headers, raw detail or config. Free-text fields are length-bounded and pass the secret redactor (URL userinfo/query, tokens, credentials); renderers read only these fields. No URL, token, routing key, secret, header or env value enters either table. Logs and `last_error` name IDs, destination key/type, attempt, HTTP status class and sanitised failure text; existing no-URL, no-response-body rules apply.
 
-### 3. Best-effort post-commit enqueue
+### 3. Find committed changes without a notification
 
-V1 writes these notifications **after** the state transaction commits: `mitigation.created`, `mitigation.withdrawn`, `mitigation.expired`, `operations.degraded` and `operations.recovered`. A same-transaction insert or savepoint is rejected because an outbox lock, index or error can still delay or abort the state commit. Instead the committed path hands the notification to a bounded in-memory enqueue queue; a background task writes the outbox in its own short transaction (2 s timeout) through a dedicated two-connection outbox pool, separate from the main/API/lifecycle pools. The request, lifecycle lock and speaker path never await this write. Explicit validation, filter, bind, timeout or database failure is logged sanitised, increments `prefixd_alert_enqueue_failed_total`, and drops that notification; the committed change stands. A process crash after commit but before handoff leaves no row and no log or counter; an ambiguous enqueue timeout may have committed the row, so a counted failure may still be delivered. The state transaction contains no outbox work.
+The active controller scans its POP on activation, on a coalesced wake after commit and every
+reconciliation interval. Replace the five direct sends with a wake, not an in-memory queue.
+`admit_mitigation` and `finish_withdrawal` still commit their existing rows and audit together.
+Neither admission, withdrawal completion nor the speaker waits for the worker. A lost wake,
+crash, failed insert or database outage costs time, not the only copy of the change.
 
-- **End of a withdrawal.** The speaker delete and `finish_withdrawal` commit first, then the handler/scheduler queues `mitigation.withdrawn` or `mitigation.expired`. If enqueue fails, the committed mitigation is still withdrawn and the withdrawal request completed; if the process dies before handoff, the notification is lost with no log or counter. Outbox failure never rolls either state back.
-- **New rule.** `admit_mitigation` commits the mitigation, audit row and ban link first; the speaker announcement and response do not wait for enqueue. If enqueue fails, the committed mitigation remains; the speaker announcement outcome belongs to its own path. A crash before handoff loses the notification with no log or counter.
+**Cutover.** Stop old controllers for all POPs before migration. Record `started_at` once from
+the database clock in the transaction creating the outbox. Give existing incidents `transition_seq`
+zero; start new incidents at one and increment only on a changed cause set or resolution, in the
+incident update itself. No change on stale, zero-row or unchanged writes. To exclude even old
+future-dated receipts, give `audit_log` a constant false `post_cutover` default for existing rows,
+then change the insert default to true in that migration. This needs a short exclusive metadata
+lock, not a rewrite. Never reset the boundary on restart or run old senders alongside the worker.
 
-Enqueue happens only when the state write actually changed a row: `admit_mitigation` committed its insert; `finish_withdrawal` returned the completed mitigation from its `UPDATE ... RETURNING`; `record_operations_degraded` or `resolve_operations_incident` changed the incident row (not a stale or unchanged transition). `transition_seq` increments only in the transaction that opens, changes causes or resolves an incident; unchanged maintenance neither increments it nor enqueues. `Ok` with zero affected rows enqueues nothing. Dedupe keys are `mitigation.created:<mitigation_id>`, `mitigation.ended:<mitigation_id>`, and `operations.degraded|recovered:<incident_id>:<transition_seq>`; `unique (location, dedupe_key)` with `ON CONFLICT DO NOTHING` makes retries duplicate-safe.
+Scan transitions at or after `started_at` with `now() - interval '1 hour' < t AND t <= now()`.
+Use synchronized clocks: controller timestamps outside this window
+can delay or lose alerts. Repeat the whole window, not just rows newer than the last scan.
+Use short keyset pages with a stable ID tie-breaker, yielding between pages; skip keys already
+in `alert_notifications` for this location. Use a separate two-connection pool and 2 s transactions.
+Insert the notification and matching deliveries atomically with the current configuration at first
+discovery. Only the winner of `ON CONFLICT (location, dedupe_key) DO NOTHING RETURNING id`
+inserts deliveries. Keep even a no-match notification through expiry so a later filter edit cannot
+replay it. Log sanitized scan failures, count them and retry on the next scan. A timeout after
+commit finds the existing key. Shutdown stops scanning and claiming; no queue needs draining.
 
-**Shutdown is bounded.** Shutdown stops new enqueue handoffs and claims, waits at most 2 s (within the existing shutdown budget) for queued inserts/commits, then drops remaining queued notifications with a failure log/counter and cancels HTTP tasks. It never waits for HTTP retries or a full destination timeout; uncommitted sends remain pending/claim-expired for the next controller, so a provider may see a duplicate.
+**Rule sources.** Range-scan `idx_audit_timestamp` for post-cutover `target_type='mitigation'`
+and actions `create`, `withdraw`, `expire`. Parse `target_id` as a UUID and join the mitigation
+by primary key, restricting `mitigations.pop` before producing anything. Use the audit timestamp
+rather than the time of rendering. Keep audit receipts at least an hour. Missing rows cannot be
+reconstructed. Use mitigation ID, victim, customer, vector, action, POP and `origin_mode` for
+the usual lifecycle text and dry-run marker. Use only the listed audit fields, never raw details.
+
+- `mitigation.created:<mitigation_id>`: `AuditEntry::mitigation_created` stores the detector
+  in `details_json.source` even when a credential submitted the report. Otherwise use the
+  operator's `actor_id`. Omit unknown attribution rather than naming a credential. Render
+  `Alert::mitigation_created` even if the rule has since ended; creation is not enforcement.
+- `mitigation.ended:<mitigation_id>`: join the unique completed request for that mitigation
+  and POP, matching `details_json.operation_id`. `Alert::mitigation_ended` uses `terminal_status`
+  to choose `mitigation.expired` or `mitigation.withdrawn`, and `detector_source` or the saved
+  actor type and actor. Never infer completion from the deadline. Exclude offline system
+  `retire-dry-run-intent` withdrawals. No lifecycle wording change when attribution is available.
+
+**Operations.** Read open rows by `operations_incidents_one_open_per_kind` (filter `updated_at`)
+and recent closed rows by `operations_incidents_resolved` (`resolved_at`), for this POP and
+positive sequence only. Key by event type, incident ID and sequence. `Alert::operations_incident`
+uses POP, kind, causes, incident ID and opening/update/resolution times. Send `operations.degraded`
+for an open row and `operations.recovered` for a resolved row, using the stored cause labels.
+Do not invent transient `DetectorNews`: omit source names, intervals and counts; on detector
+recovery say that individual detector recovery cannot be confirmed. If several transitions
+occur between reads, only the latest survives, possibly a recovery with no preceding page.
+
+**Cost.** Migration 001 already indexes audit time and the mitigation ID; 013 indexes the
+request by mitigation ID. With one million ended rules there are zero new rule index entries
+and no backfill. Each scan reads the last hour of audit entries across POPs and makes indexed
+lookups for matching actions, not a scan of all ended rules. If all million ended this hour,
+that still means a million completion candidates per pass. This is a work count, not a timing.
 
 ### 4. Delivery, fencing and retries
 
@@ -105,16 +153,17 @@ Rule and operations notifications are durable in v1. `attack.unprotected`, `atta
 |---|---|
 | Provider accepted, then crash/failover before result commit, or lease expiry, or ambiguous retry | **Twice**: another attempt may deliver the same notification. |
 | Retryable failure, restart/failover while pending, backoff within the hour | **Late**: delivered before `expires_at`; an in-flight attempt may finish just after. |
-| Process crash after state commit before enqueue handoff | **Never**, with no log or counter (the known enqueue gap). |
-| Explicit enqueue failure or timeout | Logged/counted and dropped; an ambiguous timeout that committed the row may still deliver once. |
+| Crash after commit, lost wake, failed insert or database outage | **Late** on the next successful scan within the hour; **never** if the window closes first. |
+| Incident changes again before discovery, or a required receipt is missing | **Never** for the lost transition; the latest incident state can still arrive. |
 | Permanent 4xx/redirect; retries exhausted; expired; queue full; destination removed | **Never** (terminal row logged/counted and retained 30 days). |
 | Controller or destination down longer than 1 h; invalid config; PostgreSQL unavailable for the worker | **Never** for notifications whose age passes 1 h; later new notifications work normally. |
 | Normal case | Delivered once; provider incident keys deduplicate some repeats. |
 
 ## Consequences
 
-- Rule and operations alerts survive restart/failover within the age, queue and location bounds when post-commit enqueue succeeds; this aims at at-least-once within bounds, not exactly-once or guaranteed delivery. Enqueue gap, expiry, queue overflow, permanent failure and destination removal can lose alerts.
+- Restart and takeover repeat discovery from committed rows. Delivery is neither guaranteed nor exactly once.
 - Storing an alert can never undo or block a withdrawal, admission or speaker route. Only the location's fence holder sends; each destination retries independently; terminal failures are visible in logs, metrics and retained rows and cleaned up on a schedule.
 - Chat webhooks can show a duplicate after a crash or failover; v1 may deliver out of order, and PagerDuty/Opsgenie incident keys deduplicate retries but do not guarantee ordering.
-- The worker cannot send while PostgreSQL is unavailable, cannot reach a provider after 1 h, cannot repair a wrong endpoint or credential, and cannot recall an in-flight request. A provider returning 2xx while dropping the message is outside prefixd's view. Alert payloads remain in database backups, not URLs/tokens.
-- Derived warnings, `test` alerts, the audit log and WebSocket broadcasts keep their current paths. This adds no general task queue and changes no alert content, routing or provider formatting ([ADR 017](017-notification-routing-preferences.md)).
+- A worker cannot claim while PostgreSQL is unavailable or recall a request already sent. A provider returning 2xx while dropping the message is outside prefixd's view. Backups retain alert payloads, not destination URLs or tokens.
+- Derived warnings, tests and WebSocket broadcasts keep their current paths. Destination filters
+  still follow [ADR 017](017-notification-routing-preferences.md).
