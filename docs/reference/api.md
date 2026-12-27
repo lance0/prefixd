@@ -3179,7 +3179,7 @@ peer that the rule is exported to, from the reports of the optional
 | `reason` | For `not_checked`: `no_report` or `rule_kind`. For `unknown`: `unusable_report`, `two_reports`, `waiting_for_read`, `clock`, `expired`, `session_age`, `unread_entry`, `other_rate`, an error of the read (`key`, `connect`, `rights`, `version`, `session_down`, `not_covered`, `timeout`, `size`, `reply`, `changed`, `not_negotiated`, `loading`, `counts_differ`, `table_missing`, `clock_set_back`) or of the entry (`match`, `second_path`, `other_peer`, `action`, `no_filter_entry`, `filter_differs`, `route`). Otherwise `null`. Accept others |
 | `router` | Name from the reader's settings; `null` without exactly one report for this peer |
 | `version`, `version_tested` | Junos version, and whether prefixd compared answers of this version with received packets |
-| `read_at` | When the read ended |
+| `read_at` | When the read ended. This and the version are `null` for a report from before the controller started, from the future, or from before a clock was set |
 
 An empty list means that no current export is known: before the first export read,
 while a withdrawal is pending, in dry run, on a standby and with GoBGP. A file that is

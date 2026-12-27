@@ -8967,7 +8967,7 @@ mod tests {
             assert_eq!(detail["router_evidence"], json!([nothing]));
 
             let now = jiff::Timestamp::now();
-            let report = json!({
+            let mut report = json!({
                 "schema": "prefixd-router-report-v1", "router": "edge-1",
                 "local": "192.0.2.10", "peer": "192.0.2.1", "version": "25.2R1.8-EVO",
                 "started_at": now, "finished_at": now, "interval_seconds": 32,
@@ -8975,8 +8975,11 @@ mod tests {
                     "dst": "203.0.113.10/32", "match": {"protocol": 17, "dst_ports": [53]},
                     "rate": 0, "state": "installed"}]}},
             });
-            std::fs::write(folder.path().join("edge-1.json"), report.to_string()).unwrap();
-            load();
+            let write = |report: &Value| {
+                std::fs::write(folder.path().join("edge-1.json"), report.to_string()).unwrap();
+                load();
+            };
+            write(&report);
             let (_, detail) = get(&app, &path).await;
             let matching = json!({"peer_address": "192.0.2.10", "state": "matching",
                 "reason": null, "router": "edge-1", "version": "25.2R1.8-EVO",
@@ -8995,7 +8998,30 @@ mod tests {
             state.fence.set(true);
             reconciler.reconcile().await.unwrap();
             let (_, detail) = get(&app, &path).await;
+            let waiting = &detail["router_evidence"][0];
+            assert_eq!(
+                waiting["reason"], "waiting_for_read",
+                "the export is seen anew"
+            );
+            assert_eq!(waiting["read_at"], json!(now));
+            report["interval_seconds"] = json!(33);
+            write(&report);
+            let (_, detail) = get(&app, &path).await;
             assert_eq!(detail["router_evidence"], json!([matching]));
+
+            // A time that cannot be trusted is not shown, nor what came with it.
+            let undated = |reason| {
+                json!([{"peer_address": "192.0.2.10", "state": "unknown", "reason": reason,
+                    "router": "edge-1", "version": null, "version_tested": null, "read_at": null}])
+            };
+            *state.router_reports.write().unwrap() = Default::default();
+            load();
+            let (_, detail) = get(&app, &path).await;
+            assert_eq!(detail["router_evidence"], undated("waiting_for_read"));
+            report["finished_at"] = json!("2099-01-01T00:00:00Z");
+            write(&report);
+            let (_, detail) = get(&app, &path).await;
+            assert_eq!(detail["router_evidence"], undated("clock"));
 
             let id = created["mitigation_id"].as_str().unwrap();
             let row = repo.get_mitigation(id.parse().unwrap()).await.unwrap();

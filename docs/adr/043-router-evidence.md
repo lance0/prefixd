@@ -153,8 +153,8 @@ operator test stays the [test with a receiver](../how-to/router-test-junos.md).
   that router address. Two reports for one peer make both unknown. The reader
   refuses two configurations for one router address.
 - A read must begin after the rule was created and the session came up. The
-  controller must also have first seen the report after the rule was created
-  and after the session came up, by its monotonic clock.
+  controller must also have first seen the report after the export of the rule. The
+  session, the export and the 15 seconds are measured by its monotonic clock.
 - A report from the future when first seen is rejected for good. So is one when the
   wall clock and the monotonic clock moved apart by more than 2 seconds since. One
   already there when the controller starts does not count until the next one replaces it.

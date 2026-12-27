@@ -199,7 +199,7 @@ pub struct BlackholeExportEvidence {
 pub struct ExportedPeer {
     pub address: IpAddr,
     /// When a pass of this controller first found the export, and every pass since.
-    pub first_seen_at: Timestamp,
+    pub first_seen: Instant,
     /// `None` when the speaker does not report it.
     pub session_started: Option<Instant>,
 }
@@ -263,12 +263,7 @@ impl BlackholeExportEvidence {
 
     /// Note the committed peers once the read has ended. `sessions` are from before
     /// it, so a session start can only come out too late.
-    pub(crate) fn note_exports(
-        &mut self,
-        sessions: Option<&[PeerStatus]>,
-        read_at: Timestamp,
-        mono: Instant,
-    ) {
+    pub(crate) fn note_exports(&mut self, sessions: Option<&[PeerStatus]>, mono: Instant) {
         let started = |address: &str| {
             let sessions = sessions.unwrap_or_default();
             let session = sessions.iter().find(|session| session.address == address)?;
@@ -280,7 +275,7 @@ impl BlackholeExportEvidence {
             .filter_map(|peer| {
                 Some(ExportedPeer {
                     address: peer.peer_address.parse().ok()?,
-                    first_seen_at: read_at,
+                    first_seen: mono,
                     session_started: started(&peer.peer_address),
                 })
             })
@@ -510,7 +505,7 @@ impl ExportEvidenceStore {
                     let before = before.map_or(&[][..], |old| &old.evidence.exported);
                     for peer in &mut evidence.exported {
                         if let Some(old) = before.iter().find(|old| old.address == peer.address) {
-                            peer.first_seen_at = old.first_seen_at;
+                            peer.first_seen = old.first_seen;
                         }
                     }
                 }
@@ -749,10 +744,10 @@ mod tests {
         let sessions = [established_session("192.0.2.1", Some(40.0))];
         let begin = Instant::now();
         let from = |seconds: i64| Duration::from_secs(seconds.unsigned_abs());
-        let pass = |seconds, epoch, read: crate::error::Result<Option<Vec<PeerExport>>>| {
+        let pass = |seconds: i64, epoch, read: crate::error::Result<Option<Vec<PeerExport>>>| {
             let mut evidence =
                 BlackholeExportEvidence::from_read(&read, Some(&sessions), at(seconds));
-            evidence.note_exports(Some(&sessions), at(seconds + 5), begin + from(seconds + 5));
+            evidence.note_exports(Some(&sessions), begin + from(seconds + 5));
             store.replace(
                 at(seconds),
                 epoch,
@@ -764,7 +759,7 @@ mod tests {
         let exported = |first: i64, read: i64| {
             [ExportedPeer {
                 address: "192.0.2.1".parse().unwrap(),
-                first_seen_at: at(first),
+                first_seen: begin + from(first),
                 session_started: Some(begin + from(read) - from(40)),
             }]
         };
@@ -789,7 +784,7 @@ mod tests {
             let now = Timestamp::now();
             let mut evidence =
                 BlackholeExportEvidence::from_read(&Ok(Some(peers.into())), None, now);
-            evidence.note_exports(Some(&sessions), now, Instant::now());
+            evidence.note_exports(Some(&sessions), Instant::now());
             assert_eq!(evidence.exported.len(), 1);
             assert_eq!(evidence.exported[0].session_started, None);
         }

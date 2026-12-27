@@ -73,15 +73,15 @@ fn read_files(folder: &Path) -> Vec<(String, Option<Vec<u8>>)> {
         if name.starts_with('.') {
             continue;
         }
-        let content = match read_file(&entry.path()) {
-            // Removed since the folder was listed.
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            content => content.ok(),
+        let Some(router) = name.strip_suffix(".json") else {
+            files.push((String::new(), None));
+            continue;
         };
-        files.push(match name.strip_suffix(".json") {
-            Some(router) => (router.to_owned(), content),
-            None => (name, None),
-        });
+        match read_file(&entry.path()) {
+            // Removed since the folder was listed.
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            content => files.push((router.to_owned(), content.ok())),
+        }
     }
     files
 }
@@ -118,17 +118,16 @@ mod tests {
         std::os::unix::fs::symlink(at("edge-1.json"), at("edge-2.json")).unwrap();
         mknodat(CWD, at("edge-3.json"), FileType::Fifo, 0o600.into(), 0).unwrap();
         std::fs::create_dir(at("edge-4.json")).unwrap();
+        // Neither is a report, and neither may stand for the one of edge-1.
+        std::fs::write(at("edge-1"), "two").unwrap();
         std::fs::write(at("notes.txt"), "two").unwrap();
         let large = File::create(at("edge-5.json")).unwrap();
         large.set_len(10 * 1024 * 1024).unwrap();
         let mut files = read_files(folder.path());
         files.sort();
+        let others: Vec<_> = files.drain(..2).collect();
+        assert_eq!(others, [(String::new(), None), (String::new(), None)]);
         // One byte over the limit is enough to refuse it.
-        assert_eq!(
-            files.pop().unwrap(),
-            ("notes.txt".into(), None),
-            "not a report file"
-        );
         let (name, content) = files.pop().unwrap();
         assert_eq!(
             (name.as_str(), content.unwrap().len()),

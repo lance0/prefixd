@@ -77,7 +77,7 @@ impl Page {
             action_type: rule.action,
             rate_bps: rule.bps,
             created_at: rule.created,
-            first_exported_at: rule.exported,
+            first_exported: self.mono - Duration::from_secs(rule.export_age),
             peer: "198.51.100.9".parse().unwrap(),
             session_started: rule.session_age.map(|age| {
                 let whole = Duration::from_secs(age.unsigned_abs());
@@ -88,7 +88,7 @@ impl Page {
                 }
             }),
         };
-        self.reports.verdict(&rule, self.wall, self.mono)
+        verdict(self.reports.of_peer(rule.peer), &rule, self.wall, self.mono)
     }
 }
 
@@ -98,7 +98,7 @@ struct Rule {
     action: ActionType,
     bps: Option<u64>,
     created: Timestamp,
-    exported: Timestamp,
+    export_age: u64,
     session_age: Option<i64>,
 }
 
@@ -114,7 +114,7 @@ fn rule(changes: Value) -> Rule {
         action: ActionType::Discard,
         bps: None,
         created: at("05:00"),
-        exported: at("05:01"),
+        export_age: 3600,
         session_age: Some(3600),
     }
 }
@@ -275,21 +275,11 @@ fn absence_needs_time_for_the_router() {
     for (early, enough) in [
         (
             Rule {
-                created: at("09:46"),
+                export_age: 19,
                 ..base.clone()
             },
             Rule {
-                created: at("09:45"),
-                ..base.clone()
-            },
-        ),
-        (
-            Rule {
-                exported: at("09:46"),
-                ..base.clone()
-            },
-            Rule {
-                exported: at("09:45"),
+                export_age: 20,
                 ..base.clone()
             },
         ),
@@ -394,7 +384,7 @@ fn a_small_step_back_does_not_put_a_rule_or_session_before_the_read() {
     page.wall -= Duration::from_secs(2);
     let new = Rule {
         created: page.wall,
-        exported: page.wall,
+        export_age: 3,
         ..plain()
     };
     page.pass(3);
@@ -405,6 +395,43 @@ fn a_small_step_back_does_not_put_a_rule_or_session_before_the_read() {
         ..plain()
     };
     assert_eq!(page.ask(&session), Unknown(WaitingForRead));
+}
+
+#[test]
+fn a_clock_set_before_the_report_does_not_make_it_newer() {
+    // The clock goes 20 s forward between the export and the read.
+    let mut page = Page::new(at("10:00"));
+    let new = |created, export_age| Rule {
+        created,
+        export_age,
+        ..plain()
+    };
+    page.pass(1);
+    page.wall += Duration::from_secs(20);
+    page.pass(1);
+    let mut read = report(json!([]));
+    read["started_at"] = json!(at("10:21"));
+    read["finished_at"] = json!(at("10:22"));
+    page.load(&[("edge-1", &read)]);
+    assert_eq!(page.ask(&new(at("10:00"), 2)), Unknown(WaitingForRead));
+    page.pass(15);
+    read["started_at"] = json!(at("10:36"));
+    read["finished_at"] = json!(at("10:37"));
+    page.load(&[("edge-1", &read)]);
+    assert_eq!(page.ask(&new(at("10:00"), 17)), NotSeen);
+
+    // It goes back and forward again before the next load, with a new rule in between.
+    for rows in [json!([hit()]), json!([])] {
+        let old = report(rows);
+        let mut page = Page::of(&old);
+        page.wall -= Duration::from_secs(30);
+        page.pass(2);
+        let created = page.wall;
+        page.wall += Duration::from_secs(30);
+        page.pass(3);
+        page.load(&[("edge-1", &old)]);
+        assert_eq!(page.ask(&new(created, 3)), Unknown(WaitingForRead));
+    }
 }
 
 /// The session came up after the report was seen, and then the clock went back.
