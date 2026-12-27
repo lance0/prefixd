@@ -1,5 +1,45 @@
 # Upgrade Guide
 
+## Router session alerts and migration 047
+
+After 0.32.0, a router peer that prefixd previously saw enabled and Established
+opens `router_session_down` on the POP's `controller` operations incident when
+it stays down for at least a minute (60 seconds or two reconciliation
+intervals, whichever is longer), even when no mitigation rule is active. A peer
+that never connected stays visible in health detail and `prefixdctl doctor`
+without paging. No new configuration setting is added.
+
+Migration 047 moves the database from schema 46 to schema 47:
+
+- Adds an optional nullable `detail TEXT` column to `operations_incidents`
+  (catalog-only; rewrites no rows) and updates both
+  `operations_incidents_causes_check` and
+  `operations_incidents_open_kind_causes_check` to allow `router_session_down`
+  in the `controller` class. Both constraint checks scan `operations_incidents`
+  (30 days of resolved rows) once under an `ACCESS EXCLUSIVE` lock bounded by
+  the usual [lock wait limit](#postgresql-migrations-029-to-039).
+- Creates `router_session_peers` keyed by `(pop, target_id, peer_address)` with
+  a foreign key to `speaker_targets(target_id)` to persist armed peers and
+  confirmed outages across restarts and takeovers. Creating the table locks no
+  data table and writes rows only when peer state changes.
+
+Actions before and during upgrade:
+
+- **Stop all controllers together.** Migration 047 is one-way; older binaries
+  refuse schema 47 at startup. Stop the active controller and every standby
+  sharing the database, take and verify a backup at schema 46, and upgrade all
+  controllers together with the dashboard following the
+  [v0.32.0 → 0.33.0 path](#v0320--0330).
+- **Accept `router_session_down` and optional `detail` in clients.** Consumers
+  of `operations.incidents[].causes`, WebSocket `operations_incident` frames,
+  and webhook `causes` arrays must accept `router_session_down` and the
+  optional `detail` string. Existing dashboards ignore `detail` and display
+  unknown cause codes directly.
+- **Go back only by restore.** There is no down migration. Stop every writer,
+  compare restored rules and withdrawals with live routes on the speaker, and
+  follow the [database downgrade procedure](#database-schema-version-and-downgrade).
+  Never edit `schema_migrations` to start an older binary.
+
 ## Database migrations 040 to 046
 
 Upgrading from 0.31.1 applies migrations 040 through 046 in one start, moving the
@@ -688,7 +728,7 @@ These steps are for an upgrade from 0.30.0. From 0.31.0 follow
 [v0.31.0 → 0.31.1](#v0310--0311); rustbgpd and PostgreSQL stay as they are. From
 0.31.1 follow [v0.31.1 → 0.32.0](#v0311--0320); it applies migrations 040 to
 046, replaces the dashboard and moves rustbgpd to 0.90.3. From 0.32.0 follow
-[v0.32.0 → 0.33.0](#v0320--0330); there is no database migration, and it moves
+[v0.32.0 → 0.33.0](#v0320--0330); it applies migration 047 and moves
 rustbgpd to 0.90.4.
 
 ### Every install
@@ -1774,7 +1814,7 @@ These steps are for an upgrade from 0.30.0. From 0.31.0 follow
 [v0.31.0 → 0.31.1](#v0310--0311); rustbgpd and PostgreSQL stay as they are. From
 0.31.1 follow [v0.31.1 → 0.32.0](#v0311--0320); it applies migrations 040 to
 046, replaces the dashboard and moves rustbgpd to 0.90.3. From 0.32.0 follow
-[v0.32.0 → 0.33.0](#v0320--0330); there is no database migration, and it moves
+[v0.32.0 → 0.33.0](#v0320--0330); it applies migration 047 and moves
 rustbgpd to 0.90.4.
 
 **From 0.30.0, replace the controller and dashboard separately.** A plain
@@ -5766,30 +5806,30 @@ prefixdctl migrations
 
 ### v0.32.0 → 0.33.0
 
-No database migration: 0.32.0 and 0.33.0 use schema 46. Upgrade the controller
-and dashboard first; rustbgpd 0.90.3 stays accepted (the minimum remains
-0.88.0), so the speaker can keep running during the controller update.
+**Read first.** These changes need action:
+- [Router session alerts and migration 047](#router-session-alerts-and-migration-047): stop all controllers sharing the database, back up at schema 46, upgrade controllers and dashboard together (one-way migration to schema 47), and accept `router_session_down` and optional `detail` in incident consumers.
+- [Example router neighbor](#example-router-neighbor): remove the example `192.0.2.1` neighbor from an existing speaker config and recreate the speaker.
+- [Move rustbgpd to 0.90.4](#move-rustbgpd-to-0904): run `rustbgpd --check --strict` with 0.90.4 before replacing the speaker (it refuses blank `[peer_groups]` or `[policy.neighbor_sets]` names, neighbor `0.0.0.0`, and `slow_peer_isolation = true` with effective `slow_peer_duration = 0`), then replace the speaker in a quiet window.
 
-Two optional speaker updates follow in a quiet window. If both apply, remove the
-example neighbor before replacing the speaker container so BGP sessions drop
-only once:
+Stop every controller sharing the database, verify a PostgreSQL backup at
+schema 46, pull the new controller and dashboard images, start the active
+controller to apply migration 047, verify schema **47/47** in
+`prefixdctl status`, and then start any standby controllers. rustbgpd 0.90.3
+stays accepted (the minimum remains 0.88.0), so the speaker can keep running
+during the controller update. To go back, stop every controller and restore the
+schema 46 backup following the
+[database downgrade procedure](#database-schema-version-and-downgrade).
 
-- **Example router neighbor:** the shipped speaker configs now comment out the
-  example neighbor; existing installs keep it until it is removed. Follow
-  [Example router neighbor](#example-router-neighbor).
-- **rustbgpd 0.90.4:** Compose now pins rustbgpd 0.90.4. Before replacing the
-  speaker, run `rustbgpd --check --strict` with 0.90.4 (it refuses blank
-  `[peer_groups]` or `[policy.neighbor_sets]` names, neighbor `0.0.0.0`, and
-  `slow_peer_isolation = true` with effective `slow_peer_duration = 0`). Follow
-  [Move rustbgpd to 0.90.4](#move-rustbgpd-to-0904).
-
-Recreating the speaker ends its BGP sessions and withdraws every injected rule.
-While prefixd stays running, active mitigations come back automatically: leased
-rules (the shipped default) re-add within seconds once prefixd detects the
-restarted speaker's new incarnation, and unleased rules return on the next
-reconciliation poll (`timers.reconciliation_interval_seconds`, 30 seconds by
-default). Rules added by another tool do not come back; withdraw active
-[scrubber diversions](#scrubber-diversion-and-downgrade) first.
+After the controller is healthy, handle the speaker updates in a quiet window.
+If both removing the example neighbor and moving to rustbgpd 0.90.4 apply, edit
+the speaker config before recreating the speaker container so BGP sessions drop
+only once. Recreating the speaker ends its BGP sessions and withdraws every
+injected rule. While prefixd stays running, active mitigations come back
+automatically: leased rules (the shipped default) re-add within seconds once
+prefixd detects the restarted speaker's new incarnation, and unleased rules
+return on the next reconciliation poll (`timers.reconciliation_interval_seconds`,
+30 seconds by default). Rules added by another tool do not come back; withdraw
+active [scrubber diversions](#scrubber-diversion-and-downgrade) first.
 
 ### v0.31.1 → 0.32.0
 

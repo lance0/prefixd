@@ -5622,10 +5622,11 @@ this POP.
   - `not_confirmed`: no clean evaluator step within 15 seconds. The step has
     not run yet in this tenure, failed or stalled; an input it needs was not
     read (a failed or stale withdrawal sample, a speaker observation failure,
-    a stale or failing reconciliation stream, or the token store that
-    heartbeats need); or a pending-withdrawal
-    degradation is inside its 30-second confirmation hold. Evidence the
-    evaluator cannot read neither opens nor clears an incident.
+    a stale or failing reconciliation stream, an armed peer with an
+    unrecognized admin state, or the token store that heartbeats need); or a
+    pending-withdrawal or armed-router-session degradation is inside its
+    confirmation hold. Evidence the evaluator cannot read neither opens nor
+    clears an incident.
   - `detector_waiting`: the last step, within 15 seconds, was clean except for a
     detector watch without evidence yet, for example one that waits for its
     first heartbeat. That is normal for up to the watch's interval after a
@@ -5634,8 +5635,14 @@ this POP.
   pass of the current tenure.
 
 `causes` contains `withdrawal_pending`, `speaker_observation`,
-`reconciliation_failing`, `detector_silent` and/or `detector_traffic_stale`.
-It never names a source; read `detector_watches` for that. An incident is kept
+`reconciliation_failing`, `router_session_down`, `detector_silent` and/or
+`detector_traffic_stale`. When `router_session_down` is active, each incident
+entry may also include an optional `detail` string listing the count and up to
+32 sorted confirmed-down peer addresses (with descriptions when present) and
+any latch state (`max_prefix_latched`, `session_crash_latched`, `pfx_ct`);
+ordinary BGP states stay in `router_sessions`. `detail` updates when peer
+membership or latch state changes without sending a new alert. `causes` never names a source or peer; read `detector_watches` or
+`router_sessions` for live detail. An incident is kept
 across restarts and failover. It
 resolves only after positive evidence for every cause over the recovery hold.
 
@@ -6787,11 +6794,12 @@ admission, withdrawal and each durable lifecycle transition, including
 sends nothing. `scrubber_updated` carries one profile's readiness and arm state,
 the same object as `GET /v1/scrubbers` `profiles`, after re-arm and each
 lifecycle pass. `operations_incident` carries the full incident snapshot after
-an incident opens, its active causes change, or it resolves; `kind` is
-`controller` or `detector`, `status` is `open` or `resolved`, and `causes`
+an incident opens, its active causes or `detail` change, or it resolves; `kind` is
+`controller` or `detector`, `status` is `open` or `resolved`, `causes`
 lists codes for that class (`withdrawal_pending`, `speaker_observation`,
-`reconciliation_failing` for `controller`; `detector_silent`,
-`detector_traffic_stale` for `detector`). It is sent after the database commit. None replaces a
+`reconciliation_failing`, `router_session_down` for `controller`; `detector_silent`,
+`detector_traffic_stale` for `detector`), and `detail` is omitted unless
+present. It is sent after the database commit. None replaces a
 refresh after `resync_required`.
 
 Event ingestion is not a frame type: the feed carries mitigation and scrubber

@@ -1115,7 +1115,7 @@ async fn a_new_incident_inherits_nothing_from_a_lost_resolve() {
         .expect("the old incident was open");
         rig.configure(&both[1..]);
         // Let watchdog go silent before the next step so `detector_silent`
-        // stays active across `read_open` -> `adopt_slot` -> `judge_detectors`
+        // stays active across `read_state` -> `adopt_slot` -> `judge_detectors`
         // and only `adopt_slot` can reset `retired` and `is_source_unknown`.
         pass(60 * SEC).await;
         rig.step().await;

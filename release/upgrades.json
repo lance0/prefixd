@@ -125,9 +125,14 @@
         {
           "from": "0.32.0",
           "guide": "docs/how-to/upgrading.md#v0320--0330",
-          "migration": {"kind": "none", "schema_before": 46},
+          "migration": {"kind": "one_way", "schema_before": 46},
           "compose": "images_only",
           "points": [
+            {
+              "when": "before",
+              "text": "Stop all controllers, back up at schema 46, and ensure incident clients accept router_session_down and optional detail.",
+              "guide": "docs/how-to/upgrading.md#router-session-alerts-and-migration-047"
+            },
             {
               "when": "after",
               "text": "A plain docker compose up -d with the new Compose file can restart the speaker, so schedule it for a quiet window.",
