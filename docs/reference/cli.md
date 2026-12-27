@@ -26,6 +26,9 @@ paths once per selector, for example `IPv4 skipped: discard=0 police=5`.
 A failed table check reports `unknown` instead of counts. No other router
 addresses appear in the summary. `--json` keeps the result array on stdout.
 
+The private key must be a regular file that only its owner can open (mode 0600 or
+0400). Otherwise both kinds of check refuse it: this one exits 3 before it connects.
+
 To check current intent without a rule file, use matching builds and a
 controller from 0.31.0 on. The reader has no controller client.
 
@@ -59,6 +62,62 @@ their verdicts. An expired rule can still overlap another rule on the router.
 The list is not a lock or proof of export. Intent can change during the read,
 and a same-key replacement can match an older installation. Recheck the ID
 before acting.
+
+### Repeated reads with --watch
+
+`prefixd-router-check --watch --config-dir DIR --out-dir DIR` reads up to 16
+routers again and again and keeps one report file for each. **Nothing shows
+these reports yet**: the controller and the dashboard do not read them. See
+[setup](../how-to/juniper.md#keep-reading-routers-with---watch).
+
+Each file `NAME.json` in the settings folder describes one router. `NAME` has 1
+to 32 lowercase letters, digits or hyphens. Other fields stop the start:
+
+| Field | Meaning |
+| --- | --- |
+| `router`, `user`, `key`, `known_hosts` | Management address and login, as for a single check |
+| `peer`, `local` | IPv4 addresses of the speaker and of the router in their BGP session |
+| `min_wait_seconds` | Optional. Shortest wait between two reads, 30 (default) to 120 |
+
+There is no `profile`: every Junos version is read. The reader also refuses to
+start with two files for one `router` or one `local` address.
+
+The report folder must hold reports only. At the start the reader removes the
+ones an earlier reader left. It recognizes them by their name and content. With any other
+file or a link in the folder it removes nothing and does not start. It writes
+`NAME.json` (mode 0640) after each read, and removes it on SIGTERM or SIGINT, or
+when a write fails.
+
+| Report field | Meaning |
+| --- | --- |
+| `started_at`, `finished_at`, `interval_seconds` | When the read ran, and the time until the next one |
+| `version` | Junos version as the router names it |
+| `families` | For `ipv4` and `ipv6`: `rows`, or an `error` for that family |
+| `error` | Why the whole read failed, instead of `families` |
+
+A row has the destination `dst`, the `match` (protocol and ports), the `rate` in
+bytes per second (0 discards) and a `state`: `installed`, `adding`, `refused` or
+`unclear` with a `reason`. `installed` means that the route, its programming
+text and the filter entry agree. It does not prove that packets are dropped.
+A part that cannot be read is `null`.
+
+After a good read the reader waits nine times as long as the read took, 30 to
+120 seconds. After failures it waits 30 seconds, then twice as long each time, up
+to 300. A read in which both families failed is a failure too. A new failure is one
+line on stderr with a code, the request and the element; the same failure in the next
+reads is not repeated. The line never contains a value from the router. Common codes:
+
+| Code | Check |
+| --- | --- |
+| `key` | The private key must be a regular file without any group or other permission |
+| `connect`, `timeout` | Address, port 830, host key, login |
+| `rights` | The login class must be exactly the documented one |
+| `session_down` | The router has no established session with `peer` |
+| `size` | A reply or the report is over its limit |
+| `clock_set_back` | The clock of the reader was set back during the read |
+| `not_covered` | The session is internal, uses another `local` address or is in a routing instance |
+
+The exit code is 0 after a signal and 3 when the reader cannot start.
 
 ## Installation
 
