@@ -94,7 +94,7 @@ fn boot_id() -> Result<Uuid> {
         .ok_or("Cannot read the Linux boot ID.")
 }
 
-fn barrier(_step: &str) -> Result<()> {
+pub(super) fn barrier(_step: &str) -> Result<()> {
     #[cfg(all(debug_assertions, feature = "test-utils"))]
     if let Some(dir) = std::env::var_os("PREFIXD_UPDATE_LAB")
         && std::env::var("PREFIXD_UPDATE_BARRIER")

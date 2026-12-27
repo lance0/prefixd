@@ -689,6 +689,23 @@ async fn nothing_newer(copy: &mut PgSession, live: &mut PgSession) -> Result<()>
     Ok(())
 }
 
+// A standby can end a session or consume a callback without a ready record.
+// Clear only the candidate copy, atomically and repeatably under the swap guard.
+const CLEAR_SIGN_INS: &str = "
+    DO $clear$
+    BEGIN
+        IF to_regclass('tower_sessions.session') IS NOT NULL THEN
+            TRUNCATE tower_sessions.session;
+        END IF;
+        IF to_regclass('public.oidc_grants') IS NOT NULL THEN
+            TRUNCATE public.oidc_grants;
+        END IF;
+        IF to_regclass('public.oidc_logins') IS NOT NULL THEN
+            TRUNCATE public.oidc_logins;
+        END IF;
+    END
+    $clear$;";
+
 fn swap_guard_sql(
     copy: &str,
     failed: &str,
@@ -976,11 +993,16 @@ pub(super) async fn swap(pg: &str, copy: &str, failed: &str, expected: &Status) 
             return Err(READY);
         }
         nothing_newer(&mut copy_session, &mut live).await?;
+        copy_session
+            .query(CLEAR_SIGN_INS)
+            .await
+            .map_err(|_| "Cannot clear sign-ins from the database copy. No swap.")?;
         tokio::try_join!(copy_session.close(), live.close())?;
         Ok::<_, &'static str>(maintenance)
     })
     .await
     .map_err(|_| "Checking for newer work timed out. No swap.")??;
+    super::apply::barrier("signed-out")?;
     timeout(SWAP_LIMIT, async {
         let finish = swap_finish_sql(copy, failed, expected)?;
         let output = maintenance.query(&finish).await.map_err(|_| SWAP_FAILED)?;

@@ -276,6 +276,34 @@ async fn released_copy_matches_real_migrations_and_pre_ready_startup() {
             }
         }
     }
+
+    // Absent tables in an earlier schema must not skip the remaining ones.
+    for (missing, seed, remaining) in [
+        (
+            "DROP TABLE public.oidc_grants, public.oidc_logins;",
+            "INSERT INTO tower_sessions.session VALUES ('lab', '', now());",
+            "tower_sessions.session",
+        ),
+        (
+            "DROP SCHEMA tower_sessions CASCADE;",
+            "INSERT INTO public.oidc_logins
+             (state_hash,browser_hash,config_hash,nonce,pkce_verifier,expires_at)
+             VALUES (repeat('a',32)::bytea,repeat('b',32)::bytea,repeat('c',32)::bytea,
+                     'lab','lab',now());",
+            "public.oidc_logins",
+        ),
+    ] {
+        copy.query(&format!("BEGIN; {missing} {seed}"))
+            .await
+            .unwrap();
+        copy.query(CLEAR_SIGN_INS).await.unwrap();
+        let count = copy
+            .query(&format!("SELECT count(*) FROM {remaining};"))
+            .await
+            .unwrap();
+        assert_eq!(count, "0");
+        copy.query("ROLLBACK;").await.unwrap();
+    }
 }
 
 #[test]

@@ -61,7 +61,9 @@ the wait. A lease with no rules does not prevent a quiet upgrade.
 If the new controller never became ready, the command tries the old version once
 when safe. It keeps the live database if the old version can read it. Otherwise
 it checks the copy against live data before swapping them and keeps the failed
-database. A swap can discard a corroborating signal accepted after the copy,
+database. Promoting the copy signs everyone out and cancels pending SSO sign-ins
+without changing API tokens; keeping the live database preserves sign-ins.
+A swap can discard a corroborating signal accepted after the copy,
 even if the sender received HTTP 200. Neither command restores the dump.
 After readiness use the
 [manual rollback procedure](#rollback), even if the controller immediately dies.

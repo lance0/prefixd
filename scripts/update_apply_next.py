@@ -196,9 +196,42 @@ def _next_success(h, ctx, major):
         )
 
 
+def _seed_sign_ins(stack):
+    stack.sql("""
+        INSERT INTO tower_sessions.session (id,data,expiry_date)
+        VALUES ('lab-session','',now()+interval '1 hour');
+        WITH account AS (
+            INSERT INTO oidc_identities (issuer,subject)
+            VALUES ('https://id.example.net','lab') RETURNING identity_id
+        )
+        INSERT INTO oidc_grants (identity_id,role,config_hash,expires_at)
+        SELECT identity_id,'viewer',repeat('x',32)::bytea,now()+interval '1 hour' FROM account;
+        INSERT INTO oidc_logins (state_hash,browser_hash,config_hash,nonce,pkce_verifier,expires_at)
+        VALUES (repeat('s',32)::bytea,repeat('b',32)::bytea,repeat('x',32)::bytea,
+                'lab','lab',now()+interval '5 minutes');
+    """)
+
+
+def _sign_ins(stack, db="prefixd"):
+    return stack.sql(
+        "SELECT (SELECT count(*) FROM tower_sessions.session),"
+        "(SELECT count(*) FROM oidc_grants),(SELECT count(*) FROM oidc_logins)",
+        db=db,
+    )
+
+
+def _sign_out(h, stack):
+    h.require(_sign_ins(stack, stack.copy) == "1|1|1", "missing sign-ins on the copy")
+    stack.sql(
+        "DELETE FROM tower_sessions.session; DELETE FROM oidc_grants; DELETE FROM oidc_logins"
+    )
+    h.require(_sign_ins(stack) == "0|0|0", "live sign-out failed")
+
+
 def _next_back_migration(h, ctx, major):
     with _next_stack(h, ctx, major, "next-back-migration") as stack:
         seed = stack.seed()
+        _seed_sign_ins(stack)
         before = h.base_before(stack, seed)
         lab = stack.ctx.lab
         run = h.ApplyRun(stack, [], barrier="pinned")
@@ -234,6 +267,7 @@ def _next_back_migration(h, ctx, major):
             any(row["version"] == stack.source for row in rows),
             f"old {stack.source} did not write its ready row after return: {rows}",
         )
+        h.require(_sign_ins(stack) == "1|1|1", "keeping live data signed users out")
         h.assert_no_secrets(stack, out, "next back migration")
         h.assert_active_rules_survive(stack, before, seed)
 
@@ -241,10 +275,12 @@ def _next_back_migration(h, ctx, major):
 def _next_never_ready(h, ctx, major):
     with _next_stack(h, ctx, major, "next-never-ready") as stack:
         seed = stack.seed()
+        _seed_sign_ins(stack)
         before = h.base_before(stack, seed)
         lab = stack.ctx.lab
         run = h.ApplyRun(stack, [], barrier="pinned")
         lab.wait_reached("pinned", timeout=180)
+        _sign_out(h, stack)
         h.inject_migration_failure(stack)
         lab.release("pinned")
         code = run.wait(timeout=420)
@@ -278,7 +314,53 @@ def _next_never_ready(h, ctx, major):
             any(row["version"] == stack.source for row in rows),
             f"old {stack.source} did not write its ready row after return: {rows}",
         )
+        h.require(
+            _sign_ins(stack) == "0|0|0", "promotion restored signed-out sessions or SSO state"
+        )
         h.assert_no_secrets(stack, out, "next never ready")
+        h.assert_active_rules_survive(stack, before, seed)
+
+
+def _interrupted_sign_out(h, ctx, major):
+    with _next_stack(h, ctx, major, "interrupted-sign-out") as stack:
+        seed = stack.seed()
+        _seed_sign_ins(stack)
+        before = h.base_before(stack, seed)
+        lab = stack.ctx.lab
+        run = h.ApplyRun(stack, [], barrier="pinned")
+        lab.wait_reached("pinned", timeout=180)
+        _sign_out(h, stack)
+        oids = stack.db_oids()
+        tokens = "SELECT token_id FROM api_tokens WHERE revoked_at IS NULL ORDER BY token_id"
+        original = stack.sql(tokens)
+        h.require(original, "no API token to preserve")
+        stack.sql(
+            "CREATE FUNCTION reject_clear() RETURNS trigger LANGUAGE plpgsql AS $$ "
+            "BEGIN RAISE EXCEPTION 'lab cleanup failure'; END $$; "
+            "CREATE TRIGGER reject_clear BEFORE DELETE OR TRUNCATE ON oidc_grants "
+            "FOR EACH STATEMENT EXECUTE FUNCTION reject_clear()",
+            db=stack.copy,
+        )
+        h.inject_migration_failure(stack)
+        lab.release("pinned")
+        run.check_exit(14)
+        h.require("Cannot clear sign-ins" in run.stdout, run.stdout)
+        h.require(stack.db_oids() == oids, "promoted after sign-in cleanup failed")
+        h.require(_sign_ins(stack, stack.copy) == "1|1|1", "partial sign-in cleanup")
+        stack.sql("DROP TRIGGER reject_clear ON oidc_grants", db=stack.copy)
+
+        retry = h.ApplyRun(stack, [], command="back", barrier="signed-out")
+        lab.wait_reached("signed-out", timeout=180)
+        retry.kill9()
+        lab.clear_reached()
+        h.require(stack.db_oids() == oids, "renamed before interruption")
+        h.require(_sign_ins(stack, stack.copy) == "0|0|0", "cleanup did not commit before swap")
+        h.next_back(stack, expected_codes=(1,))
+        h.wait_old_running(stack)
+        h.require(stack.db_oids()["prefixd"] == oids[stack.copy], "did not promote original copy")
+        h.require(_sign_ins(stack) == "0|0|0", "retry restored sign-ins")
+        h.require(stack.sql(tokens) == original, "promotion changed API tokens")
+        h.require(not stack.state_path().exists(), "return left the journal")
         h.assert_active_rules_survive(stack, before, seed)
 
 
@@ -630,6 +712,7 @@ def register(harness):
         "next-success": _next_success,
         "next-back-migration": _next_back_migration,
         "next-never-ready": _next_never_ready,
+        "interrupted-sign-out": _interrupted_sign_out,
         "next-copied": _next_copied,
         "next-apply-after-back": _next_apply_after_back,
         "next-changed-count": _next_changed_count,

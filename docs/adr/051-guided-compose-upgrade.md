@@ -313,8 +313,11 @@ image digest. The row only decides whether the command may go back.
    Comparison and rename have separate ten-second limits.
    This checks for intervening writes, not arbitrary database corruption. A difference
    or an unreadable column refuses the swap and names the table, never its contents.
+   A standby can sign users out or consume an SSO callback before recording readiness,
+   so after comparison and under the same guard, clear sessions, SSO grants and pending
+   sign-ins from the copy only; abort on error and repeat the cleanup on retry.
 4. Swap in one transaction: `prefixd` becomes `prefixd_failed_<time>`, the copy becomes
-   `prefixd`. Nothing is deleted. Only now pin the old images and start the old version.
+   `prefixd`. Both databases are kept. Only now pin the old images and start the old version.
 
 Both commands continue a recorded return. A proven mismatch disqualifies the
 copy and leaves `apply` to continue forward. After restoring the old controller,
