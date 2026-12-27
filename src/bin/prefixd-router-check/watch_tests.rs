@@ -534,21 +534,21 @@ fn report() -> RouterReport {
 fn a_report_that_cannot_be_written_leaves_none() {
     let out = tempfile::tempdir().unwrap();
     let out = out.path();
-    let mut good = report();
-    publish(out, &mut good).unwrap();
+    let good = report();
+    publish(out, &good).unwrap();
     assert_eq!(load(out).as_ref(), Some(&good));
     let mode = fs::metadata(out.join("edge-1.json")).unwrap().permissions();
     assert_eq!(mode.mode() & 0o777, 0o640);
 
     // Every write to this device fails as on a full disk.
     symlink("/dev/full", out.join(".edge-1.json")).unwrap();
-    let error = publish(out, &mut good).unwrap_err();
+    let error = publish(out, &good).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::StorageFull);
     assert_eq!(names(out), [""; 0]);
 
-    publish(out, &mut good).unwrap();
+    publish(out, &good).unwrap();
     fs::create_dir(out.join(".edge-1.json")).unwrap();
-    publish(out, &mut good).unwrap_err();
+    publish(out, &good).unwrap_err();
     assert_eq!(load(out), None);
 }
 
@@ -559,12 +559,75 @@ fn a_report_that_is_too_large_becomes_an_error() {
     let [rows, _] = expected();
     let rows = rows.iter().cycle().take(MAX_REPORT_BYTES / 50);
     large.families.as_mut().unwrap().ipv4 = ReportFamily::Rows(rows.cloned().collect());
-    publish(out.path(), &mut large).unwrap();
-    let written = load(out.path()).unwrap();
-    assert_eq!(
-        (written.error, written.families),
-        (Some(ReadError::Size), None)
-    );
+    let took = Duration::from_secs(2);
+    for (failures, wait) in [(1, 30), (2, 60)] {
+        let mut report = large.clone();
+        let mut counted = failures - 1;
+        let (next, error) = complete(&mut report, took, 30, &mut counted);
+        assert_eq!((next, counted), (Duration::from_secs(wait), failures));
+        assert_eq!(error, Some(ReadError::Size));
+        publish(out.path(), &report).unwrap();
+        let written = load(out.path()).unwrap();
+        assert_eq!(
+            (written.error, written.families),
+            (Some(ReadError::Size), None)
+        );
+    }
+}
+
+#[test]
+fn a_clock_set_back_during_a_read_gives_an_error_report() {
+    let out = tempfile::tempdir().unwrap();
+    for earlier in [None, Some(ReadError::Timeout)] {
+        let mut report = report();
+        report.started_at += Duration::from_secs(60);
+        if earlier.is_some() {
+            (report.error, report.families) = (earlier, None);
+        }
+        complete(&mut report, Duration::from_secs(2), 30, &mut 0);
+        publish(out.path(), &report).unwrap();
+        // The parser of the controller takes it.
+        let written = load(out.path()).unwrap();
+        let error = earlier.unwrap_or(ReadError::ClockSetBack);
+        assert_eq!((written.error, written.families), (Some(error), None));
+    }
+}
+
+#[test]
+fn a_read_without_any_answer_waits_like_a_failure() {
+    let out = tempfile::tempdir().unwrap();
+    let mut failures = 0;
+    let mut ask = |errors: usize| {
+        let mut report = report();
+        let families = report.families.as_mut().unwrap();
+        for family in [&mut families.ipv4, &mut families.ipv6]
+            .into_iter()
+            .take(errors)
+        {
+            *family = ReportFamily::Error(ReadError::TableMissing);
+        }
+        let took = Duration::from_secs(20);
+        let (wait, error) = complete(&mut report, took, 30, &mut failures);
+        assert_eq!(error, None);
+        publish(out.path(), &report).unwrap();
+        assert_eq!(load(out.path()).unwrap(), report);
+        assert_eq!(u64::from(report.interval_seconds), 20 + wait.as_secs());
+        wait.as_secs()
+    };
+    assert_eq!([2, 2, 2, 2, 2].map(&mut ask), [30, 60, 120, 240, 300]);
+    // One family is an answer.
+    assert_eq!([1, 2, 0].map(ask), [120, 30, 120]);
+}
+
+#[test]
+fn a_failure_that_stays_is_logged_once() {
+    let mut last = vec![];
+    let mut say = |lines: &[&str]| news(&mut last, lines.iter().map(ToString::to_string).collect());
+    assert_eq!(say(&["size"]), ["size"]);
+    assert_eq!(say(&["size"]), [""; 0]);
+    assert_eq!(say(&["size", "IPv6"]), ["IPv6"]);
+    assert_eq!(say(&[]), [""; 0]);
+    assert_eq!(say(&["size"]), ["size"]);
 }
 
 #[test]
@@ -576,7 +639,7 @@ fn a_start_removes_old_reports_and_nothing_else() {
     fs::write(out.join(".edge-2.json"), r#"{"schema":"pre"#).unwrap();
     publish(
         out,
-        &mut RouterReport {
+        &RouterReport {
             router: RouterName::try_from("edge-3".to_owned()).unwrap(),
             ..report()
         },
@@ -640,7 +703,7 @@ async fn settings_that_cannot_be_watched_stop_the_start() {
     assert_eq!(settings(good.path()).unwrap().len(), 2);
     // A settings folder has the names of a report folder and would be emptied.
     let error = watch(good.path(), good.path()).await.unwrap_err();
-    assert_eq!(error, "--out-dir must not be the settings folder");
+    assert!(error.ends_with("in it is not a report"), "{error}");
     assert_eq!(names(good.path()).len(), 3);
 
     let many: Vec<_> = (1..=17)

@@ -79,7 +79,14 @@ impl Page {
             created_at: rule.created,
             first_exported_at: rule.exported,
             peer: "198.51.100.9".parse().unwrap(),
-            session_started_at: rule.session,
+            session_started: rule.session_age.map(|age| {
+                let whole = Duration::from_secs(age.unsigned_abs());
+                if age < 0 {
+                    self.mono + whole
+                } else {
+                    self.mono - whole
+                }
+            }),
         };
         self.reports.verdict(&rule, self.wall, self.mono)
     }
@@ -92,7 +99,7 @@ struct Rule {
     bps: Option<u64>,
     created: Timestamp,
     exported: Timestamp,
-    session: Option<Timestamp>,
+    session_age: Option<i64>,
 }
 
 fn rule(changes: Value) -> Rule {
@@ -108,7 +115,7 @@ fn rule(changes: Value) -> Rule {
         bps: None,
         created: at("05:00"),
         exported: at("05:01"),
-        session: Some(at("01:00")),
+        session_age: Some(3600),
     }
 }
 
@@ -171,6 +178,40 @@ fn an_overlap_matters_only_when_it_cannot_be_read() {
     }
 }
 
+/// Such an entry can be about the same packets, whether the rule has its own or not.
+#[test]
+fn an_overlapping_entry_that_cannot_be_judged_hides_the_rule() {
+    let udp = plain();
+    let all = rule(json!({"protocol": null, "dst_ports": []}));
+    let all_hit = || row("203.0.113.31/32", None, None, 0, "installed");
+    let host = "203.0.113.31/32";
+    for (rule, own, dst, protocol, port, hides) in [
+        (&udp, hit(), "203.0.113.0/24", None, None, true),
+        (&udp, hit(), "203.0.113.0/24", Some(17), Some(9001), true),
+        (&udp, hit(), host, None, None, true),
+        (&udp, hit(), host, Some(17), None, true),
+        (&all, all_hit(), host, Some(17), Some(9001), true),
+        (&all, all_hit(), host, Some(1), None, true),
+        (&udp, hit(), host, Some(17), Some(9002), false),
+        (&udp, hit(), host, Some(6), Some(9001), false),
+        (&udp, hit(), host, Some(6), None, false),
+        (&udp, hit(), "203.0.113.32/32", None, None, false),
+    ] {
+        let mut other = row(dst, protocol, port, 0, "unclear");
+        other["reason"] = json!("action");
+        other["rate"] = json!(null);
+        for (rows, otherwise) in [(json!([own, other]), matching()), (json!([other]), NotSeen)] {
+            let expected = if hides {
+                Unknown(UnreadEntry)
+            } else {
+                otherwise
+            };
+            let verdict = Page::of(&report(rows)).ask(rule);
+            assert_eq!(verdict, expected, "{other}");
+        }
+    }
+}
+
 #[test]
 fn a_failed_read_or_family_says_nothing_about_absence() {
     let mut failed = report(json!([]));
@@ -215,16 +256,15 @@ fn a_read_counts_only_from_after_the_rule_and_the_session() {
     };
     assert_eq!(page.ask(&created("09:59")), matching());
     assert_eq!(page.ask(&created("10:00")), Unknown(WaitingForRead));
-    let session = |start| Rule {
-        session: start,
+    let session = |age| Rule {
+        session_age: age,
         ..plain()
     };
-    assert_eq!(page.ask(&session(Some(at("09:59")))), matching());
-    assert_eq!(
-        page.ask(&session(Some(at("10:00")))),
-        Unknown(WaitingForRead)
-    );
-    assert_eq!(page.ask(&session(None)), Unknown(SessionAge));
+    assert_eq!(page.ask(&session(Some(6))), matching());
+    assert_eq!(page.ask(&session(Some(5))), Unknown(WaitingForRead));
+    for unusable in [None, Some(-1)] {
+        assert_eq!(page.ask(&session(unusable)), Unknown(SessionAge));
+    }
 }
 
 #[test]
@@ -255,11 +295,11 @@ fn absence_needs_time_for_the_router() {
         ),
         (
             Rule {
-                session: Some(at("09:46")),
+                session_age: Some(19),
                 ..base.clone()
             },
             Rule {
-                session: Some(at("09:45")),
+                session_age: Some(20),
                 ..base.clone()
             },
         ),
@@ -301,44 +341,85 @@ fn a_report_from_before_the_start_does_not_count() {
 }
 
 #[test]
-fn a_report_expires_by_either_clock() {
-    // Twice the interval of 32 s and 30 s more, from 10:02 and from 10:05.
-    let fresh = Page::of(&report(json!([hit()])));
-    let ask = |wall: u64, mono: u64| {
-        let page = Page {
-            reports: Page::of(&report(json!([hit()]))).reports,
-            wall: fresh.wall + Duration::from_secs(wall),
-            mono: fresh.mono + Duration::from_secs(mono),
-        };
-        page.ask(&plain())
-    };
-    assert_eq!(ask(91, 91), matching());
-    assert_eq!(ask(92, 0), Unknown(Expired));
+fn a_report_expires() {
+    // Twice the interval of 32 s and 30 s more, from 10:02.
     let mut page = Page::of(&report(json!([hit()])));
-    page.mono += Duration::from_secs(95);
+    page.pass(91);
+    assert_eq!(page.ask(&plain()), matching());
+    page.pass(1);
     assert_eq!(page.ask(&plain()), Unknown(Expired));
-    // The wall clock was set back behind the read.
-    let mut page = Page::of(&report(json!([hit()])));
-    page.wall = at("10:01");
+    // The monotonic clock says so when the other one went back a little.
+    let mut late = report(json!([hit()]));
+    late["finished_at"] = json!(at("10:05"));
+    let mut page = Page::of(&late);
+    page.pass(95);
+    page.wall -= Duration::from_secs(2);
     assert_eq!(page.ask(&plain()), Unknown(Expired));
+    page.mono -= Duration::from_secs(1);
+    assert_eq!(page.ask(&plain()), matching());
 }
 
 #[test]
-fn a_clock_set_back_does_not_make_a_rule_older_than_the_read() {
-    // Read at 10:00 and seen at 10:05. Then the clock goes back 60 s, a rule is
-    // created at 09:15 and the clock passes the time of the read again.
-    let mut page = Page::of(&report(json!([hit()])));
-    page.pass(10);
-    page.wall = at("09:15");
+fn a_clock_that_was_set_makes_the_report_unknown() {
+    let old = report(json!([hit()]));
+    let mut next = old.clone();
+    next["finished_at"] = json!(at("10:03"));
+    for seconds in [-60, -3, 3, 60] {
+        let mut page = Page::of(&old);
+        page.pass(10);
+        assert_eq!(page.ask(&plain()), matching());
+        let before = page.wall;
+        page.wall += SignedDuration::from_secs(seconds);
+        assert_eq!(page.ask(&plain()), Unknown(Clock), "{seconds}");
+        // Setting it right again does not date the report.
+        page.load(&[("edge-1", &old)]);
+        page.wall = before;
+        page.load(&[("edge-1", &old)]);
+        assert_eq!(page.ask(&plain()), Unknown(Clock), "{seconds}");
+        page.load(&[("edge-1", &next)]);
+        assert_eq!(page.ask(&plain()), matching(), "{seconds}");
+    }
+    let mut page = Page::of(&old);
+    page.wall += Duration::from_secs(2);
+    page.load(&[("edge-1", &old)]);
+    assert_eq!(page.ask(&plain()), matching());
+}
+
+#[test]
+fn a_small_step_back_does_not_put_a_rule_or_session_before_the_read() {
+    let mut quick = report(json!([hit()]));
+    quick["started_at"] = json!(at("10:04"));
+    quick["finished_at"] = json!(at("10:04"));
+    let mut page = Page::of(&quick);
+    page.wall -= Duration::from_secs(2);
     let new = Rule {
-        created: at("09:15"),
-        exported: at("09:15"),
+        created: page.wall,
+        exported: page.wall,
         ..plain()
     };
-    page.pass(50);
-    assert_eq!(page.wall, at("10:05"));
-    assert_eq!(page.ask(&new), Unknown(WaitingForRead));
+    page.pass(3);
     assert_eq!(page.ask(&plain()), matching());
+    assert_eq!(page.ask(&new), Unknown(WaitingForRead));
+    let session = Rule {
+        session_age: Some(3),
+        ..plain()
+    };
+    assert_eq!(page.ask(&session), Unknown(WaitingForRead));
+}
+
+/// The session came up after the report was seen, and then the clock went back.
+#[test]
+fn a_new_session_does_not_inherit_a_report() {
+    for rows in [json!([hit()]), json!([])] {
+        let mut page = Page::of(&report(rows));
+        page.pass(25);
+        page.wall = at("10:05");
+        let new = Rule {
+            session_age: Some(20),
+            ..plain()
+        };
+        assert_eq!(page.ask(&new), Unknown(Clock));
+    }
 }
 
 #[test]
@@ -368,6 +449,7 @@ fn other_kinds_of_rules_are_not_checked() {
     let mut rules: Vec<_> = [
         json!({"dst_prefix": "203.0.113.0/24"}),
         json!({"dst_ports": [9001, 9002]}),
+        json!({"dst_ports": [0]}),
         json!({"protocol": 47, "dst_ports": []}),
         json!({"protocol": 58, "dst_ports": []}),
         json!({"protocol": null}),
@@ -428,6 +510,13 @@ fn the_format_takes_nothing_else() {
         bad[field] = value.clone();
         assert!(parse(&bad).is_err(), "{field}: {value}");
     }
+    // Two failed families are a failed read, which may wait longer.
+    let mut failed = good.clone();
+    failed["interval_seconds"] = json!(330);
+    failed["families"]["ipv4"] = json!({"error": "reply"});
+    assert!(parse(&failed).unwrap().failed());
+    failed["interval_seconds"] = json!(331);
+    assert!(parse(&failed).is_err());
     for bad in [
         row("203.0.113.31/24", None, None, 0, "installed"),
         row("2001:db8::1/128", None, None, 0, "installed"),
@@ -494,6 +583,7 @@ fn every_reason_has_its_own_code() {
         Loading,
         CountsDiffer,
         TableMissing,
+        ClockSetBack,
     ];
     let entries = [
         Match,

@@ -1,5 +1,5 @@
 //! `--watch`: read every router again and again, and keep one report file for
-//! each. The files are the only output. Nothing shows them yet (ADR 043).
+//! each. The files are the only output; the controller loads them (ADR 043).
 use std::{
     fs,
     io::{self, Write},
@@ -37,10 +37,6 @@ pub struct Router {
 
 pub async fn watch(config_dir: &Path, out_dir: &Path) -> Result<(), String> {
     let routers = settings(config_dir)?;
-    let same = fs::canonicalize(config_dir).ok() == fs::canonicalize(out_dir).ok();
-    if same {
-        return Err("--out-dir must not be the settings folder".into());
-    }
     empty(out_dir).map_err(|e| format!("Cannot use --out-dir: {e}"))?;
     let stop = |kind| signal(kind).map_err(|e| format!("Cannot wait for signals: {e}"));
     let mut terminate = stop(SignalKind::terminate())?;
@@ -84,8 +80,8 @@ pub fn settings(dir: &Path) -> Result<Vec<Router>, String> {
     }
 }
 
-/// Remove what an earlier reader left. Any other file means that this is not a
-/// report folder, and then nothing is removed.
+/// Remove what an earlier reader left. Any other file, such as the settings, means
+/// that this is not a report folder, and then nothing is removed.
 pub fn empty(dir: &Path) -> io::Result<()> {
     let mut old = Vec::new();
     for file in fs::read_dir(dir)? {
@@ -159,13 +155,8 @@ fn remove(out: &Path, name: &RouterName) {
 
 /// Replace the report in one step. After an error no report is left: an old one
 /// would look like the latest answer.
-pub fn publish(out: &Path, report: &mut RouterReport) -> io::Result<()> {
-    let mut bytes = serde_json::to_vec(report)?;
-    if bytes.len() > MAX_REPORT_BYTES {
-        report.error = Some(ReadError::Size);
-        report.families = None;
-        bytes = serde_json::to_vec(report)?;
-    }
+pub fn publish(out: &Path, report: &RouterReport) -> io::Result<()> {
+    let bytes = serde_json::to_vec(report)?;
     let [temporary, path] = paths(out, &report.router);
     let written = (|| {
         let mut file = fs::OpenOptions::new()
@@ -197,26 +188,68 @@ async fn close(link: &mut Option<Link>) {
     }
 }
 
+/// Turn a report that the controller would refuse into an error report, count the
+/// failures in a row and set the time of the next read. Returns the wait and the
+/// error it put in.
+pub fn complete(
+    report: &mut RouterReport,
+    took: Duration,
+    shortest: u64,
+    failures: &mut u32,
+) -> (Duration, Option<ReadError>) {
+    let too_large = || serde_json::to_vec(report).is_ok_and(|b| b.len() > MAX_REPORT_BYTES);
+    let refused = if report.started_at > report.finished_at {
+        Some(ReadError::ClockSetBack)
+    } else {
+        too_large().then_some(ReadError::Size)
+    };
+    if let Some(error) = refused {
+        report.started_at = report.started_at.min(report.finished_at);
+        report.error.get_or_insert(error);
+        report.families = None;
+    }
+    *failures = if report.failed() { *failures + 1 } else { 0 };
+    let wait = wait_after(took, *failures, shortest);
+    let longest = if report.failed() {
+        CONNECT + READ
+    } else {
+        READ
+    };
+    report.interval_seconds = (took.min(longest) + wait).as_secs_f64().ceil() as u32;
+    (wait, refused)
+}
+
+/// The lines that the read before did not have. A failure that stays is logged once.
+pub fn news(last: &mut Vec<String>, lines: Vec<String>) -> Vec<String> {
+    let new = lines.iter().filter(|line| !last.contains(line)).cloned();
+    let new = new.collect();
+    *last = lines;
+    new
+}
+
 async fn keep_reading(router: Router, out: PathBuf, ssh: &'static str) {
     let Router { name, cfg } = router;
     let shortest = cfg.min_wait_seconds.unwrap_or(*WAIT.start());
     let mut link = None;
     let mut failures = 0;
+    let mut logged = Vec::new();
     loop {
         let mut started = Start::now();
         let outcome = read(&cfg, ssh, &mut link, &mut started).await;
-        let say = |what: &str, f: &Failed| {
-            eprintln!(
-                "{name}: {what}: {} (request {}, element {})",
+        let finished_at = Timestamp::now();
+        let took = started.clock.elapsed();
+        let mut lines = Vec::new();
+        let mut say = |what: &str, f: &Failed| {
+            lines.push(format!(
+                "{what}: {} (request {}, element {})",
                 f.error,
                 f.request,
                 if f.element.is_empty() { "-" } else { f.element }
-            );
+            ));
         };
         let (version, error, families) = match outcome {
             Ok((version, rows)) => {
-                failures = 0;
-                let family = |what, rows: Rows| match rows {
+                let mut family = |what, rows: Rows| match rows {
                     Ok(rows) => ReportFamily::Rows(rows),
                     Err(failed) => {
                         say(what, &failed);
@@ -231,16 +264,11 @@ async fn keep_reading(router: Router, out: PathBuf, ssh: &'static str) {
                 (Some(version), None, Some(families))
             }
             Err(failed) => {
-                failures += 1;
                 say("read failed", &failed);
                 let version = link.as_ref().and_then(|l| l.version.clone());
                 (version, Some(failed.error), None)
             }
         };
-        let took = started.clock.elapsed();
-        let wait = wait_after(took, failures, shortest);
-        let longest = if failures == 0 { READ } else { CONNECT + READ };
-        let interval = took.min(longest) + wait;
         let mut report = RouterReport {
             schema: ReportSchema::V1,
             router: name.clone(),
@@ -248,13 +276,21 @@ async fn keep_reading(router: Router, out: PathBuf, ssh: &'static str) {
             peer: cfg.peer,
             version,
             started_at: started.wall,
-            finished_at: Timestamp::now(),
-            interval_seconds: interval.as_secs_f64().ceil() as u32,
+            finished_at,
+            // As many digits as any, for the size.
+            interval_seconds: 999,
             error,
             families,
         };
-        if let Err(e) = publish(&out, &mut report) {
-            eprintln!("{name}: cannot write the report: {e}");
+        let (wait, refused) = complete(&mut report, took, shortest, &mut failures);
+        if let Some(error) = refused {
+            lines.push(format!("report has no answer: {error}"));
+        }
+        if let Err(e) = publish(&out, &report) {
+            lines.push(format!("cannot write the report: {e}"));
+        }
+        for line in news(&mut logged, lines) {
+            eprintln!("{name}: {line}");
         }
         let next = Instant::now() + wait;
         // A router may end an idle session. The next read then opens another.
@@ -333,9 +369,6 @@ async fn exchange(
         let open = match link {
             Some(open) => open,
             None => {
-                if !private(Path::new(&cfg.key)) {
-                    return Err(Failed::new(ReadError::Key, "ssh"));
-                }
                 let session = Session::start(ssh, cfg).map_err(Failed::of("ssh"))?;
                 let open = link.insert(Link {
                     session,
@@ -357,12 +390,6 @@ async fn exchange(
         close(link).await;
     }
     result
-}
-
-/// OpenSSH refuses an open key file only if the file belongs to the user that
-/// runs it, so this also covers a mounted file of another user.
-fn private(key: &Path) -> bool {
-    fs::metadata(key).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o077 == 0)
 }
 
 async fn ask(
