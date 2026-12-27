@@ -3,11 +3,11 @@
 # with COMPOSE_FILE=docker-compose.yml:docker-compose.lab.yml; the default stack
 # never reads this file. See docs/how-to/frr-lab.md.
 #
-# The shipped speaker configs expect the documentation peer 192.0.2.1 (AS
-# 65001), so this overlay places FRR there and the selected speaker at
-# 192.0.2.2 on a private documentation subnet. BGP ports are not published on
-# the host. This is control-plane evidence only: FRR receiving a FlowSpec rule
-# does not prove that any traffic is filtered.
+# This overlay mounts a lab speaker config from lab/compose with the
+# documentation peer 192.0.2.1 (AS 65001), places FRR there and the selected
+# speaker at 192.0.2.2 on a private documentation subnet. BGP ports are not
+# published on the host. This is control-plane evidence only: FRR receiving a
+# FlowSpec rule does not prove that any traffic is filtered.
 services:
   frr:
     image: quay.io/frrouting/frr:10.7.1@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
@@ -32,6 +32,8 @@ services:
 
   rustbgpd:
     ports: !reset []
+    volumes:
+      - ./lab/compose/rustbgpd.toml:/etc/rustbgpd/config.toml:ro
     networks:
       lab:
         ipv4_address: 192.0.2.2
@@ -41,6 +43,10 @@ services:
     networks:
       lab:
         ipv4_address: 192.0.2.2
+
+  gobgp:
+    volumes:
+      - ./lab/compose/gobgp.conf:/etc/gobgp/gobgp.conf:ro
 
 networks:
   lab:

@@ -3625,15 +3625,10 @@ async fn failed_start_with_lease(lease_seconds: u32, hold: Option<u32>) {
     let fixture = fixture::Speaker::start().await;
     let speaker = fixture.connect().await;
     let ctx = common::TestContext::new().await;
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
     let gate = RenewalGate::start(&fixture.endpoint).await;
     let mut settings = fixture_settings(&fixture, "ready-live");
     settings.bgp.rustbgpd.as_mut().unwrap().endpoint = gate.endpoint.clone();
-    settings.http.listen = format!("127.0.0.1:{port}");
+    common::controller::ephemeral(&mut settings);
     settings.bgp.rustbgpd.as_mut().unwrap().leased_flowspec = true;
     settings.blackhole.lease_seconds = lease_seconds;
     let directory = tempfile::tempdir().unwrap();
@@ -3650,35 +3645,36 @@ async fn failed_start_with_lease(lease_seconds: u32, hold: Option<u32>) {
     ] {
         common::write_yaml(directory.path(), name, &yaml);
     }
-    let start = || {
-        tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixd"))
+    let command = || {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixd"));
+        command
             .arg("--config")
             .arg(directory.path())
             .env(
                 "DATABASE_URL",
                 &ctx.state.settings.storage.connection_string,
             )
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap()
+            .kill_on_drop(true);
+        command
     };
-    let base = format!("http://127.0.0.1:{port}/v1");
-    let ready = || async {
-        let answered = async {
-            while !reqwest::get(format!("{base}/ready"))
-                .await
-                .is_ok_and(|answer| answer.status().is_success())
-            {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(20), answered)
-            .await
-            .expect("the controller became ready");
+    let ready = async |controller: &mut common::controller::Controller| {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        let address = controller.address(deadline).await;
+        let base = format!("http://{address}/v1");
+        controller
+            .until(deadline, "ready", async {
+                while !reqwest::get(format!("{base}/ready"))
+                    .await
+                    .is_ok_and(|answer| answer.status().is_success())
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await;
+        base
     };
-
-    let mut first = start();
-    ready().await;
+    let mut first = common::controller::Controller::spawn(&mut command());
+    let base = ready(&mut first).await;
     let answer = reqwest::Client::new()
         .post(format!("{base}/events"))
         .json(&serde_json::json!({
@@ -3703,14 +3699,20 @@ async fn failed_start_with_lease(lease_seconds: u32, hold: Option<u32>) {
     let (generation, _) = lease().await;
     let rules = speaker.list_active().await.unwrap();
     assert_eq!(rules.len(), 1);
-    first.kill().await.unwrap();
+    first.stop().await;
 
     sqlx::query("DELETE FROM controller_ready")
         .execute(&ctx.pool)
         .await
         .unwrap();
 
-    let taken = std::net::TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = taken.local_addr().unwrap().to_string();
+    let start = || {
+        let mut command = command();
+        command.args(["--listen", &address]);
+        command
+    };
     if let Some(seconds) = hold {
         let sent = tokio::time::Instant::now();
         assert!(
@@ -3719,7 +3721,8 @@ async fn failed_start_with_lease(lease_seconds: u32, hold: Option<u32>) {
                 .await
                 .unwrap()
         );
-        let status = tokio::time::timeout(Duration::from_secs(6), start().wait())
+        let mut process = common::controller::Controller::spawn(&mut start());
+        let status = tokio::time::timeout(Duration::from_secs(6), process.wait())
             .await
             .expect("a taken port ends the start")
             .unwrap();
@@ -3734,8 +3737,8 @@ async fn failed_start_with_lease(lease_seconds: u32, hold: Option<u32>) {
         assert!(!recorded);
 
         drop(taken);
-        let mut last = start();
-        ready().await;
+        let mut last = common::controller::Controller::spawn(&mut command());
+        ready(&mut last).await;
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let (held, remaining) = lease().await;
@@ -3748,7 +3751,7 @@ async fn failed_start_with_lease(lease_seconds: u32, hold: Option<u32>) {
         })
         .await
         .expect("ready must restore the normal lease without waiting for the next tick");
-        last.kill().await.unwrap();
+        last.stop().await;
         return;
     }
     let stopped = tokio::time::Instant::now();
@@ -3758,7 +3761,8 @@ async fn failed_start_with_lease(lease_seconds: u32, hold: Option<u32>) {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let before = lease().await.1;
         let started = tokio::time::Instant::now();
-        let status = tokio::time::timeout(Duration::from_secs(6), start().wait())
+        let mut process = common::controller::Controller::spawn(&mut start());
+        let status = tokio::time::timeout(Duration::from_secs(6), process.wait())
             .await
             .expect("a taken port ends the start")
             .unwrap();
@@ -3784,7 +3788,7 @@ async fn failed_start_with_lease(lease_seconds: u32, hold: Option<u32>) {
 
     // Hold the first renewal on its way to the speaker: the start waits for it.
     let mut renewal = gate.close();
-    let mut failing = start();
+    let mut failing = common::controller::Controller::spawn(&mut start());
     tokio::select! {
         seen = renewal.changed() => seen.unwrap(),
         status = failing.wait() => panic!("exited before its first renewal: {status:?}"),
@@ -3807,15 +3811,18 @@ async fn failed_start_with_lease(lease_seconds: u32, hold: Option<u32>) {
     // A renewal that gets no answer does not hold up a start.
     drop(taken);
     let mut renewal = gate.close();
-    let mut last = start();
-    tokio::time::timeout(Duration::from_secs(20), renewal.changed())
-        .await
-        .unwrap()
-        .unwrap();
+    let mut last = common::controller::Controller::spawn(&mut command());
+    last.until(
+        tokio::time::Instant::now() + Duration::from_secs(20),
+        "renewal",
+        renewal.changed(),
+    )
+    .await
+    .unwrap();
     let held = tokio::time::Instant::now();
-    ready().await;
+    ready(&mut last).await;
     assert!(held.elapsed() < Duration::from_secs(5), "{held:?}");
     gate.open.send_replace(true);
     assert_eq!(lease().await.0, generation);
-    last.kill().await.unwrap();
+    last.stop().await;
 }

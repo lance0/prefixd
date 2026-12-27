@@ -2475,7 +2475,10 @@ async fn signal_group_sweep_and_insert_report_each_timeout_once() {
         a.await.unwrap();
         b.await.unwrap();
         // A confidence refresh that read the old group before expiry must not reopen it.
-        ctx.repo.update_signal_group(&old, None).await.unwrap();
+        ctx.repo
+            .update_signal_group(&old, prefixd::db::GroupRefresh::Members(0), None)
+            .await
+            .unwrap();
         ctx.repo.expire_signal_groups().await.unwrap();
         assert_eq!(
             ctx.repo
@@ -2835,6 +2838,246 @@ async fn signal_group_dimension_lookup_uses_database_time() {
     assert_eq!(matches, [true, false]);
 }
 
+async fn group_member(
+    repo: &dyn prefixd::db::RepositoryTrait,
+    source: &str,
+    confidence: f32,
+) -> uuid::Uuid {
+    let mut event = atomic_unban_event(&uuid::Uuid::new_v4().to_string());
+    event.action = "ban".into();
+    event.source = source.into();
+    event.confidence = Some(confidence);
+    repo.insert_event(&event).await.unwrap();
+    event.event_id
+}
+
+async fn stale_signal_group_writer(gated: bool) {
+    use prefixd::correlation::CorrelationEngine;
+    use prefixd::db::{MockRepository, RepositoryTrait};
+    use std::sync::Arc;
+
+    let ctx = TestContext::new().await;
+    for postgres in [true, false] {
+        let repo: Arc<dyn RepositoryTrait> = if postgres {
+            ctx.repo.clone()
+        } else {
+            Arc::new(MockRepository::new())
+        };
+        let mut group = CorrelationEngine::create_group("203.0.113.90", "unknown", 300);
+        repo.insert_signal_group(&group, None).await.unwrap();
+        let id = group.group_id;
+        let first = group_member(repo.as_ref(), "first", 0.25).await;
+        repo.add_event_to_group(id, first, 1.0, None).await.unwrap();
+        group.source_count = 1;
+        group.derived_confidence = 0.25;
+        let second = group_member(repo.as_ref(), "second", 0.75).await;
+        let writer = repo.clone();
+        let save = async move {
+            if gated {
+                writer
+                    .corroborate_signal_group(&group, 0, &[1; 32], &[], false, None)
+                    .await
+            } else {
+                writer
+                    .update_signal_group(&group, prefixd::db::GroupRefresh::Members(0), None)
+                    .await
+            }
+        };
+        if postgres {
+            // The second membership is invisible until the blocked writer gets the row.
+            let mut tx = ctx.pool.begin().await.unwrap();
+            sqlx::query("SELECT 1 FROM signal_groups WHERE group_id = $1 FOR UPDATE")
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO signal_group_events (group_id, event_id, source_weight, is_corroborating) VALUES ($1, $2, 1, false)")
+                .bind(id).bind(second).execute(&mut *tx).await.unwrap();
+            let blocked = tokio::spawn(save);
+            wait_for_group_writers(&ctx, 1).await;
+            tx.commit().await.unwrap();
+            blocked.await.unwrap().unwrap();
+        } else {
+            repo.add_event_to_group(id, second, 1.0, None)
+                .await
+                .unwrap();
+            save.await.unwrap();
+        }
+        let stored = repo.get_signal_group(id).await.unwrap().unwrap();
+        assert_eq!((stored.source_count, stored.derived_confidence), (2, 0.5));
+        assert_eq!(stored.corroboration_met, gated);
+    }
+}
+
+#[tokio::test]
+async fn signal_group_refresh_allows_referencing_inserts() {
+    use prefixd::correlation::CorrelationEngine;
+
+    let ctx = TestContext::new().await;
+    let group = CorrelationEngine::create_group("203.0.113.90", "udp_flood", 300);
+    ctx.repo.insert_signal_group(&group, None).await.unwrap();
+    let id = group.group_id;
+    let event = group_member(ctx.repo.as_ref(), "one", 0.75).await;
+    let mut rule = inventory_mitigation(
+        "203.0.113.90/32",
+        "east",
+        jiff::Timestamp::now(),
+        MitigationStatus::Active,
+    );
+    rule.signal_group_id = Some(id);
+    rule.triggering_event_id = event;
+    rule.last_event_id = event;
+    sqlx::raw_sql(
+        "CREATE FUNCTION hold_refresh() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN PERFORM pg_advisory_xact_lock(743, 19); RETURN NEW; END $$;
+         CREATE TRIGGER hold_refresh BEFORE UPDATE ON signal_groups
+           FOR EACH ROW EXECUTE FUNCTION hold_refresh();",
+    )
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    for whole in [false, true] {
+        let mut held = ctx.pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(743, 19)")
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let repo = ctx.repo.clone();
+        let snapshot = ctx.repo.get_signal_group(id).await.unwrap().unwrap();
+        let refresh = tokio::spawn(async move {
+            repo.corroborate_signal_group(&snapshot, 0, &[1; 32], &[], whole, None)
+                .await
+        });
+        wait_for_group_writers(&ctx, 1).await;
+        // Both foreign keys take KEY SHARE. Neither may queue behind the refresh.
+        let (member, inserted) = tokio::join!(
+            ctx.repo.add_event_to_group(id, event, 1.0, None),
+            ctx.repo.insert_mitigation(&rule)
+        );
+        assert!(member.unwrap());
+        inserted.unwrap();
+        assert!(!refresh.is_finished());
+        held.rollback().await.unwrap();
+        refresh.await.unwrap().unwrap();
+        if !whole {
+            sqlx::query("DELETE FROM mitigations WHERE mitigation_id = $1")
+                .bind(rule.mitigation_id)
+                .execute(&ctx.pool)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM signal_group_events WHERE group_id = $1")
+                .bind(id)
+                .execute(&ctx.pool)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn signal_group_decay_skips_unchanged_rows() {
+    use prefixd::correlation::CorrelationEngine;
+    use prefixd::scheduler::ReconciliationLoop;
+
+    let ctx = TestContext::new().await;
+    ctx.state
+        .correlation_config
+        .write()
+        .await
+        .confidence_decay_half_life_seconds = 60;
+    let mut ids = Vec::new();
+    for (vector, confidence) in [
+        ("empty", None),
+        ("steady", Some(0.7501)),
+        ("changed", Some(0.25)),
+    ] {
+        let mut group = CorrelationEngine::create_group("203.0.113.90", vector, 300);
+        group.derived_confidence = confidence.unwrap_or_default();
+        ctx.repo.insert_signal_group(&group, None).await.unwrap();
+        if confidence.is_some() {
+            let event = group_member(ctx.repo.as_ref(), vector, 0.75).await;
+            ctx.repo
+                .add_event_to_group(group.group_id, event, 1.0, None)
+                .await
+                .unwrap();
+        }
+        ids.push(group.group_id);
+    }
+    // xmin detects a rewrite; xmax also catches a needless locking read.
+    let versions = async || {
+        sqlx::query_as::<_, (String, String)>(
+        "SELECT xmin::text, xmax::text FROM signal_groups WHERE group_id = ANY($1) ORDER BY group_id",
+    ).bind(&ids[..2]).fetch_all(&ctx.pool).await.unwrap()
+    };
+    let before = versions().await;
+    ReconciliationLoop::new(
+        ctx.repo.clone(),
+        ctx.state.announcer.clone(),
+        30,
+        false,
+        ctx.state.fence.clone(),
+    )
+    .with_app_state(ctx.state.clone())
+    .reconcile()
+    .await
+    .unwrap();
+    assert_eq!(versions().await, before);
+    assert_eq!(
+        ctx.repo
+            .get_signal_group(ids[2])
+            .await
+            .unwrap()
+            .unwrap()
+            .derived_confidence,
+        0.75
+    );
+}
+
+#[tokio::test]
+async fn signal_group_decay_only_changes_confidence() {
+    use prefixd::correlation::CorrelationEngine;
+    use prefixd::db::{GroupRefresh, MockRepository, RepositoryTrait};
+
+    let ctx = TestContext::new().await;
+    for repo in [
+        ctx.repo.as_ref(),
+        &MockRepository::new() as &dyn RepositoryTrait,
+    ] {
+        let mut group = CorrelationEngine::create_group("203.0.113.90", "unknown", 300);
+        repo.insert_signal_group(&group, None).await.unwrap();
+        let id = group.group_id;
+        let first = group_member(repo, "one", 0.25).await;
+        repo.add_event_to_group(id, first, 1.0, None).await.unwrap();
+        repo.corroborate_signal_group(&group, 0, &[1; 32], &[], false, None)
+            .await
+            .unwrap();
+        let before = repo.get_signal_group(id).await.unwrap().unwrap();
+        let second = group_member(repo, "two", 0.75).await;
+        repo.add_event_to_group(id, second, 1.0, None)
+            .await
+            .unwrap();
+        group.primary_dimensions.pops.push("stale".into());
+        repo.update_signal_group(&group, GroupRefresh::Decay(3600), None)
+            .await
+            .unwrap();
+        let after = repo.get_signal_group(id).await.unwrap().unwrap();
+        assert!((after.derived_confidence - 0.5).abs() < 0.001);
+        assert_eq!(after.source_count, 1);
+        assert_eq!(after.pass_stamp, before.pass_stamp);
+        assert_eq!(after.primary_dimensions, before.primary_dimensions);
+    }
+}
+
+#[tokio::test]
+async fn signal_group_plain_writer_reads_after_lock() {
+    stale_signal_group_writer(false).await;
+}
+
+#[tokio::test]
+async fn signal_group_pass_writer_reads_after_lock() {
+    stale_signal_group_writer(true).await;
+}
+
 #[tokio::test]
 async fn expired_signal_group_ignores_stale_refresh() {
     use prefixd::correlation::{CorrelationEngine, SignalGroupStatus};
@@ -2850,7 +3093,9 @@ async fn expired_signal_group_ignores_stale_refresh() {
         repo.expire_signal_groups().await.unwrap();
         stale.source_count = 7;
         stale.derived_confidence = 0.75;
-        repo.update_signal_group(&stale, None).await.unwrap();
+        repo.update_signal_group(&stale, prefixd::db::GroupRefresh::Members(0), None)
+            .await
+            .unwrap();
         let stored = repo
             .get_signal_group(stale.group_id)
             .await
@@ -2876,15 +3121,19 @@ async fn expired_signal_group_resolves_without_overwriting_evidence_or_successor
             let mut stale = CorrelationEngine::create_group("203.0.113.10", "udp_flood", 0);
             repo.insert_signal_group(&stale, None).await.unwrap();
             let mut refreshed = stale.clone();
-            refreshed.source_count = 3;
-            refreshed.derived_confidence = 0.75;
+            for source in ["one", "two", "three"] {
+                let event = group_member(repo, source, 0.75).await;
+                repo.add_event_to_group(stale.group_id, event, 1.0, None)
+                    .await
+                    .unwrap();
+            }
             refreshed.corroboration_met = true;
             refreshed.playbook_name = Some("udp".into());
             refreshed
                 .primary_dimensions
                 .customer_ids
                 .push("customer".into());
-            repo.corroborate_signal_group(&refreshed, &[1; 32], &[], false, None)
+            repo.corroborate_signal_group(&refreshed, 0, &[1; 32], &[], false, None)
                 .await
                 .unwrap();
 
@@ -2901,9 +3150,13 @@ async fn expired_signal_group_resolves_without_overwriting_evidence_or_successor
             );
             stale.status = SignalGroupStatus::Resolved;
             stale.playbook_name = Some("stale".into());
-            repo.update_signal_group(&stale, None).await.unwrap();
+            repo.update_signal_group(&stale, prefixd::db::GroupRefresh::Members(0), None)
+                .await
+                .unwrap();
             stale.status = SignalGroupStatus::Open;
-            repo.update_signal_group(&stale, None).await.unwrap();
+            repo.update_signal_group(&stale, prefixd::db::GroupRefresh::Members(0), None)
+                .await
+                .unwrap();
             let stored = read().await.unwrap().unwrap();
             assert_eq!(stored.status, SignalGroupStatus::Resolved);
             assert_eq!(stored.source_count, 3);
@@ -2959,19 +3212,19 @@ async fn signal_group_pass_survives_stale_refresh_pause_and_competing_policies()
             .await
             .unwrap();
         assert!(
-            repo.corroborate_signal_group(&group, &[2; 32], &both, true, None)
+            repo.corroborate_signal_group(&group, 0, &[2; 32], &both, true, None)
                 .await
                 .is_err()
         );
         assert!(
-            repo.corroborate_signal_group(&group, &[2; 32], &[east], true, None)
+            repo.corroborate_signal_group(&group, 0, &[2; 32], &[east], true, None)
                 .await
                 .is_err()
         );
         let empty = read().await;
         assert!(!empty.corroboration_met && empty.pass_stamp.is_none());
 
-        repo.corroborate_signal_group(&group, &[1; 32], &[east], false, None)
+        repo.corroborate_signal_group(&group, 0, &[1; 32], &[east], false, None)
             .await
             .unwrap();
         let first = read().await;
@@ -2979,7 +3232,7 @@ async fn signal_group_pass_survives_stale_refresh_pause_and_competing_policies()
             first.corroboration_met && first.pass_stamp.as_ref().unwrap().starts_with(&[1; 32])
         );
         assert!(
-            repo.corroborate_signal_group(&first, &[2; 32], &both, true, None)
+            repo.corroborate_signal_group(&first, 0, &[2; 32], &both, true, None)
                 .await
                 .is_err()
         );
@@ -2987,23 +3240,27 @@ async fn signal_group_pass_survives_stale_refresh_pause_and_competing_policies()
         repo.set_automation("west", false, "admin", Some("resume"), None)
             .await
             .unwrap();
-        repo.corroborate_signal_group(&first, &[2; 32], &both, true, None)
+        repo.corroborate_signal_group(&first, 0, &[2; 32], &both, true, None)
             .await
             .unwrap();
         let second = read().await;
         assert!(second.pass_stamp.as_ref().unwrap().starts_with(&[2; 32]));
-        repo.update_signal_group(&first, None).await.unwrap();
+        repo.update_signal_group(&first, prefixd::db::GroupRefresh::Members(0), None)
+            .await
+            .unwrap();
         assert_eq!(read().await.pass_stamp, second.pass_stamp);
-        repo.corroborate_signal_group(&second, &[1; 32], &[east], false, None)
+        repo.corroborate_signal_group(&second, 0, &[1; 32], &[east], false, None)
             .await
             .unwrap();
         let current = read().await;
         assert!(current.pass_stamp.as_ref().unwrap().starts_with(&[1; 32]));
         // Another west writer saw the first A, before A → B → A.
-        repo.corroborate_signal_group(&first, &[2; 32], &[west], false, None)
+        repo.corroborate_signal_group(&first, 0, &[2; 32], &[west], false, None)
             .await
             .unwrap();
-        repo.update_signal_group(&group, None).await.unwrap();
+        repo.update_signal_group(&group, prefixd::db::GroupRefresh::Members(0), None)
+            .await
+            .unwrap();
         let stored = read().await;
         assert!(stored.corroboration_met);
         assert_eq!(stored.pass_stamp, current.pass_stamp);
@@ -3047,11 +3304,13 @@ async fn a_group_pass_belongs_to_the_first_playbook_named() {
                 let mut write = group.clone();
                 write.playbook_name = name.map(String::from);
                 if *met {
-                    repo.corroborate_signal_group(&write, &[1; 32], &[], false, None)
+                    repo.corroborate_signal_group(&write, 0, &[1; 32], &[], false, None)
                         .await
                         .unwrap();
                 } else {
-                    repo.update_signal_group(&write, None).await.unwrap();
+                    repo.update_signal_group(&write, prefixd::db::GroupRefresh::Members(0), None)
+                        .await
+                        .unwrap();
                 }
             }
             let stored = repo
@@ -3079,18 +3338,23 @@ async fn test_signal_group_update_and_get() {
 
     // Update the group
     let mut updated = group.clone();
-    updated.derived_confidence = 0.85;
-    updated.source_count = 3;
+    for source in ["one", "two", "three"] {
+        let event = group_member(ctx.repo.as_ref(), source, 0.85).await;
+        ctx.repo
+            .add_event_to_group(group.group_id, event, 1.0, None)
+            .await
+            .unwrap();
+    }
     updated.corroboration_met = true;
     ctx.repo
-        .corroborate_signal_group(&updated, &[1; 32], &[], false, None)
+        .corroborate_signal_group(&updated, 0, &[1; 32], &[], false, None)
         .await
         .unwrap();
 
     let mut resolution = group.clone();
     resolution.status = SignalGroupStatus::Resolved;
     ctx.repo
-        .update_signal_group(&resolution, None)
+        .update_signal_group(&resolution, prefixd::db::GroupRefresh::Members(0), None)
         .await
         .unwrap();
 
@@ -4052,19 +4316,29 @@ async fn test_documented_retention_preserves_live_intent_and_referenced_history(
     transaction.rollback().await.unwrap();
 
     // Old events of an ended pause go with their link rows; those of the pause
-    // still in force stay for its review.
+    // still in force, or of one without a record, stay for its review. One of
+    // them was also held by the pause that ended.
     sqlx::raw_sql(
         "INSERT INTO events (event_id, external_event_id, source, event_timestamp, ingested_at,
                              victim_ip, vector, action, outcome)
          SELECT id::uuid, name, 'retention-test', now() - interval '20 days',
                 now() - interval '20 days', '203.0.113.99', 'udp_flood', 'ban', 'paused'
          FROM (VALUES ('00000000-0000-4000-8000-0000000000e1', 'old-ended-pause'),
-                      ('00000000-0000-4000-8000-0000000000e2', 'old-paused-event')) AS rows(id, name);
+                      ('00000000-0000-4000-8000-0000000000e2', 'old-paused-event'),
+                      ('00000000-0000-4000-8000-0000000000e4', 'old-pause-without-record')) AS rows(id, name);
          INSERT INTO automation_controls (pop, paused, revision, paused_at, paused_by, reason)
          VALUES ('retention-pop', true, 3, now(), 'noc', 'bad detector');
          INSERT INTO automation_paused_events (pop, revision, event_id)
          VALUES ('retention-pop', 1, '00000000-0000-4000-8000-0000000000e1'),
-                ('retention-pop', 3, '00000000-0000-4000-8000-0000000000e2');
+                ('retention-pop', 1, '00000000-0000-4000-8000-0000000000e2'),
+                ('retention-pop', 3, '00000000-0000-4000-8000-0000000000e2'),
+                ('no-record-pop', 1, '00000000-0000-4000-8000-0000000000e4');
+         INSERT INTO events (event_id, external_event_id, source, event_timestamp, ingested_at,
+                             victim_ip, vector, action, outcome, outcome_mitigation_ids)
+         SELECT gen_random_uuid(), 'old-kept-outcome', 'retention-test', now() - interval '20 days',
+                now() - interval '20 days', '203.0.113.99', 'udp_flood', 'ban', 'extended',
+                ARRAY[mitigation_id]
+         FROM mitigations WHERE reason = 'active-completed';
          INSERT INTO events (event_id, external_event_id, source, event_timestamp, ingested_at,
                              victim_ip, vector, action, outcome, sent_bps, sent_pps)
          SELECT gen_random_uuid(), name, 'retention-test', now(), now() - days * interval '1 day',
@@ -4140,7 +4414,9 @@ async fn test_documented_retention_preserves_live_intent_and_referenced_history(
         events,
         [
             "old-group-event",
+            "old-kept-outcome",
             "old-last-event",
+            "old-pause-without-record",
             "old-paused-event",
             "old-triggering-event",
             "recent-ingestion",
@@ -4157,11 +4433,12 @@ async fn test_documented_retention_preserves_live_intent_and_referenced_history(
     .unwrap();
     let events: Vec<_> = events.into_iter().map(Some).collect();
     assert_eq!(ends, events);
-    let paused: Vec<i64> = sqlx::query_scalar("SELECT revision FROM automation_paused_events")
-        .fetch_all(&context.pool)
-        .await
-        .unwrap();
-    assert_eq!(paused, [3]);
+    let paused: Vec<i64> =
+        sqlx::query_scalar("SELECT revision FROM automation_paused_events ORDER BY revision")
+            .fetch_all(&context.pool)
+            .await
+            .unwrap();
+    assert_eq!(paused, [1, 1, 3]);
     let audit_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
         .fetch_one(&context.pool)
         .await
@@ -8022,15 +8299,10 @@ async fn test_blackhole_admission_dry_run_sends_nothing_and_enforced_adds_the_fr
 
 #[tokio::test]
 async fn test_blackhole_startup_refuses_an_empty_safelist_in_the_binary() {
-    use std::time::Duration;
     let context = TestContext::new().await;
     let directory = tempfile::tempdir().unwrap();
-    let listen = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap()
-    };
     let mut settings = common::test_settings();
-    settings.http.listen = listen.to_string();
+    common::controller::ephemeral(&mut settings);
     settings.blackhole.enabled = true;
     settings.blackhole.next_hop_ipv4 = Some("192.0.2.66".parse().unwrap());
     for (name, value) in [
@@ -8068,28 +8340,28 @@ async fn test_blackhole_startup_refuses_an_empty_safelist_in_the_binary() {
         .unwrap()
         .unwrap();
     assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let text = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("blackhole.enabled requires a nonempty safelist"),
-        "{stderr}"
+        text.contains("blackhole.enabled requires a nonempty safelist"),
+        "{text}"
     );
-    assert!(std::net::TcpStream::connect(listen).is_err());
+    assert!(!text.contains("HTTP server starting"), "{text}");
 
     // Negative control: a configured safelist lets the same controller serve.
     settings.safelist.prefixes = vec!["10.0.0.0/8".into()];
-    let mut child = command(&settings)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+    let mut controller = common::controller::Controller::spawn(&mut command(&settings));
+    let deadline = tokio::time::Instant::now() + EVENT_WAIT;
+    let address = controller.address(deadline).await;
+    controller
+        .until(
+            deadline,
+            "connection",
+            tokio::net::TcpStream::connect(address),
+        )
+        .await
         .unwrap();
-    tokio::time::timeout(EVENT_WAIT, async {
-        while tokio::net::TcpStream::connect(listen).await.is_err() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("controller with a safelist starts serving");
-    child.kill().await.unwrap();
+    controller.stop().await;
 }
 
 #[tokio::test]

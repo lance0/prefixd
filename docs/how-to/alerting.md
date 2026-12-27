@@ -668,6 +668,7 @@ receives none, even with no filter at all.
 | `withdrawal_pending` | pending withdrawals |
 | `speaker_observation` | speaker session state unreadable |
 | `reconciliation_failing` | reconciliation passes failing |
+| `router_session_down` | router session down |
 | `detector_silent` | detector heartbeat missing |
 | `detector_traffic_stale` | detector traffic counters not advancing |
 
@@ -677,7 +678,8 @@ withdrawals, speaker session state unreadable` (naming the causes that ended so
 one class recovering does not read like an all-clear while the other class is
 open). A POP can hold
 two open operational incidents at once: one `controller` incident
-(`withdrawal_pending`, `speaker_observation`, `reconciliation_failing`) and one
+(`withdrawal_pending`, `speaker_observation`, `reconciliation_failing`,
+`router_session_down`) and one
 `detector` incident (`detector_silent`, `detector_traffic_stale`). Every alert
 for one incident carries the same `incident_id` and `incident_kind`. PagerDuty
 uses `incident_id` as the deduplication key and Opsgenie as the alert alias, so
@@ -772,9 +774,59 @@ detector is not known, or both if a check was removed since.
 
 Detector incidents use the `detector` class (`incident_kind: "detector"`) and
 keep their own `incident_id` separate from `controller` faults
-(`withdrawal_pending`, `speaker_observation`, `reconciliation_failing`). While
+(`withdrawal_pending`, `speaker_observation`, `reconciliation_failing`,
+`router_session_down`). While
 a silent detector holds its page open, a controller failure opens a second
 PagerDuty or Opsgenie page, and resolving one class closes only its own page.
+
+### When a router session goes down
+
+A router peer that prefixd has seen enabled and Established is remembered per
+POP and registered speaker target in PostgreSQL across controller restarts and
+takeovers. If that peer later leaves Established (including rustbgpd max-prefix
+or crash latches and GoBGP `pfx_ct`) across successive fresh reconciliation
+reads spanning at least a minute (60 seconds or two reconciliation intervals,
+whichever is longer), prefixd adds `router_session_down` to the POP's
+`controller` incident even when no mitigation rule is active. A peer that
+never connected stays visible in health detail and `prefixdctl doctor`, but
+does not open an incident.
+
+One cause covers all confirmed-down peers at the POP and lists the count with
+up to 32 sorted peer addresses (and descriptions when reported). A state is
+shown only when a latch or prefix-count limit keeps the session down
+(`max_prefix_latched`, `session_crash_latched`, or `pfx_ct`); live BGP states
+such as `active`, `connect`, `idle` and `opensent` stay in `router_sessions`:
+
+```text
+Operations degraded at east: router session down. Router sessions at east: 2 down (192.0.2.1 (edge-1), 192.0.2.2: max_prefix_latched)
+```
+
+Additional routers going down, recovering, or entering a latch while
+`router_session_down` is already open update the incident's `detail` text
+without sending another page; ordinary BGP state changes do not update the
+incident.
+A failed, partial, stale or unsupported peer read, or an unrecognized admin
+state, neither opens nor clears an outage and leaves any open incident intact.
+Pausing automation does not mute router session alerts, and the alert makes no
+claim about installed rules or router enforcement.
+
+Each confirmed outage clears after the same hold of fresh Established reads. A
+neighbor that is administratively disabled or absent from complete successful
+inventories for that hold retires instead and forgets its armed state, so a
+re-added neighbor must establish again before alerting. Removing the last
+confirmed peer clears `router_session_down`, sending `operations.degraded` if
+another controller cause remains open or `operations.recovered` when the
+incident resolves:
+
+```text
+Operations recovered at east: router session down. Router sessions at east: 2 established again; 1 disabled, 1 removed.
+```
+
+Disabled and removed peers are never reported as established again or healthy.
+If the controller moves to a different speaker target while
+`router_session_down` is open, the cause clears after the hold without
+reporting earlier sessions as established again (`no down sessions tracked on
+this speaker target; recovery is not confirmed`).
 
 ## Send a test alert
 

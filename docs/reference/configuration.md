@@ -34,6 +34,9 @@ while unexpired dry-run mitigations exist for the POP until
 
 ### HTTP Server
 
+With `http.listen: "127.0.0.1:0"`, the operating system assigns a port.
+The HTTP or HTTPS startup log reports the bound address in `listen`.
+
 ```yaml
 http:
   # API listen address
@@ -1437,7 +1440,7 @@ Adapters not listed fall back to `default_weight`.
 
 ```yaml
 shutdown:
-  # Seconds to wait after signalling reconciliation to stop
+  # Seconds to wait after signaling reconciliation to stop
   drain_timeout_seconds: 30
 ```
 
@@ -2285,9 +2288,11 @@ refuses the save and the dashboard shows its message. The sample preview lists
 observing playbooks separately and marks a trial `too_large` only when its
 rules exceed the 256-rule preview limit; other refusals show their reason.
 **Add rule** skips observing playbooks and says when only an observing
-playbook matches; it does not prefill from one. When a match changes and no
-enforced playbook supplies an action, the action must be chosen. A refresh
-leaves the fields in place and blocks checks and creation until the vector is
+playbook matches; it does not prefill from one. It never takes the TTL of a
+playbook, which is meant for a rule that a detector keeps extending: the form
+starts at 30 minutes, or at the site's limit if that is lower. When a match
+changes and no enforced playbook supplies an action, the action must be chosen.
+A refresh leaves the fields in place and blocks checks and creation until the vector is
 chosen again if prefilled values came from a playbook that no longer matches;
 changing the destination or ports clears unedited prefilled fields. A confirmed
 save failure stays visible in the workspace, and another attempt checks the
@@ -3213,16 +3218,16 @@ check the image against the deployment's config volume. The parentheses keep
 
 ```bash
 (
-  export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.31.1
+  export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.32.0
   docker compose --profile rustbgpd run --rm --no-deps prefixd-rustbgpd --check
 )
 ```
 
 The check changes nothing. To upgrade, continue with the steps for your target
-release in the [upgrade guide](../how-to/upgrading.md#v0310--0311).
+release in the [upgrade guide](../how-to/upgrading.md#v0311--0320).
 Do not start the new image early. Startup applies database migrations. From
-0.31.0 to 0.31.1 there are none. From 0.30.0, stop every controller that shares
-the database and take a final backup first: migrations 029 to 039 are one-way.
+0.31.1, stop every controller that shares the database and take a final backup
+first: migrations 040 to 046 are one-way.
 
 For a configuration change on the **running release only**, keep
 `PREFIXD_IMAGE` set to that release. Use the same Compose files and image

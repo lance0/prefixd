@@ -1,5 +1,6 @@
 use super::{
-    CliError, Client, ExitCategory, HttpFailure, OutputFormat, format_http_error, human_text,
+    CliError, Client, ExitCategory, HttpFailure, OutputFormat, ROUTER_GUIDE, format_http_error,
+    human_text,
 };
 use prefixd::doctor::{
     DoctorCheck, DoctorReport,
@@ -251,6 +252,17 @@ fn table_text(report: &DoctorReport) -> String {
         }
         out.push('\n');
     }
+    if report
+        .checks
+        .iter()
+        .any(|row| row.check == "roster" && row.state == Fail && row.reason == "empty")
+    {
+        writeln!(
+            out,
+            "No router is configured: the speaker has no BGP neighbor. Add one to the speaker configuration; see {ROUTER_GUIDE}"
+        )
+        .unwrap();
+    }
     out
 }
 
@@ -377,5 +389,34 @@ mod tests {
             table_text(&legacy).contains("Controller uptime: unavailable"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn table_points_an_empty_roster_at_the_router_guide() {
+        let mut check =
+            DoctorCheck::new("roster", Fail, "empty", Some(jiff::Timestamp::UNIX_EPOCH));
+        check.count = Some(0);
+        let report = DoctorReport {
+            schema_version: 1,
+            pop: "pop-a".into(),
+            backend: "rustbgpd".into(),
+            mode: "enforced".into(),
+            checked_at: jiff::Timestamp::UNIX_EPOCH,
+            leased_flowspec: true,
+            result: Fail,
+            checks: vec![check],
+            detector_watches: Some(vec![]),
+            uptime_seconds: Some(1),
+        };
+        let text = table_text(&report);
+        assert!(text.contains("fail roster count=0 empty"), "{text}");
+        assert!(
+            text.contains(
+                "No router is configured: the speaker has no BGP neighbor. Add one to the speaker configuration; see https://github.com/lance0/prefixd/blob/main/docs/tutorials/quickstart.md#peer-with-a-router"
+            ),
+            "{text}"
+        );
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains("router-configuration"), "{json}");
     }
 }

@@ -20,6 +20,7 @@ covers the daemon.
 |------------|-----------|
 | Run prefixd and rustbgpd on my machine | [Quickstart](tutorials/quickstart.md) |
 | Mitigate a target by hand and withdraw it | [Manual mitigation and withdrawal](cookbook/manual-mitigation.md) |
+| Undo a rule, pause automation, recover or remove prefixd | [The way back](how-to/way-back.md) |
 | Follow one attack from detector report to review | [Attack walkthrough](cookbook/attack-to-review.md) |
 | Manually divert a host through a configured scrubber | [Scrubber diversion](how-to/scrubber-diversion.md) |
 | Configure scoped IPv4/IPv6 mitigation, automatic defaults and source-only authorization | [VPN FlowSpec](how-to/vpn-flowspec.md) |
@@ -79,6 +80,7 @@ Follow a procedure for a specific task.
 | [Failover, backup and restore](how-to/failover-and-backup.md) | Run a standby, test database recovery and compare restored intent with the speaker. |
 | [Upgrading and rollback](how-to/upgrading.md) | Back up state and apply version-specific upgrade procedures. |
 | [Troubleshooting](how-to/troubleshooting.md) | Diagnose API, mitigation and BGP problems. |
+| [The way back](how-to/way-back.md) | Undo one rule, pause automation, withdraw everything, recover when prefixd is down and remove prefixd. |
 | [Grafana and monitoring](how-to/grafana.md) | Set up dashboards and investigate operational metrics. |
 | [Alerting](how-to/alerting.md) | Send mitigation alerts to chat, paging or a webhook, and test delivery. |
 | [Outgoing attacks](how-to/outgoing-attacks.md) | See which of your own addresses sent attacks, what the list leaves out, and what to pass on to the customer. |
@@ -133,6 +135,7 @@ Inspect the receipts behind a claim, with their dates and limits.
 | [FRR test sheet run](reference/qualification/router-test-frr-2026-12-22.md) | Receipt and withdrawal with `pbrd` off and no `ipset` or `iptables`. Route selection alone did not drop packets. `pbrd` enabled was not tested in that run. |
 | [FRR redirect actions](reference/qualification/redirect-frr-2026-12-23.md) | Dated FRR 10.7.1 run: received redirect communities, zebra PBR and kernel state, documented PBR settings, and no installed filter or redirected packets. |
 | [Junos installation evidence](reference/qualification/junos-router-evidence-2026-12-22.md) | Read-only access, route and filter checks, and packet observations during programming. |
+| [Junos named reads](reference/qualification/junos-named-reads-2026-12-26.md) | Dated lab run of NETCONF reads that name one neighbor, instance, table and filter: reply content, cost at 500 rules per family, session life and router log lines, with a second build whose filter stays empty; prefixd was not run. |
 | [Junos SNMP rule count](reference/qualification/junos-snmp-rule-count-2026-12-25.md) | Dated virtual-router Junos 25.4R1.12 measurement showing why `jnxFWCounterTable` SNMP counts mislead during churn, bursts and `mib2d` general errors, and why no SNMP alert is shipped. |
 | [Junos end to end](reference/qualification/junos-end-to-end-2026-12-20.md) | Dated path from event to dropped packets on a virtual Junos router with rustbgpd, part of it with GoBGP, and what prefixd cannot see. |
 | [Junos import recipe](reference/qualification/junos-import-recipe-2026-12-20.md) | Dated router-side test of the guarded Junos configuration, with rustbgpd driven directly. |

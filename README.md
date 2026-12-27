@@ -36,14 +36,13 @@ to announce a FlowSpec rule with a mandatory TTL. No detector speaks BGP.
 **Status:** pre-1.0. The `/v1/` API is stable within 0.x: a breaking change is
 called out in its release's upgrade notes
 ([API versioning](docs/reference/api-versioning.md)). The latest release,
-[v0.31.1](https://github.com/lance0/prefixd/releases/tag/v0.31.1), fixes
-detector rules that missed their attack, open attacks missing from the dashboard
-and lost alerts. From 0.31.0 it has no database migration, but some settings and
-detector reports need a check first: follow the
-[0.31.0 → 0.31.1 upgrade guide](docs/how-to/upgrading.md#v0310--0311). From
-0.30.0 the upgrade is one-way and needs a short stop of every controller that
-shares a database: follow the
-[0.30.0 → 0.31.1 upgrade guide](docs/how-to/upgrading.md#v0300--0311).
+[v0.32.0](https://github.com/lance0/prefixd/releases/tag/v0.32.0), adds
+blackholes at transit providers, a record of attacks sent by customers, Grafana
+Alerting webhooks and pause buttons in the dashboard. It needs PostgreSQL 16 or
+later. The upgrade from 0.31.1 is one-way and needs a short stop of every
+controller that shares a database: follow the
+[0.31.1 → 0.32.0 upgrade guide](docs/how-to/upgrading.md#v0311--0320). From an
+older release, upgrade to 0.31.1 first.
 rustbgpd v0.88.0 is the minimum; Compose pins v0.90.3.
 
 ## Choose your path
@@ -73,7 +72,7 @@ separates Established-peer dispositions from configured peers without a session.
 Missing session state is reported as unobserved.
 
 [Manual mitigation](docs/cookbook/manual-mitigation.md) · [Dry-run rollout](docs/cookbook/dry-run-rollout.md) ·
-[Troubleshooting](docs/how-to/troubleshooting.md)
+[The way back](docs/how-to/way-back.md) · [Troubleshooting](docs/how-to/troubleshooting.md)
 
 ### Automation and integration
 
@@ -122,8 +121,11 @@ docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin prefixd-rustbgpd prefixd
 
 Open `http://localhost` and sign in. nginx serves the dashboard and API on port
 80, and rustbgpd publishes BGP on 179. Prometheus (9091) and Grafana (3001) bind
-host loopback only. The sample peer uses a documentation address, so it stays
-Idle until you configure your edge router in `configs/rustbgpd.toml`.
+host loopback only. The shipped speaker config has no active neighbor: its
+example neighbor is commented out, so the speaker starts without a router.
+Uncomment the example in `configs/rustbgpd.toml`, replace its documentation
+address and AS with your edge router, and recreate the speaker to connect one.
+See [configure the edge](docs/tutorials/quickstart.md#configure-the-edge).
 
 The dashboard shows **Live** through nginx and **Polling** when the realtime
 feed is unavailable, including direct Next.js servers. It shows **Stale** or

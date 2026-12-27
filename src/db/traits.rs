@@ -946,6 +946,26 @@ pub trait RepositoryTrait: Send + Sync {
     /// Open operations incidents for this POP (at most one per class), ordered
     /// `controller` then `detector`.
     async fn open_operations_incidents(&self, pop: &str) -> Result<Vec<OperationsIncident>>;
+    /// Open operations incidents and, when bound, the armed and confirmed-down
+    /// router peers for one POP and speaker target, read from one snapshot.
+    async fn operations_state(
+        &self,
+        pop: &str,
+        target_id: Option<Uuid>,
+    ) -> Result<(
+        Vec<OperationsIncident>,
+        Option<Vec<crate::domain::RouterSessionPeer>>,
+    )>;
+    /// Commit controller router-peer state changes and/or a controller incident
+    /// transition in one fenced transaction. On a stale or missing episode,
+    /// neither peers nor the incident are modified.
+    async fn commit_controller_operations(
+        &self,
+        pop: &str,
+        commit: &crate::domain::ControllerOperationsCommit<'_>,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+        stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<crate::domain::ControllerOperationsCommitResult>;
     /// Delete at most `limit` of this POP's resolved incidents older than `cutoff`.
     async fn delete_resolved_operations_incidents(
         &self,
@@ -1190,10 +1210,11 @@ pub trait RepositoryTrait: Send + Sync {
         group: &SignalGroup,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<SignalGroup>;
-    /// Refresh open groups without writing a pass. Resolution changes only status and wins over expiry.
+    /// Recompute from locked membership. Resolution changes only status and wins over expiry.
     async fn update_signal_group(
         &self,
         group: &SignalGroup,
+        refresh: crate::db::GroupRefresh,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()>;
     /// Publish a fresh pass only if the name and the stamp read still match. Holds every
@@ -1204,6 +1225,7 @@ pub trait RepositoryTrait: Send + Sync {
     async fn corroborate_signal_group(
         &self,
         group: &SignalGroup,
+        half_life: u32,
         fingerprint: &[u8; 32],
         gates: &[AutomationGate<'_>],
         whole_group: bool,

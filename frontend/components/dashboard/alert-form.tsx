@@ -207,7 +207,7 @@ export function DestinationForm({ dest, index, itemId, saving, isOutdated, commo
           <Checkbox id={`${id}-operations`} className="mt-0.5" checked={dest.operations === true} aria-describedby={`${id}-operations-help`} onCheckedChange={(checked) => setOperations(checked === true)} />
           <div className="min-w-0">
             <Label htmlFor={`${id}-operations`}>Problems in prefixd itself</Label>
-            <p id={`${id}-operations-help`} className="text-xs text-pretty text-muted-foreground">Rules that could not be removed, a speaker that does not answer, checks of the rules that fail, and when that is over. The choice above does not matter for them. <span className="font-mono">operations.degraded</span>, <span className="font-mono">operations.recovered</span></p>
+            <p id={`${id}-operations-help`} className="text-xs text-pretty text-muted-foreground">Rules that could not be removed, a speaker that does not answer, a router session that stays down, checks of the rules that fail, and when that is over. The choice above does not matter for them. <span className="font-mono">operations.degraded</span>, <span className="font-mono">operations.recovered</span></p>
           </div>
         </div>
         {errors}
