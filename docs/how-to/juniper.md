@@ -493,12 +493,18 @@ Allow it on the router, with the printed line between the quotes:
 set system login user observer authentication ssh-ed25519 "ssh-ed25519 AAAA... prefixd"
 ```
 
-Read the host key of the router and print its fingerprints. **Compare them with the
-router itself**, for example on its console, before going on:
+Read the host key of the router and print its fingerprints:
 
 ```bash
 ssh-keyscan -p 830 192.0.2.1 > .prefixd/routers/known_hosts
 ssh-keygen -lf .prefixd/routers/known_hosts
+```
+
+**Compare them with the router itself** in a session that you already trust, such as
+its console. For example, as a user with shell access:
+
+```junos
+start shell command "ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub"
 ```
 
 Create one settings file per router. The file name names the router on the page:
@@ -544,6 +550,7 @@ says:
 | Not seen in the latest read | One complete read did not have it. Look again after the next read, then check the [router limit](#check-the-router-limit) |
 | Unknown | The reason is behind it. It never means that the rule is missing |
 | Not checked | No report for this router, or a kind of rule that is not compared yet |
+| Read earlier; unknown now | The exports were read before a BGP session changed or the speaker or the page stopped answering. Wait for the next read |
 
 Compared are rules for one address with no protocol, with UDP or TCP and at most one
 port, which drop or limit to 1, 5 or 10 Mbit/s, and ICMP drops. That leaves out rules

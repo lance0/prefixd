@@ -15,11 +15,16 @@ reader affects bans. **No packets were sent, so nothing here shows dropped traff
 | --- | --- |
 | Run | 2026-12-27, 00:25Z to 01:20Z on vJunos and 01:27Z to 01:37Z on cJunosEvolved, on a shared and busy host |
 | Build | Controller, reader and dashboard images built from the branch before release |
+| Repeated | 02:07Z to 02:42Z on vJunos after a review had changed how exports are dated and when the page calls a report earlier: every row for vJunos and for the files, except the ban times, "still adding it" and the rows before the first export and right after the rule |
 | Router | vJunos-router 25.4R1.12, then cJunosEvolved 25.2R1.8-EVO; AS 64500, `198.51.100.9` |
 | Speaker | rustbgpd 0.90.3, AS 64501, `198.51.100.10`, one eBGP session over IPv4 with IPv4 and IPv6 FlowSpec |
 | Router policy and login | The [guarded recipe](../vendors.md#juniper-junos--guarded-recipe) and the key-only account from the [setup guide](../../how-to/juniper.md), over port 830 |
 | Reader | `prefixd-router-check --watch` over ssh, 30 s between reads unless noted |
 | Differences from the shipped files | Container names, one loopback port, the lab network for the reader, higher rule quotas, 1,800 s rules |
+
+The setup guide was followed from an empty clone, with the lab's management address
+and one Compose file more for the differences above. Its two `sudo` lines were run in
+a container instead. The reader connected at the first try.
 
 ## What the page said
 
@@ -34,13 +39,14 @@ Each text was read from the page in a browser.
 | Before the first export | Not checked. No current export to a router is known. |
 | New rule, reader waiting 120 s | Unknown for edge-1. Waiting for a read that began after the rule and the session. |
 | One read right after the rule | Unknown for edge-1. The route is active, but the filter has no entry for it. The next read matched |
-| Rule over the router's prefix limit | Not seen in the latest read of edge-1. First shown after 37 s, in a second run after 75 s |
+| Rule over the router's prefix limit | Not seen in the latest read of edge-1. First shown after 37, 57 and 75 s in three runs |
 | Foreign rule for the same address with a rate the reader does not compare | Unknown for edge-1. Another entry for this address could not be read. A rule for another address stayed "matching"; 28 s after the foreign rule was removed this one matched again |
 | Withdrawal while the speaker was down | Not checked. This rule is being removed. |
 | After the withdrawal | Not checked. This rule is not active. |
 | Reader killed | Unknown for edge-1. The latest report is too old. Check the reader. Shown 89 s after the kill; until then the last answer stayed, with its time |
 | Reader stopped normally, or never started | Not checked. There is no router report for this rule. |
-| Router reboot | Unknown for edge-1. The reader cannot connect to the router. 137 s after the reboot command the rule matched again |
+| Speaker stopped | Read earlier; unknown now. After the next export read: Not checked. No current export to a router is known. The rule matched again 15 s after the speaker was back |
+| Router reboot | After 26 s: Read earlier; unknown now. After 53 s: Not checked. No current export to a router is known. For some seconds: Unknown for edge-1. The reader cannot connect to the router. 148 s after the reboot command the rule matched again |
 
 **"edge-1 is still adding it" was never caught live.** In bursts of up to 400 rules,
 one read held 47 such rows, but none was a rule of prefixd. For the page, a report
@@ -57,7 +63,7 @@ The router prints `203.0.113/24` for `203.0.113.0/24`. The reader reported it as
 | Refused rule | edge-1 refused it: import policy. Junos 25.2R1.8-EVO was not tested with prefixd. |
 | Two ports | Not checked on edge-1. This kind of rule is not compared yet. |
 | Rule over the router's prefix limit | Not seen in the latest read of edge-1. Junos 25.2R1.8-EVO was not tested with prefixd. First shown after 118 s |
-| Router reboot | First "The router has no session with the speaker.", then the text for accepted rules again after 245 s |
+| Router reboot | First "The router has no session with the speaker.", then the text for accepted rules again after 245 s. This page was from before the change above |
 
 This is the [known empty filter](junos-named-reads-2026-12-26.md#second-build) of this
 build. It never gave a "matching" answer.
