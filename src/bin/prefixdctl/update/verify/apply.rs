@@ -2,7 +2,9 @@
 use super::{
     OutputFormat,
     bridge::{self, HelperRequest, Hold, HoldEvent, LeaseSpec},
-    compose, configuration, database, host,
+    compose, configuration, database,
+    helper::MEASURED_BUDGET_MS,
+    host,
     journal::{self, Pins},
     plan::{self, Plan},
     rollback::{self, Status},
@@ -327,10 +329,14 @@ async fn start(
     let target = plan::target_version();
     let (plan, admission) = plan::assess(target.into(), Some(client)).await;
     let Some(admission) = admission else {
-        let needs_patch = plan.from.as_deref() == Some("0.31.0");
+        let intermediate = match plan.from.as_deref() {
+            Some("0.31.0") => Some("v0310--0311"),
+            Some("0.31.1") if target != "0.32.0" => Some("v0311--0320"),
+            _ => None,
+        };
         let code = plan.print(OutputFormat::Table, false);
-        if needs_patch {
-            say!("Upgrade to 0.31.1 first.");
+        if let Some(section) = intermediate {
+            say!("Upgrade to 0.32.0 first. Follow the upgrade guide: {GUIDE}#{section}");
         }
         say!("{PRE_STOP} {GUIDE}#upgrade-the-bundled-compose-installation");
         return Ok(code);
@@ -378,8 +384,8 @@ async fn start(
         if plan.leased.ok_or(UNKNOWN)? > 0 {
             let seconds = u32::try_from(plan.lease_seconds.ok_or(UNKNOWN)?).map_err(|_| UNKNOWN)?;
             let measured = request.copy_ms.max(5000) * 2 + request.migration_ms.max(5000) * 3;
-            if measured > 80_000 {
-                say!("Copy and migration need {measured} ms of the 80000 ms available.");
+            if measured > MEASURED_BUDGET_MS {
+                say!("Copy and migration need {measured} ms of the {MEASURED_BUDGET_MS} ms available.");
                 return Err("The database is too slow for a leased upgrade.");
             }
             request.lease = Some(LeaseSpec {
@@ -568,8 +574,9 @@ impl Attempt {
             say!("Planned latest lease end: {end}.");
         }
         let mut handoff = Handoff::BeforeCopy;
+        let stop = self.runtime.stop_controller().await;
         let result = async {
-            self.runtime.stop_controller().await?;
+            stop?;
             barrier("stopped")?;
             self.copy_and_pin(pg, helper, major, &mut hold, &mut handoff)
                 .await
@@ -583,6 +590,9 @@ impl Attempt {
                 return Err(reason);
             }
             say!("Upgrade stopped before handoff: {reason}");
+            if stop.is_err() {
+                self.runtime.wait_for_stop(old_id).await?;
+            }
             return self
                 .restart_original(pg, helper, old_id, handoff == Handoff::Copied)
                 .await;

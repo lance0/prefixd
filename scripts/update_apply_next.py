@@ -6,9 +6,9 @@ Build (run by the verifier under hostlock, once):
       --controller-base <0.32 lab controller tag> \\
       --dashboard-base <0.32 lab dashboard tag>
 
-The target tree differs from this checkout only in the version (0.33.0), one
-synthetic migration 047 and the lab release policy entry. Debug binaries are
-copied over the existing lab images; the dashboard image only gets a new label.
+The target tree differs from this checkout only in the version (0.33.0) and
+the template image pins. Debug binaries are copied over the existing lab
+images; the dashboard image only gets a new label.
 """
 
 import argparse
@@ -22,77 +22,11 @@ import sys
 from pathlib import Path
 
 TARGET = "0.33.0"
-SOURCE = "0.32.0"
-SOURCE_SCHEMA = 46
-TARGET_SCHEMA = 47
-COPY = "prefixd_before_0_33_0"
-MIGRATION_VERSION = 47
-MIGRATION_NAME = "lab_upgrade"
-MIGRATION_SQL = """-- Lab-only migration 047: proves a new version committed its schema.
-CREATE TABLE IF NOT EXISTS lab_upgrade_marker (
-    id integer PRIMARY KEY,
-    note text NOT NULL DEFAULT 'lab'
-);
-INSERT INTO lab_upgrade_marker (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
-"""
 
 
 # ---------------------------------------------------------------------------
 # Build helper
 # ---------------------------------------------------------------------------
-
-
-def _patch_release_policy(path):
-    data = json.loads(path.read_text())
-    data["releases"][TARGET] = {
-        "upgrades": [
-            {
-                "from": SOURCE,
-                "guide": "docs/how-to/upgrading.md#v0320--0330",
-                "migration": {"kind": "one_way", "schema_before": SOURCE_SCHEMA},
-                "compose": "images_only",
-                "points": [
-                    {
-                        "when": "check",
-                        "text": "Lab check before the test upgrade.",
-                        "guide": "docs/how-to/upgrading.md#check",
-                    },
-                    {
-                        "when": "before",
-                        "text": "Lab manual point before the test upgrade.",
-                        "guide": "docs/how-to/upgrading.md#before",
-                    },
-                    {
-                        "when": "after",
-                        "text": "Lab manual point after the test upgrade.",
-                        "guide": "docs/how-to/upgrading.md#after",
-                    },
-                ],
-                "not_shown": {"lab": "Synthetic lab migration 047."},
-            }
-        ]
-    }
-    path.write_text(json.dumps(data, indent=2) + "\n")
-
-
-def _patch_migrations(root):
-    migration = root / "migrations" / f"{MIGRATION_VERSION:03d}_{MIGRATION_NAME}.sql"
-    migration.write_text(MIGRATION_SQL)
-    migrate = root / "src/db/migrate.rs"
-    text = migrate.read_text()
-    if f'{MIGRATION_VERSION}, "{MIGRATION_NAME}"' not in text:
-        anchor = "];\n\n/// The highest version"
-        entry = (
-            "    (\n"
-            f"        {MIGRATION_VERSION},\n"
-            f'        "{MIGRATION_NAME}",\n'
-            f'        include_str!("../../migrations/{migration.name}"),\n'
-            "    ),\n"
-        )
-        require_once = text.count("];\n\n/// The highest version")
-        if require_once != 1:
-            raise SystemExit("cannot find the end of MIGRATIONS in migrate.rs")
-        migrate.write_text(text.replace(anchor, entry + anchor, 1))
 
 
 def _run(args, cwd=None, env=None):
@@ -131,9 +65,9 @@ def build(args):
     )
     lock.write_text(lock_text)
     compose = isolated / "docker-compose.yml"
-    compose.write_text(compose.read_text().replace(":0.32.0}", ":0.33.0}"))
-    _patch_release_policy(isolated / "release/upgrades.json")
-    _patch_migrations(isolated)
+    compose_text = compose.read_text()
+    if ":0.32.0}" in compose_text:
+        compose.write_text(compose_text.replace(":0.32.0}", f":{TARGET}}}"))
 
     env = os.environ.copy()
     target_root = Path(env.setdefault("CARGO_TARGET_DIR", str(out / "cargo-target")))
@@ -167,12 +101,8 @@ def build(args):
     controller_ctx.mkdir()
     shutil.copy2(target_dir / "prefixd", controller_ctx / "prefixd")
     shutil.copy2(target_dir / "prefixdctl", controller_ctx / "prefixdctl")
-    (controller_ctx / f"{MIGRATION_VERSION:03d}_{MIGRATION_NAME}.sql").write_text(MIGRATION_SQL)
     (controller_ctx / "Dockerfile").write_text(
-        f"FROM {args.controller_base}\n"
-        "COPY prefixd prefixdctl /usr/local/bin/\n"
-        f"COPY {MIGRATION_VERSION:03d}_{MIGRATION_NAME}.sql "
-        f"/app/migrations/{MIGRATION_VERSION:03d}_{MIGRATION_NAME}.sql\n"
+        f"FROM {args.controller_base}\nCOPY prefixd prefixdctl /usr/local/bin/\n"
     )
     _run(
         ["docker", "build", "-t", args.controller_image, controller_ctx],
@@ -184,7 +114,7 @@ def build(args):
     (dashboard_ctx / "Dockerfile").write_text(
         f"FROM {args.dashboard_base}\n"
         f'LABEL org.opencontainers.image.version="{TARGET}"\n'
-        'LABEL prefixd.lab.target="0.33.0"\n'
+        f'LABEL prefixd.lab.target="{TARGET}"\n'
     )
     _run(
         ["docker", "build", "-t", args.dashboard_image, dashboard_ctx],
@@ -207,7 +137,7 @@ def build(args):
 
 def _next_stack(h, ctx, major, case, **kwargs):
     kwargs.setdefault("nginx", True)
-    return h.Stack(ctx, major, case, next_lab=True, **kwargs)
+    return h.Stack(ctx, major, case, **kwargs)
 
 
 def _ready_rows(stack, db="prefixd"):
@@ -218,37 +148,6 @@ def _ready_rows(stack, db="prefixd"):
         db=db,
     )
     return json.loads(text or "[]")
-
-
-def _inject_migration_failure(stack):
-    stack.sql(
-        "CREATE OR REPLACE FUNCTION prefixd_lab_migration_fail() RETURNS trigger "
-        "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'lab migration 047 failure'; END $$; "
-        "DROP TRIGGER IF EXISTS prefixd_lab_migration_fail ON schema_migrations; "
-        "CREATE TRIGGER prefixd_lab_migration_fail BEFORE INSERT ON schema_migrations "
-        "FOR EACH ROW WHEN (NEW.version = 47) "
-        "EXECUTE FUNCTION prefixd_lab_migration_fail();"
-    )
-
-
-def _inject_ready_failure(stack):
-    stack.sql(
-        "CREATE OR REPLACE FUNCTION prefixd_lab_ready_fail() RETURNS trigger "
-        "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'lab ready failure'; END $$; "
-        "DROP TRIGGER IF EXISTS prefixd_lab_ready_fail ON controller_ready; "
-        "CREATE TRIGGER prefixd_lab_ready_fail BEFORE INSERT OR UPDATE ON controller_ready "
-        "FOR EACH ROW WHEN (NEW.version = '0.33.0') "
-        "EXECUTE FUNCTION prefixd_lab_ready_fail();"
-    )
-
-
-def _clear_triggers(stack):
-    stack.sql(
-        "DROP TRIGGER IF EXISTS prefixd_lab_migration_fail ON schema_migrations; "
-        "DROP FUNCTION IF EXISTS prefixd_lab_migration_fail(); "
-        "DROP TRIGGER IF EXISTS prefixd_lab_ready_fail ON controller_ready; "
-        "DROP FUNCTION IF EXISTS prefixd_lab_ready_fail();"
-    )
 
 
 def _active_counts(stack):
@@ -267,9 +166,12 @@ def _finish_success(h, stack, before, seed, run, timeout=420):
     code = run.wait(timeout=timeout)
     out = run.stdout + run.stderr
     h.require(code == 0, f"next success exited {code}\n{out}")
-    h.require(f"prefixd {TARGET} is running" in run.stdout, f"missing success line\n{out}")
+    h.require(f"prefixd {stack.target} is running" in run.stdout, f"missing success line\n{out}")
     h.wait_new_running(stack, timeout=30)
-    h.require(stack.schema() == TARGET_SCHEMA, f"schema {stack.schema()} != {TARGET_SCHEMA}")
+    h.require(
+        stack.schema() == stack.target_schema,
+        f"schema {stack.schema()} != {stack.target_schema}",
+    )
     h.require(h.pins_kind(stack, before) == "new", "new pins missing")
     h.require(not stack.state_path().exists(), "next upgrade left the journal")
     h.assert_no_secrets(stack, out, "next success")
@@ -282,15 +184,15 @@ def _next_success(h, ctx, major):
         before = h.base_before(stack, seed)
         rows = _ready_rows(stack)
         h.require(
-            rows and any(row["version"] == SOURCE for row in rows),
-            f"old 0.32.0 did not record a ready row: {rows}",
+            rows and any(row["version"] == stack.source for row in rows),
+            f"old {stack.source} did not record a ready row: {rows}",
         )
         run = h.ApplyRun(stack, [])
         _finish_success(h, stack, before, seed, run)
         rows = _ready_rows(stack)
         h.require(
-            any(row["version"] == TARGET for row in rows),
-            f"new 0.33.0 did not record a ready row: {rows}",
+            any(row["version"] == stack.target for row in rows),
+            f"new {stack.target} did not record a ready row: {rows}",
         )
 
 
@@ -301,13 +203,16 @@ def _next_back_migration(h, ctx, major):
         lab = stack.ctx.lab
         run = h.ApplyRun(stack, [], barrier="pinned")
         lab.wait_reached("pinned", timeout=180)
-        _inject_migration_failure(stack)
+        h.inject_migration_abort(stack)
         lab.release("pinned")
         code = run.wait(timeout=420)
         out = run.stdout + run.stderr
         h.require(code == 1, f"next migration return exited {code}\n{out}")
         h.wait_old_running(stack, timeout=180)
-        h.require(stack.schema() == SOURCE_SCHEMA, "return did not keep schema 46")
+        h.require(
+            stack.schema() == stack.source_schema,
+            f"return did not keep schema {stack.source_schema}",
+        )
         h.require(h.pins_kind(stack, before) == "old", "return pins are not old")
         h.require(not stack.state_path().exists(), "migration return left the journal")
         h.require(
@@ -326,8 +231,8 @@ def _next_back_migration(h, ctx, major):
         )
         rows = _ready_rows(stack)
         h.require(
-            any(row["version"] == SOURCE for row in rows),
-            f"old 0.32.0 did not write its ready row after return: {rows}",
+            any(row["version"] == stack.source for row in rows),
+            f"old {stack.source} did not write its ready row after return: {rows}",
         )
         h.assert_no_secrets(stack, out, "next back migration")
         h.assert_active_rules_survive(stack, before, seed)
@@ -340,16 +245,19 @@ def _next_never_ready(h, ctx, major):
         lab = stack.ctx.lab
         run = h.ApplyRun(stack, [], barrier="pinned")
         lab.wait_reached("pinned", timeout=180)
-        _inject_ready_failure(stack)
+        h.inject_migration_failure(stack)
         lab.release("pinned")
         code = run.wait(timeout=420)
         out = run.stdout + run.stderr
         h.require(code == 1, f"next never ready returned {code}\n{out}")
         h.wait_old_running(stack, timeout=180)
-        h.require(stack.schema() == SOURCE_SCHEMA, "never ready return did not restore schema 46")
+        h.require(
+            stack.schema() == stack.source_schema,
+            f"never ready return did not restore schema {stack.source_schema}",
+        )
         h.require(h.pins_kind(stack, before) == "old", "never ready return pins are not old")
         h.require(not stack.state_path().exists(), "never ready return left the journal")
-        h.require(f"prefixd {TARGET} is running" not in out, "never ready reported success")
+        h.require(f"prefixd {stack.target} is running" not in out, "never ready reported success")
         h.require(
             re.search(r"running again with your data|Going back", out),
             f"never ready output misses return\n{out}",
@@ -361,13 +269,14 @@ def _next_never_ready(h, ctx, major):
             f"never ready return did not keep the failed migrated database: {oids}",
         )
         h.require(
-            stack.sql("SELECT max(version) FROM schema_migrations", db=failed[0]) == "47",
+            stack.sql("SELECT max(version) FROM schema_migrations", db=failed[0])
+            == str(stack.target_schema),
             "failed database is not the migrated live database",
         )
         rows = _ready_rows(stack)
         h.require(
-            any(row["version"] == SOURCE for row in rows),
-            f"old 0.32.0 did not write its ready row after return: {rows}",
+            any(row["version"] == stack.source for row in rows),
+            f"old {stack.source} did not write its ready row after return: {rows}",
         )
         h.assert_no_secrets(stack, out, "next never ready")
         h.assert_active_rules_survive(stack, before, seed)
@@ -390,7 +299,7 @@ def _next_copied(h, ctx, major):
         out = run.stdout + run.stderr
         h.require(code == 0, f"resume after copied exited {code}\n{out}")
         h.require(
-            f"Type {TARGET} to start" in out,
+            f"Type {stack.target} to start" in out,
             "resume after copied did not ask for a fresh confirmation",
         )
         h.require(
@@ -398,7 +307,10 @@ def _next_copied(h, ctx, major):
             f"resume after copied did not restore old first\n{out}",
         )
         h.wait_new_running(stack, timeout=180)
-        h.require(stack.schema() == TARGET_SCHEMA, "resume after copied did not migrate")
+        h.require(
+            stack.schema() == stack.target_schema,
+            "resume after copied did not migrate",
+        )
         h.require(h.pins_kind(stack, before) == "new", "resume after copied pins missing")
         h.require(not stack.state_path().exists(), "resume after copied left the journal")
         oids = stack.db_oids()
@@ -426,26 +338,26 @@ def _next_apply_after_back(h, ctx, major):
         lab = stack.ctx.lab
         first = h.ApplyRun(stack, [], barrier="pinned")
         lab.wait_reached("pinned", timeout=180)
-        _inject_migration_failure(stack)
+        h.inject_migration_abort(stack)
         lab.release("pinned")
         code = first.wait(timeout=420)
         out = first.stdout + first.stderr
         h.require(code == 1, f"first attempt exited {code}\n{out}")
         h.wait_old_running(stack, timeout=180)
         h.require(h.pins_kind(stack, before) == "old", "first attempt did not restore old pins")
-        _clear_triggers(stack)
-        # The old 0.32.0 controller has written its own row after the return.
+        h.clear_triggers(stack)
+        # The old controller has written its own row after the return.
         rows = _ready_rows(stack)
         h.require(
-            any(row["version"] == SOURCE for row in rows),
-            f"old 0.32.0 ready row missing before retry: {rows}",
+            any(row["version"] == stack.source for row in rows),
+            f"old {stack.source} ready row missing before retry: {rows}",
         )
         second = h.ApplyRun(stack, [])
         _finish_success(h, stack, before, seed, second)
         rows = _ready_rows(stack)
         h.require(
-            any(row["version"] == TARGET for row in rows),
-            f"new 0.33.0 ready row missing after retry: {rows}",
+            any(row["version"] == stack.target for row in rows),
+            f"new {stack.target} ready row missing after retry: {rows}",
         )
 
 
@@ -508,7 +420,7 @@ def _next_changed_count(h, ctx, major):
             f"confirmation did not show the new lease count {counts}\n{out}",
         )
         h.wait_new_running(stack, timeout=180)
-        h.require(stack.schema() == TARGET_SCHEMA, "changed count did not migrate")
+        h.require(stack.schema() == stack.target_schema, "changed count did not migrate")
         h.require(h.pins_kind(stack, before) == "new", "changed count pins missing")
         h.require(not stack.state_path().exists(), "changed count left the journal")
         h.require(
@@ -539,15 +451,15 @@ def _https_case(h, ctx, major, *, success):
             code = run.wait(timeout=420)
             out = run.stdout + run.stderr
             h.require(code == 0, f"{case} exited {code}\n{out}")
-            h.require(f"prefixd {TARGET} is running" in out, f"{case} missing success\n{out}")
+            h.require(f"prefixd {stack.target} is running" in out, f"{case} missing success\n{out}")
             h.wait_new_running(stack, timeout=180)
-            h.require(stack.schema() == TARGET_SCHEMA, f"{case} did not migrate")
+            h.require(stack.schema() == stack.target_schema, f"{case} did not migrate")
             h.require(h.pins_kind(stack, before) == "new", f"{case} pins missing")
         else:
             lab = stack.ctx.lab
             run = h.ApplyRun(stack, [], barrier="pinned,rollback")
             lab.wait_reached("pinned", timeout=180)
-            _inject_migration_failure(stack)
+            h.inject_migration_abort(stack)
             lab.release("pinned")
             lab.wait_reached("rollback", timeout=180)
             lab.release("rollback")
@@ -555,7 +467,10 @@ def _https_case(h, ctx, major, *, success):
             out = run.stdout + run.stderr
             h.require(code == 1, f"{case} exited {code}\n{out}")
             h.wait_old_running(stack, timeout=180)
-            h.require(stack.schema() == SOURCE_SCHEMA, f"{case} did not restore schema 46")
+            h.require(
+                stack.schema() == stack.source_schema,
+                f"{case} did not restore schema {stack.source_schema}",
+            )
             h.require(h.pins_kind(stack, before) == "old", f"{case} pins are not old")
             h.require(
                 re.search(r"running again with your data", out),
@@ -589,7 +504,7 @@ def _prepared_restored(h, ctx, major, case, *, archived):
         barrier = "pinned,rollback,restored,archived"
         run = h.ApplyRun(stack, [], barrier=barrier)
         lab.wait_reached("pinned", timeout=180)
-        _inject_migration_failure(stack)
+        h.inject_migration_abort(stack)
         lab.release("pinned")
         lab.wait_reached("rollback", timeout=180)
         lab.release("rollback")
@@ -616,22 +531,22 @@ def _prepared_restored(h, ctx, major, case, *, archived):
             archive_oid = oids[archived_names[0]]
         else:
             h.require(copy_oid is not None, f"copy missing at restored barrier: {oids}")
-        _clear_triggers(stack)
-        _inject_ready_failure(stack)
+        h.clear_triggers(stack)
+        h.inject_migration_failure(stack)
         up = stack.plain_up()
         h.require(up.returncode == 0, f"plain up failed: {up.stderr}")
         h.wait_for(
             "new version committed migration without readiness",
             lambda: (
-                stack.schema() == TARGET_SCHEMA
-                and not any(row["version"] == TARGET for row in _ready_rows(stack))
+                stack.schema() == stack.target_schema
+                and not any(row["version"] == stack.target for row in _ready_rows(stack))
             ),
             timeout=90,
         )
         live_oid = stack.db_oids()["prefixd"]
         h.require(live_oid != archive_oid, "live database became the archived copy")
         stack.compose("stop", "prefixd-rustbgpd", timeout=60)
-        _clear_triggers(stack)
+        h.clear_triggers(stack)
         return stack, seed, before, live_oid, copy_oid, archive_oid
     except BaseException:
         stack.__exit__(*sys.exc_info())
@@ -652,9 +567,12 @@ def _restored_case(h, ctx, major, *, command, archived):
             "The restored database was migrated again." in out,
             f"{case} did not report the forward continuation\n{out}",
         )
-        h.require(f"prefixd {TARGET} is running" in out, f"{case} did not finish\n{out}")
+        h.require(f"prefixd {stack.target} is running" in out, f"{case} did not finish\n{out}")
         h.wait_new_running(stack, timeout=180)
-        h.require(stack.schema() == TARGET_SCHEMA, f"{case} lost schema 47")
+        h.require(
+            stack.schema() == stack.target_schema,
+            f"{case} lost schema {stack.target_schema}",
+        )
         h.require(h.pins_kind(stack, before) == "new", f"{case} changed pins")
         h.require(not stack.state_path().exists(), f"{case} left the journal")
         oids = stack.db_oids()

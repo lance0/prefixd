@@ -385,7 +385,11 @@ impl Attempt {
                 || promoted(self, &db)
             {
                 if !db.ready && (self.phase == Phase::ForwardOnly || promoted(self, &db)) {
-                    self.stop_target(pg).await?;
+                    let sessions = self.stop_target(pg).await?;
+                    if !promoted(self, &db) && db.live != self.live_oid {
+                        return Err(UNKNOWN);
+                    }
+                    self.drain_target(pg, db.live, sessions.as_ref()).await?;
                 }
                 stop_watch(watch).await;
                 return Err(RETURNING);
@@ -453,7 +457,7 @@ impl Attempt {
         Ok(ExitCode::SUCCESS)
     }
 
-    async fn stop_target(&self, pg: &str) -> Result<()> {
+    async fn stop_target(&self, pg: &str) -> Result<Option<rollback::ControllerSessions>> {
         let capture = async {
             let ip = self.runtime.controller_ip().await?;
             rollback::controller_sessions(pg, &ip).await
@@ -470,13 +474,19 @@ impl Attempt {
         {
             return Err(CHANGED);
         }
-        if sessions
-            .as_ref()
-            .is_some_and(|s| s.cluster != self.cluster || s.live != self.live_oid)
-        {
+        Ok(sessions)
+    }
+
+    async fn drain_target(
+        &self,
+        pg: &str,
+        live: u32,
+        sessions: Option<&rollback::ControllerSessions>,
+    ) -> Result<()> {
+        if sessions.is_some_and(|s| s.cluster != self.cluster || s.live != live) {
             return Err(UNKNOWN);
         }
-        rollback::drain_controller(pg, sessions.as_ref()).await
+        rollback::drain_controller(pg, sessions).await
     }
 
     async fn go_back(
@@ -485,9 +495,11 @@ impl Attempt {
         helper: &str,
         watch: &mut Option<Hold>,
     ) -> Result<ExitCode> {
-        self.stop_target(pg).await?;
+        let sessions = self.stop_target(pg).await?;
         self.phase = Phase::Returning;
         journal::save(self).map_err(|_| "prefixd is stopped. Cannot save the return to the old version. Check free space and permissions before running back.")?;
+        self.drain_target(pg, self.live_oid, sessions.as_ref())
+            .await?;
         barrier("rollback")?;
         // A scheduled Compose up may have restarted the failed image while
         // the return was being recorded. The swap guard still checks for writers.
@@ -497,7 +509,9 @@ impl Attempt {
             .await?
             .is_some_and(|c| c.running || c.restarting)
         {
-            self.stop_target(pg).await?;
+            let sessions = self.stop_target(pg).await?;
+            self.drain_target(pg, self.live_oid, sessions.as_ref())
+                .await?;
         }
         let db = self.status(pg).await?;
         if db.ready {
@@ -509,7 +523,9 @@ impl Attempt {
             return self.finish(pg, helper, watch).await;
         }
         if db.migrating {
-            return Err("A migration is still running. Wait for it to finish before retrying.");
+            return Err(
+                "A migration is still running. Wait for it to finish, then repeat update back.",
+            );
         }
         if db.live != self.live_oid
             || db.failed.is_some()

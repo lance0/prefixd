@@ -430,6 +430,20 @@ impl Runtime {
             })
     }
 
+    // A lost Compose reply can leave shutdown in progress. Docker accepts
+    // `start` during that interval without scheduling a restart.
+    pub(super) async fn wait_for_stop(&self, id: &str) -> Result<(), &'static str> {
+        if !valid_container_id(id) {
+            return Err(CONTAINER_INSPECT);
+        }
+        let mut cmd = compose::docker();
+        cmd.args(["wait", id]);
+        capture_with(cmd, STOP_LIMIT, None)
+            .await
+            .map(|_| ())
+            .map_err(|_| "Cannot confirm that the original controller stopped. Check Docker before retrying.")
+    }
+
     // Start exactly the container that passed admission. Do not let a changed
     // Compose file or a full deployment filesystem force a recreation.
     pub(super) async fn restart_original(&self, id: &str) -> Result<(), &'static str> {

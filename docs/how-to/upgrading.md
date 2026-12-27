@@ -117,11 +117,9 @@ Migration 047 moves the database from schema 46 to schema 47:
 
 Actions before and during upgrade:
 
-- **Stop all controllers together.** Migration 047 is one-way; older binaries
-  refuse schema 47 at startup. Stop the active controller and every standby
-  sharing the database, take and verify a backup at schema 46, and upgrade all
-  controllers together with the dashboard following the
-  [v0.32.0 → 0.33.0 path](#v0320--0330).
+- **Choose the [v0.32.0 → 0.33.0 path](#v0320--0330) for your installation.**
+  Migration 047 is one-way. Older binaries refuse schema 47 at startup.
+  Leave the controller running if you use the bundled upgrade command.
 - **Accept `router_session_down` and optional `detail` in clients.** Consumers
   of `operations.incidents[].causes`, WebSocket `operations_incident` frames,
   and webhook `causes` arrays must accept `router_session_down` and the
@@ -5787,16 +5785,30 @@ prefixdctl migrations
 
 ### v0.32.0 → 0.33.0
 
-**Read first.** These changes need action:
-- [Router session alerts and migration 047](#router-session-alerts-and-migration-047): stop all controllers sharing the database, back up at schema 46, upgrade controllers and dashboard together (one-way migration to schema 47), and accept `router_session_down` and optional `detail` in incident consumers.
-- [Example router neighbor](#example-router-neighbor): remove the example `192.0.2.1` neighbor from an existing speaker config and recreate the speaker. Recreating the speaker ends its BGP sessions and withdraws its rules; prefixd announces active mitigations again.
+**Bundled rustbgpd installation.** Leave the controller running. Follow
+[Upgrade the bundled Compose installation](#upgrade-the-bundled-compose-installation)
+with `version=0.33.0`. From the deployment directory, use the verified 0.33.0 command:
 
+```bash
+prefixdctl --token-file .prefixd/cli.token update apply 0.33.0 --plan
+prefixdctl --token-file .prefixd/cli.token update apply 0.33.0
+```
+
+Before confirming, check that incident clients accept `router_session_down`
+and optional `detail` as described in [Router session alerts and migration 047](#router-session-alerts-and-migration-047).
+The command tests a backup and stops the controller itself.
+
+**Manual upgrade.** Check incident clients as above.
 Stop every controller sharing the database, verify a PostgreSQL backup at
 schema 46, pull the new controller and dashboard images, start the active
 controller to apply migration 047, verify schema **47/47** in
 `prefixdctl status`, and then start any standby controllers. To go back, stop
 every controller and restore the schema 46 backup following the
 [database downgrade procedure](#database-schema-version-and-downgrade).
+
+**After either upgrade**, [remove the example router neighbor](#example-router-neighbor)
+if present. Recreate the speaker only when a BGP interruption is safe. This
+withdraws its rules until prefixd announces active mitigations again.
 
 ### v0.31.1 → 0.32.0
 

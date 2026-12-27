@@ -144,7 +144,10 @@ def _assert_restored(h, stack, before, seed, out):
         len(failed) == 1 and oids[failed[0]] == before["oids"]["prefixd"],
         f"failed database missing: {oids}",
     )
-    h.require("Speaker:" in out and "prefixd 0.31.1 is running again with your data" in out, out)
+    h.require(
+        "Speaker:" in out and f"prefixd {h.SOURCE} is running again with your data" in out,
+        out,
+    )
     h.assert_no_secrets(stack, out, "rollback")
     h.assert_active_rules_survive(stack, before, seed)
 
@@ -177,7 +180,7 @@ def _slow_docker_rollback(h, ctx, major):
                 if resume:
                     stack.monitor.stop()
                     h.require(
-                        "0.32.0 failed" not in out
+                        f"{h.TARGET} failed" not in out
                         and not any(
                             e[1] == ctx.lab.new_controller_id and e[2]
                             for e in stack.monitor.snapshot()
@@ -257,8 +260,9 @@ def _journal_unwritable_goback(h, ctx, major):
             "journal-unwritable go back swapped without a saved journal",
         )
         h.require(
-            stack.sql("SELECT max(version) FROM schema_migrations", db=h.COPY) == "39",
-            "journal-unwritable go back copy is not at schema 39",
+            stack.sql("SELECT max(version) FROM schema_migrations", db=h.COPY)
+            == str(h.SOURCE_SCHEMA),
+            f"journal-unwritable go back copy is not at schema {h.SOURCE_SCHEMA}",
         )
         h.assert_no_secrets(stack, out, "journal-unwritable go back output")
 
@@ -267,7 +271,10 @@ def _journal_unwritable_goback(h, ctx, major):
         bout = back.stdout + back.stderr
         h.require(bcode == 1, f"back after journal permissions fix exited {bcode}\n{bout}")
         h.wait_old_running(stack, timeout=150)
-        h.require(stack.schema() == 39, "back after journal fix did not restore schema 39")
+        h.require(
+            stack.schema() == h.SOURCE_SCHEMA,
+            f"back after journal fix did not restore schema {h.SOURCE_SCHEMA}",
+        )
         h.require(h.pins_kind(stack, before) == "old", "back after journal fix pins are not old")
         h.assert_no_secrets(stack, bout, "back after journal fix output")
         h.assert_active_rules_survive(stack, before, seed)
@@ -384,28 +391,45 @@ def _lease_without_rules(h, ctx, major):
         )
         stack.note(f"live lease without leased rules: {json.dumps(lease, sort_keys=True)}")
         before = {"env": stack.env_path().read_text()}
-        run = h.ApplyRun(stack, [])
+        real = shutil.which("docker")
+        h.require(real, "docker executable not found")
+        bin_dir = stack.logs / "hold-delay"
+        bin_dir.mkdir(mode=0o700)
+        marker = bin_dir / "delayed"
+        # Pass through the real hold protocol, but keep the Docker client
+        # alive past READ. The host may discard it as soon as it sees released.
+        wrapper = bin_dir / "docker"
+        wrapper.write_text(f"""#!{sys.executable}
+import os, subprocess, sys, time
+from pathlib import Path
+args = [{real!r}, *sys.argv[1:]]
+if args[-2:] != ["upgrade-helper", "hold"]:
+    os.execv(args[0], args)
+with subprocess.Popen(args, stdout=subprocess.PIPE) as child:
+    for line in child.stdout:
+        if line.strip() == b"released":
+            Path({str(marker)!r}).touch()
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
+    if child.wait(timeout=15):
+        sys.exit(child.returncode)
+    time.sleep(15)
+""")
+        wrapper.chmod(0o700)
+        run = h.ApplyRun(stack, [], path_prefix=bin_dir)
         code = run.wait(timeout=360)
         out = run.stdout + run.stderr
-        h.require(code == 0, f"lease-without-rules apply exited {code}\n{out}")
+        h.require(marker.exists(), f"missed release delay\n{out}")
+        h.require(code == 0 and "timed out" not in out.lower(), out)
         h.require(
             "unexpected lease" not in out.lower() and "upgrade helper exited" not in out.lower(),
-            f"lease-without-rules failed in the helper\n{out}",
+            out,
         )
-        h.require(
-            "ten minutes" in out and "four minutes" not in out,
-            "unleased confirmation promised the leased startup window",
-        )
-        h.require(
-            "prefixd 0.32.0 is running" in out,
-            f"lease-without-rules output misses the success line\n{out}",
-        )
+        h.require("ten minutes" in out and "four minutes" not in out, out)
+        h.require(f"prefixd {h.TARGET} is running" in out, out)
         h.wait_new_running(stack, timeout=120)
-        h.require(stack.schema() == 46, "lease-without-rules did not migrate")
-        h.require(
-            h.pins_kind(stack, before) == "new",
-            "lease-without-rules pins are not new",
-        )
+        h.require(stack.schema() == h.TARGET_SCHEMA, "lease-without-rules did not migrate")
+        h.require(h.pins_kind(stack, before) == "new", "lease-without-rules pins are not new")
         h.require(
             stack.container_snapshot("dashboard")["image_id"] == ctx.lab.new_dashboard_id,
             "lease-without-rules dashboard is not new",
@@ -420,8 +444,7 @@ def _lease_without_rules(h, ctx, major):
             timeout=30,
         )
         h.require(
-            not stack.state_path().exists(),
-            "lease-without-rules left the upgrade journal behind",
+            not stack.state_path().exists(), "lease-without-rules left the upgrade journal behind"
         )
         h.assert_no_secrets(stack, out, "lease-without-rules output")
 
@@ -470,7 +493,7 @@ def _unknown_leased_rules(h, ctx, major):
             f"unknown leased rules were refused only after rehearsal\n{out}",
         )
         h.require(
-            "Type 0.32.0 to start" not in out,
+            f"Type {h.TARGET} to start" not in out,
             f"unknown leased rules were refused only after confirmation\n{out}",
         )
         h.require(
@@ -498,7 +521,10 @@ def _unknown_leased_rules(h, ctx, major):
             and controller["image_id"] == before["controller"]["image_id"],
             "unknown leased rules refusal changed the running controller",
         )
-        h.require(stack.schema() == 39, "unknown leased rules refusal changed the schema")
+        h.require(
+            stack.schema() == h.SOURCE_SCHEMA,
+            "unknown leased rules refusal changed the schema",
+        )
         h.require(
             "Upgrade helper: The speaker has leased rules not in the database" in out,
             "the fixed helper diagnostic did not reach the operator",
@@ -536,11 +562,14 @@ def _old_started_at_copied(h, ctx, major):
             f"old-started-at-copied did not name the running controller\n{out}",
         )
         h.require(
-            "prefixd 0.32.0 is running" not in out,
+            f"prefixd {h.TARGET} is running" not in out,
             f"old-started-at-copied completed the forward upgrade\n{out}",
         )
         h.wait_old_running(stack, timeout=150)
-        h.require(stack.schema() == 39, "old-started-at-copied did not keep schema 39")
+        h.require(
+            stack.schema() == h.SOURCE_SCHEMA,
+            f"old-started-at-copied did not keep schema {h.SOURCE_SCHEMA}",
+        )
         h.require(h.pins_kind(stack, before) == "old", "old-started-at-copied pins are not old")
         oids = stack.db_oids()
         h.require(h.COPY not in oids, "old-started-at-copied did not archive the copy")
@@ -613,11 +642,14 @@ def _pg_restart_starting(h, ctx, major):
             f"pg-restart-starting failed on the transient read\n{out}",
         )
         h.require(
-            "prefixd 0.32.0 is running" in out,
+            f"prefixd {h.TARGET} is running" in out,
             f"pg-restart-starting output misses success\n{out}",
         )
         h.wait_new_running(stack, timeout=120)
-        h.require(stack.schema() == 46, "pg-restart-starting did not migrate")
+        h.require(
+            stack.schema() == h.TARGET_SCHEMA,
+            "pg-restart-starting did not migrate",
+        )
         h.require(h.pins_kind(stack, before) == "new", "pg-restart-starting pins are not new")
         h.require(
             stack.container_snapshot("dashboard")["image_id"] == ctx.lab.new_dashboard_id,
@@ -736,7 +768,7 @@ def _expired_rule_at_ready(h, ctx, major):
             "expired-rule-at-ready pins are not new",
         )
         h.require(
-            "prefixd 0.32.0 is running" in out,
+            f"prefixd {h.TARGET} is running" in out,
             f"expired-rule-at-ready output misses success\n{out}",
         )
         h.require(
@@ -755,11 +787,11 @@ def _source_0310(h, ctx, major):
         out = run.stdout + run.stderr
         h.require(code == 7, f"source-0310 apply exited {code}\n{out}")
         h.require(
-            re.search(r"0\.31\.1", out),
-            f"source-0310 refusal does not direct the 0.31.1 step\n{out}",
+            re.search(r"0\.32\.0", out),
+            f"source-0310 refusal does not direct the 0.32.0 step\n{out}",
         )
         h.require(
-            "upgrading.md" in out and "#rollback" not in out,
+            "upgrading.md#" in out and "#rollback" not in out,
             f"source-0310 refusal linked the wrong guide section\n{out}",
         )
         h.require(
@@ -767,7 +799,7 @@ def _source_0310(h, ctx, major):
             f"source-0310 refused but printed a non-working next apply\n{out}",
         )
         h.require(
-            "Backup tested:" not in out and "Type 0.32.0 to start" not in out,
+            "Backup tested:" not in out and f"Type {h.TARGET} to start" not in out,
             f"source-0310 was refused after rehearsal or confirmation\n{out}",
         )
         h.require(
@@ -783,7 +815,10 @@ def _source_0310(h, ctx, major):
         )
         status, _body = h.http_get(stack.api_base + "/v1/ready", timeout=3)
         h.require(status == 200, f"source-0310 old controller not ready: HTTP {status}")
-        h.require(stack.schema() == 39, "source-0310 refusal changed the schema")
+        h.require(
+            stack.schema() == stack.source_schema,
+            "source-0310 refusal changed the schema",
+        )
         oids = stack.db_oids()
         h.require(h.COPY not in oids, "source-0310 refusal created a copy")
         h.require(
@@ -827,7 +862,7 @@ def _helper_cleanup_failure(h, ctx, major):
                 f"helper cleanup failure reported not started\n{out}",
             )
             h.require(
-                "prefixd 0.32.0 is running" in out and "Done." in out,
+                f"prefixd {h.TARGET} is running" in out and "Done." in out,
                 f"helper cleanup failure lost the success result\n{out}",
             )
             h.require(
@@ -839,7 +874,10 @@ def _helper_cleanup_failure(h, ctx, major):
                 "helper cleanup failure left the upgrade journal behind",
             )
             h.wait_new_running(stack, timeout=120)
-            h.require(stack.schema() == 46, "helper cleanup failure did not migrate")
+            h.require(
+                stack.schema() == h.TARGET_SCHEMA,
+                "helper cleanup failure did not migrate",
+            )
             h.require(
                 h.pins_kind(stack, before) == "new",
                 "helper cleanup failure pins are not new",
@@ -894,7 +932,10 @@ def _unreadable_journal(h, ctx, major):
         bout = back.stdout + back.stderr
         h.require(bcode == 1, f"back after restoring journal exited {bcode}\n{bout}")
         h.wait_old_running(stack, timeout=150)
-        h.require(stack.schema() == 39, "back after restoring journal schema is not 39")
+        h.require(
+            stack.schema() == h.SOURCE_SCHEMA,
+            f"back after restoring journal schema is not {h.SOURCE_SCHEMA}",
+        )
         h.require(
             h.pins_kind(stack, before) == "old",
             "back after restoring journal pins are not old",
@@ -914,14 +955,17 @@ def _unreadable_journal(h, ctx, major):
         out = run.stdout + run.stderr
         _assert_unreadable_journal(h, stack, out, code, "unreadable journal at start")
         h.require(
-            "Backup tested:" not in out and "Type 0.32.0 to start" not in out,
+            "Backup tested:" not in out and f"Type {h.TARGET} to start" not in out,
             f"unreadable journal at start ran rehearsal or confirmation\n{out}",
         )
         h.require(
             stack.env_path().read_text() == before["env"],
             "unreadable journal at start changed .env",
         )
-        h.require(stack.schema() == 39, "unreadable journal at start changed the schema")
+        h.require(
+            stack.schema() == h.SOURCE_SCHEMA,
+            "unreadable journal at start changed the schema",
+        )
         oids = stack.db_oids()
         h.require(h.COPY not in oids, "unreadable journal at start created a copy")
         h.require(

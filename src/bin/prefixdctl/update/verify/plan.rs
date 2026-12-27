@@ -458,6 +458,22 @@ pub(super) async fn assess(
 mod tests {
     use super::*;
     #[test]
+    fn router_upgrade_keeps_the_controller_running_until_confirmation() {
+        let mut plan = Plan {
+            target: "0.33.0".into(),
+            ..Default::default()
+        };
+        plan.policy("0.32.0");
+        assert!(plan.refusals.is_empty());
+        let before = plan
+            .points("before")
+            .map(|(text, _)| text.to_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(before.contains("router_session_down") && before.contains("detail"));
+        assert!(!before.contains("stop") && !before.contains("back up"));
+    }
+    #[test]
     fn only_qualified_paths_print_reviewed_points() {
         let mut plan = Plan {
             target: "0.32.0".into(),

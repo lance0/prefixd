@@ -15,7 +15,7 @@ def copy_fault(h, ctx, major, *, fault):
         out = run.stdout + run.stderr
         h.assert_no_secrets(stack, out, "copy fault")
         h.require(h.pins_kind(stack, before) == "old", out)
-        h.require(stack.schema() == 39, out)
+        h.require(stack.schema() == h.SOURCE_SCHEMA, out)
         controller = stack.container_snapshot("prefixd-rustbgpd")
         h.require(controller and controller["id"] == before["controller"]["id"], out)
         oids = stack.db_oids()
@@ -29,7 +29,11 @@ def copy_fault(h, ctx, major, *, fault):
             h.wait_old_running(stack)
             (name,) = [k for k in oids if re.fullmatch(h.COPY + r"_\d{8}_\d{6}_[0-9a-f]{8}", k)]
             h.require(name in out and oids[name] not in before["oids"].values(), out)
-            h.require(stack.sql("SELECT max(version) FROM schema_migrations", db=name) == "39", out)
+            h.require(
+                stack.sql("SELECT max(version) FROM schema_migrations", db=name)
+                == str(h.SOURCE_SCHEMA),
+                out,
+            )
         else:
             h.require(code == 14 and "Copy outcome unknown" in out, out)
             h.require(not controller["running"] and controller["status"] == "exited", out)
@@ -37,7 +41,10 @@ def copy_fault(h, ctx, major, *, fault):
             retry, _ = h.next_apply(stack)
             h.require("previous attempt ended before handoff" in retry.stdout, retry.stdout)
             h.wait_new_running(stack)
-            h.require(stack.schema() == 46 and h.COPY in stack.db_oids(), retry.stdout)
+            h.require(
+                stack.schema() == h.TARGET_SCHEMA and h.COPY in stack.db_oids(),
+                retry.stdout,
+            )
             h.assert_active_rules_survive(stack, before, seed)
         h.require(not stack.state_path().exists(), out)
 

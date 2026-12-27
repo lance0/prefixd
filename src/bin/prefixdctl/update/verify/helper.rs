@@ -31,6 +31,8 @@ use tokio::{
 // A controller can renew just after a repair lands, before its reply.
 pub(super) const MIN_LEASE: u32 = 20;
 pub(super) const MAX_LEASE: u32 = 3600 - 240;
+// ADR 051: 170 s of fixed work, including both session waits, plus one lease.
+pub(super) const MEASURED_BUDGET_MS: u64 = (240 - 170) * 1000;
 const LOST_FENCE: &str = "controller fence lost; do not start a controller";
 const EARLY: &str = "caller closed or sent input before the copy completed";
 pub(super) const DIAGNOSTIC: &str = "prefixd upgrade helper: ";

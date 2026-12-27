@@ -77,8 +77,7 @@ pub(super) fn budget(copy_ms: u64, migration_ms: u64, seconds: Option<u32>) -> R
         if !(MIN_LEASE..=MAX_LEASE).contains(&seconds) {
             return Err("leased upgrades require a lease of 20 to 3360 seconds");
         }
-        let total = copy + migration + Duration::from_secs(160 + u64::from(seconds));
-        if total > Duration::from_secs(240 + u64::from(seconds)) {
+        if copy + migration > Duration::from_millis(super::MEASURED_BUDGET_MS) {
             return Err("copy and migration exceed the lease budget");
         }
     }
@@ -205,9 +204,9 @@ mod tests {
     fn budget_includes_stop_graces_floor_and_last_lease() {
         assert_eq!(budget(1, 0, Some(20)), Ok(D::from_secs(10)));
         for seconds in [20, 60, 300, 3360] {
-            assert_eq!(budget(10_000, 20_000, Some(seconds)), Ok(D::from_secs(20)));
-            assert!(budget(10_001, 20_000, Some(seconds)).is_err());
-            assert!(budget(32_501, 0, Some(seconds)).is_err());
+            assert_eq!(budget(5_000, 20_000, Some(seconds)), Ok(D::from_secs(10)));
+            assert!(budget(5_001, 20_000, Some(seconds)).is_err());
+            assert!(budget(27_501, 0, Some(seconds)).is_err());
         }
         assert!(budget(u64::MAX, u64::MAX, None).is_ok());
         assert!(budget(0, 0, Some(19)).is_err());

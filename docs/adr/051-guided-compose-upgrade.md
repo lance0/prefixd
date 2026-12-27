@@ -131,14 +131,16 @@ is killed while the new version fails again and again, the last sentence of
 | Read the speaker, renew | 5 s |
 | Copy | twice the measured time, `C` |
 | New version: migrate, then no progress | three times the measured time, `M`, + 30 s |
-| Stop it (10 s), check, renew, swap (10 s) | 20 s |
+| Stop it and record the return | 10 s |
+| Wait for its sessions, end exact matches and wait again | 5 s + 5 s |
+| Check, renew, swap | 10 s |
 | Old version: no progress, stop it | 30 s + 10 s |
 | Last lease of an old version that died near the end | `lease_seconds` |
 
-That is 160 s + `lease_seconds` + 2`C` + 3`M`; `C` and `M` count as at least 5 seconds. With
-leased rules active, a plan that ends after the latest time is refused, so if 2`C` + 3`M` is
-over 80 s with any `lease_seconds`; the message names both times. A minute less would leave
-only 20 s. These are planning allowances, not the sum of all subprocess timeouts.
+That is 170 s + `lease_seconds` + 2`C` + 3`M`; `C` and `M` count as at least 5 seconds. With
+leased rules active, refuse the upgrade if 2`C` + 3`M` exceeds 70 s, regardless of
+`lease_seconds`. A minute less would leave only 10 s, below the 25 s minimum.
+These are planning allowances, not the sum of all subprocess timeouts.
 Slow Docker calls, a database restart or a slow return can exhaust the hold before
 a controller is ready. Without leased rules there is no latest time. Rules without
 a lease stay until a controller withdraws them.
@@ -284,6 +286,9 @@ image digest. The row only decides whether the command may go back.
    of grace and record the return intent, OIDs and failed database name. Give those sessions
    five seconds to leave. End only exact matches on the same cluster and live database,
    then wait up to five seconds for them to disappear. Never end an unidentified session.
+   If the container already exited, it may have no address. Leave unidentified sessions
+   alone and repeat `back` when the migration finishes. After a swap, use the promoted
+   database's OID, not the failed database's OID, to identify the live sessions.
    Re-read schema and readiness. If the new version became ready, restart it, never the old one.
 2. If the old version knows every committed migration, keep the live data. No swap.
 3. Otherwise check for work accepted after the copy, under the same connection guard

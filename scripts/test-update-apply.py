@@ -1,24 +1,23 @@
 #!/usr/bin/env python3
 """Isolated live lab for `prefixdctl update apply` and `update back`.
 
-Requires the debug `test-utils` prefixdctl build and a controller/dashboard
-image built from the same tree.  Every case creates its own Compose project
-under a private temporary folder and removes only containers, volumes and
-images it recorded for that project.  The published v0.31.1 Compose files are
-used with .env pins, operator comments, an isolated FlowSpec peer and, for
-the disk cases, a pre-created tmpfs data volume. The forward drills include
-nginx, Grafana and Prometheus without binding their ports on the host.
+Requires the debug `test-utils` prefixdctl build and controller/dashboard images
+for 0.33.0. Every case creates its own Compose project under a private temporary
+folder and removes only containers, volumes and images it recorded for that
+project. The published v0.32.0 Compose files are used with .env pins, operator
+comments, an isolated FlowSpec peer and, for the disk cases, a pre-created tmpfs
+data volume. The forward drills include nginx, Grafana and Prometheus without
+binding their ports on the host.
 
-Run:
-  cargo build --locked --features test-utils --bin prefixdctl --example update_sampler
+Build the isolated 0.33.0 target and its images:
+  python3 scripts/update_apply_next.py build --tree . --out <dir> \
+      --controller-base <0.32 lab controller tag> \
+      --dashboard-base <0.32 lab dashboard tag>
+Then run:
   python3 scripts/test-update-apply.py \
-      --pctl target/debug/prefixdctl \
-      --controller-image prefixd:apply-lab \
-      --dashboard-image prefixd-dashboard:apply-lab
-For the 0.32.0 -> 0.33.0 next-* cases, build the isolated target with
-`python3 scripts/update_apply_next.py build --tree . --out <dir> --controller-base
-<controller-image> --dashboard-base <dashboard-image>` and pass
-`--next-pctl <dir>/prefixdctl`.
+      --pctl <dir>/prefixdctl \
+      --controller-image prefixd-apply:lab-033 \
+      --dashboard-image prefixd-dashboard-apply:lab-033
 Use --case happy --postgres 16 for the smallest real upgrade.
 """
 
@@ -52,88 +51,26 @@ import update_apply_cases
 import update_apply_copy
 import update_apply_failures
 import update_apply_next
+import update_apply_return
 from upgrade_lab import boot_ms, clean_env, docker, require, run, wait_for
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGET = "0.32.0"
-SOURCE = "0.31.1"
-COPY = "prefixd_before_0_32_0"
-RUSTBGPD = "ghcr.io/lance0/rustbgpd:0.90.2@sha256:e0eb1e0639eea17dd4e17e3350a724b078d41a12d4c3bab6412f12e00d3f17f1"
+TARGET = "0.33.0"
+SOURCE = "0.32.0"
+SOURCE_SCHEMA = 46
+TARGET_SCHEMA = 47
+COPY = "prefixd_before_0_33_0"
+RUSTBGPD = "ghcr.io/lance0/rustbgpd:0.90.3@sha256:afb60700cb4b387ea9207658570bc4879743f8376d6d88813420a138cc37147a"
 REGISTRY_IMAGE = "registry:2"
 
-# Exact published v0.31.1 manifest.  The release policy parser validates every
+# Exact published v0.32.0 manifest. The release policy parser validates every
 # field; tests never edit this copy.
 PUBLISHED_SOURCE = {
     "schema": "prefixd.release-manifest/v1",
     "release": {
         "repository": "lance0/prefixd",
-        "version": "0.31.1",
-        "tag": "v0.31.1",
-        "commit": "bba568915cd548d4481c49a97825213da13c1905",
-        "channel": "stable",
-    },
-    "signing": {
-        "kind": "sigstore-keyless",
-        "issuer": "https://token.actions.githubusercontent.com",
-        "repository": "lance0/prefixd",
-        "workflow": ".github/workflows/release.yml",
-    },
-    "images": {
-        "controller": {
-            "repository": "ghcr.io/lance0/prefixd",
-            "index_digest": "sha256:b71c505de159f3834b6a0ba4a847f65c718e68f907ce87d404c73e457ae85109",
-        },
-        "dashboard": {
-            "repository": "ghcr.io/lance0/prefixd-dashboard",
-            "index_digest": "sha256:f0edec65e30f4d98be27ba3b856e3da55f3c27e44a8523b72c2ecc28f7dde1f9",
-        },
-    },
-    "platforms": ["linux/amd64", "linux/arm64"],
-    "artifacts": {
-        "prefixd-linux-amd64.tar.gz": "sha256:7ac242ee253fca6aa7e73e20a1c46e0373dad9c838210c523f4908b018cc44b6",
-        "prefixd-linux-arm64.tar.gz": "sha256:c1b453c5048013608b2730f61ca43bfad9026ee4c5c7793f3c0091a7c0d5c57c",
-        "prefixd-sbom.cdx.json": "sha256:19c4b7ad8d85fd5fdb42ea78a407ba9b19787b1204c0337602b620d17e7adeb4",
-    },
-    "speaker": {
-        "rustbgpd": {"minimum_version": "0.88.0", "qualified_versions": ["0.88.0", "0.90.0"]}
-    },
-    "upgrades": [
-        {
-            "from": "0.31.0",
-            "guide": "https://github.com/lance0/prefixd/blob/v0.31.1/docs/how-to/upgrading.md#v0310--0311",
-            "migration": {"kind": "none", "schema_before": 39, "schema_after": 39},
-        },
-        {
-            "from": "0.30.0",
-            "guide": "https://github.com/lance0/prefixd/blob/v0.31.1/docs/how-to/upgrading.md#v0300--0311",
-            "migration": {"kind": "one_way", "schema_before": 28, "schema_after": 39},
-        },
-    ],
-}
-OLD_CONTROLLER = (
-    PUBLISHED_SOURCE["images"]["controller"]["repository"]
-    + "@"
-    + PUBLISHED_SOURCE["images"]["controller"]["index_digest"]
-)
-OLD_DASHBOARD = (
-    PUBLISHED_SOURCE["images"]["dashboard"]["repository"]
-    + "@"
-    + PUBLISHED_SOURCE["images"]["dashboard"]["index_digest"]
-)
-
-# Published v0.32.0 source manifest. Digests and commit are read from the
-# locally verified published images; artifacts are not fetched by the lab.
-NEXT_SOURCE = "0.32.0"
-NEXT_TARGET = "0.33.0"
-NEXT_SOURCE_SCHEMA = 46
-NEXT_TARGET_SCHEMA = 47
-NEXT_COPY = "prefixd_before_0_33_0"
-PUBLISHED_SOURCE_032 = {
-    "schema": "prefixd.release-manifest/v1",
-    "release": {
-        "repository": "lance0/prefixd",
-        "version": NEXT_SOURCE,
-        "tag": f"v{NEXT_SOURCE}",
+        "version": "0.32.0",
+        "tag": "v0.32.0",
         "commit": "44b079cc794f485840aa2f957a5da7f546c248f3",
         "channel": "stable",
     },
@@ -162,7 +99,7 @@ PUBLISHED_SOURCE_032 = {
     "speaker": {
         "rustbgpd": {
             "minimum_version": "0.88.0",
-            "qualified_versions": ["0.88.0", "0.90.0", "0.90.2"],
+            "qualified_versions": ["0.88.0", "0.90.3"],
         }
     },
     "upgrades": [
@@ -171,22 +108,17 @@ PUBLISHED_SOURCE_032 = {
             "guide": "https://github.com/lance0/prefixd/blob/v0.32.0/docs/how-to/upgrading.md#v0311--0320",
             "migration": {"kind": "one_way", "schema_before": 39, "schema_after": 46},
         },
-        {
-            "from": "0.31.0",
-            "guide": "https://github.com/lance0/prefixd/blob/v0.32.0/docs/how-to/upgrading.md#v0310--0320",
-            "migration": {"kind": "one_way", "schema_before": 28, "schema_after": 46},
-        },
     ],
 }
-NEXT_OLD_CONTROLLER = (
-    PUBLISHED_SOURCE_032["images"]["controller"]["repository"]
+OLD_CONTROLLER = (
+    PUBLISHED_SOURCE["images"]["controller"]["repository"]
     + "@"
-    + PUBLISHED_SOURCE_032["images"]["controller"]["index_digest"]
+    + PUBLISHED_SOURCE["images"]["controller"]["index_digest"]
 )
-NEXT_OLD_DASHBOARD = (
-    PUBLISHED_SOURCE_032["images"]["dashboard"]["repository"]
+OLD_DASHBOARD = (
+    PUBLISHED_SOURCE["images"]["dashboard"]["repository"]
     + "@"
-    + PUBLISHED_SOURCE_032["images"]["dashboard"]["index_digest"]
+    + PUBLISHED_SOURCE["images"]["dashboard"]["index_digest"]
 )
 
 FIXED_NAMES = [
@@ -392,20 +324,14 @@ class Lab:
         commit,
         controller_tag,
         dashboard_tag,
-        next_controller_tag=None,
-        next_dashboard_tag=None,
     ):
         self.root = root
         self.dir = root / "manifests"
         self.dir.mkdir(mode=0o700, parents=True)
-        self.next_dir = root / "next-manifests"
-        self.next_dir.mkdir(mode=0o700, parents=True)
         self.registry = registry
         self.commit = commit
         self.controller_tag = controller_tag
         self.dashboard_tag = dashboard_tag
-        self.next_controller_tag = next_controller_tag
-        self.next_dashboard_tag = next_dashboard_tag
         self.reached = self.dir / "reached"
 
     def build(self):
@@ -419,98 +345,53 @@ class Lab:
         self.dashboard_ref = f"{self.registry.authority}/prefixd-dashboard@{dashboard_digest}"
         self.controller_digest = controller_digest
         self.dashboard_digest = dashboard_digest
-        if self.next_controller_tag:
-            next_controller_digest = self.registry.push(
-                self.next_controller_tag, "prefixd", f"apply-lab-next-{self.registry.run_id}"
-            )
-            next_dashboard_digest = self.registry.push(
-                self.next_dashboard_tag,
-                "prefixd-dashboard",
-                f"apply-lab-next-{self.registry.run_id}",
-            )
-            self.next_controller_ref = f"{self.registry.authority}/prefixd@{next_controller_digest}"
-            self.next_dashboard_ref = (
-                f"{self.registry.authority}/prefixd-dashboard@{next_dashboard_digest}"
-            )
-            next_source = copy.deepcopy(PUBLISHED_SOURCE_032)
-            (self.next_dir / f"v{NEXT_SOURCE}.json").write_text(
-                json.dumps(next_source, indent=2) + "\n"
-            )
-            next_target = copy.deepcopy(PUBLISHED_SOURCE_032)
-            next_target["release"]["version"] = NEXT_TARGET
-            next_target["release"]["tag"] = f"v{NEXT_TARGET}"
-            next_target["release"]["commit"] = self.commit
-            next_target["images"]["controller"]["index_digest"] = next_controller_digest
-            next_target["images"]["dashboard"]["index_digest"] = next_dashboard_digest
-            next_target["speaker"]["rustbgpd"]["qualified_versions"] = [
-                "0.88.0",
-                "0.90.0",
-                "0.90.2",
-            ]
-            next_target["upgrades"] = [
-                {
-                    "from": NEXT_SOURCE,
-                    "guide": f"https://github.com/lance0/prefixd/blob/v{NEXT_TARGET}/docs/how-to/upgrading.md#v0320--0330",
-                    "migration": {
-                        "kind": "one_way",
-                        "schema_before": NEXT_SOURCE_SCHEMA,
-                        "schema_after": NEXT_TARGET_SCHEMA,
-                    },
-                }
-            ]
-            (self.next_dir / f"v{NEXT_TARGET}.json").write_text(
-                json.dumps(next_target, indent=2) + "\n"
-            )
-            self.next_old_controller_id = image_id(NEXT_OLD_CONTROLLER)
-            self.next_old_dashboard_id = image_id(NEXT_OLD_DASHBOARD)
-            self.next_controller_id = image_id(self.next_controller_ref)
-            self.next_dashboard_id = image_id(self.next_dashboard_ref)
-            require(self.next_old_controller_id, "published v0.32.0 controller image is not local")
-            require(self.next_old_dashboard_id, "published v0.32.0 dashboard image is not local")
-            require(self.next_controller_id, "pushed next controller image is not local")
-            require(self.next_dashboard_id, "pushed next dashboard image is not local")
         source = copy.deepcopy(PUBLISHED_SOURCE)
-        (self.dir / "v0.31.1.json").write_text(json.dumps(source, indent=2) + "\n")
+        (self.dir / f"v{SOURCE}.json").write_text(json.dumps(source, indent=2) + "\n")
         target = copy.deepcopy(PUBLISHED_SOURCE)
         target["release"]["version"] = TARGET
         target["release"]["tag"] = f"v{TARGET}"
         target["release"]["commit"] = self.commit
         target["images"]["controller"]["index_digest"] = controller_digest
         target["images"]["dashboard"]["index_digest"] = dashboard_digest
-        target["speaker"]["rustbgpd"]["qualified_versions"] = ["0.88.0", "0.90.0", "0.90.2"]
+        policy = json.loads((ROOT / "release/upgrades.json").read_text())
+        speaker = policy["rustbgpd"]
+        target["speaker"]["rustbgpd"] = {
+            "minimum_version": speaker["minimum"],
+            "qualified_versions": speaker["qualified"],
+        }
+        paths = policy["releases"][TARGET]["upgrades"]
+        path = next(p for p in paths if p["from"] == SOURCE)
         target["upgrades"] = [
             {
                 "from": SOURCE,
-                "guide": f"https://github.com/lance0/prefixd/blob/v{TARGET}/docs/how-to/upgrading.md#v0311--0320",
-                "migration": {"kind": "one_way", "schema_before": 39, "schema_after": 46},
+                "guide": f"https://github.com/lance0/prefixd/blob/v{TARGET}/{path['guide']}",
+                "migration": {**path["migration"], "schema_after": TARGET_SCHEMA},
             }
         ]
-        (self.dir / "v0.32.0.json").write_text(json.dumps(target, indent=2) + "\n")
+        (self.dir / f"v{TARGET}.json").write_text(json.dumps(target, indent=2) + "\n")
         self.old_controller_id = image_id(OLD_CONTROLLER)
         self.old_dashboard_id = image_id(OLD_DASHBOARD)
         self.new_controller_id = image_id(self.controller_ref)
         self.new_dashboard_id = image_id(self.dashboard_ref)
-        require(self.old_controller_id, "published v0.31.1 controller image is not local")
-        require(self.old_dashboard_id, "published v0.31.1 dashboard image is not local")
-        require(self.new_controller_id, "pushed branch controller image is not local")
-        require(self.new_dashboard_id, "pushed branch dashboard image is not local")
+        require(self.old_controller_id, "published v0.32.0 controller image is not local")
+        require(self.old_dashboard_id, "published v0.32.0 dashboard image is not local")
+        require(self.new_controller_id, "pushed 0.33.0 controller image is not local")
+        require(self.new_dashboard_id, "pushed 0.33.0 dashboard image is not local")
 
-    def env(self, barrier=None, next_lab=False):
+    def env(self, barrier=None):
         env = clean_env()
-        env["PREFIXD_UPDATE_LAB"] = str(self.next_dir if next_lab else self.dir)
+        env["PREFIXD_UPDATE_LAB"] = str(self.dir)
         env["PREFIXD_UPDATE_REGISTRY"] = self.registry.authority
         if barrier:
             env["PREFIXD_UPDATE_BARRIER"] = barrier
         return env
 
     def reached_path(self):
-        next_lab = getattr(getattr(self, "current", None), "next_lab", False)
-        return (self.next_dir if next_lab else self.dir) / "reached"
+        return self.dir / "reached"
 
     def clear_reached(self):
-        for path in (self.dir / "reached", self.next_dir / "reached"):
-            with contextlib.suppress(FileNotFoundError):
-                path.unlink()
+        with contextlib.suppress(FileNotFoundError):
+            (self.dir / "reached").unlink()
 
     def wait_reached(self, step, timeout=90):
         def check():
@@ -689,23 +570,15 @@ class Stack:
         *,
         tmpfs_mb=None,
         source=SOURCE,
-        next_lab=False,
         https=False,
         nginx=None,
     ):
-        self.next_lab = next_lab
-        if next_lab:
-            self.source = NEXT_SOURCE
-            self.target = NEXT_TARGET
-            self.source_schema = NEXT_SOURCE_SCHEMA
-            self.target_schema = NEXT_TARGET_SCHEMA
-            self.copy = NEXT_COPY
-        else:
-            self.source = source
-            self.target = TARGET
-            self.source_schema = 39
-            self.target_schema = 46
-            self.copy = COPY
+        self.source = source
+        self.target = TARGET
+        self.source_schema = SOURCE_SCHEMA if source == SOURCE else {"0.31.0": 39}.get(source)
+        require(self.source_schema is not None, f"unknown source release: {source}")
+        self.target_schema = TARGET_SCHEMA
+        self.copy = COPY
         self.https = https
         self.ca_cert = None
         self.ctx = ctx
@@ -735,25 +608,19 @@ class Stack:
         )
 
     def old_controller_id(self):
-        lab = self.ctx.lab
-        return lab.next_old_controller_id if self.next_lab else lab.old_controller_id
+        return self.ctx.lab.old_controller_id
 
     def old_dashboard_id(self):
-        lab = self.ctx.lab
-        return lab.next_old_dashboard_id if self.next_lab else lab.old_dashboard_id
+        return self.ctx.lab.old_dashboard_id
 
     def new_controller_id(self):
-        lab = self.ctx.lab
-        return lab.next_controller_id if self.next_lab else lab.new_controller_id
+        return self.ctx.lab.new_controller_id
 
     def new_dashboard_id(self):
-        lab = self.ctx.lab
-        return lab.next_dashboard_id if self.next_lab else lab.new_dashboard_id
+        return self.ctx.lab.new_dashboard_id
 
     def new_image_refs(self):
         lab = self.ctx.lab
-        if self.next_lab:
-            return [lab.next_controller_ref, lab.next_dashboard_ref]
         return [lab.controller_ref, lab.dashboard_ref]
 
     def ingress_context(self):
@@ -807,12 +674,9 @@ class Stack:
         self.ca_cert = cert
 
     def controller_image_ref(self):
-        lab = self.ctx.lab
-        return lab.next_controller_ref if self.next_lab else lab.controller_ref
+        return self.ctx.lab.controller_ref
 
     def sampler_binary(self):
-        if self.next_lab:
-            return self.ctx.next_sampler
         return self.ctx.sampler
 
     @property
@@ -996,9 +860,6 @@ class Stack:
         self.secrets.add(password)
 
         def source_image(role):
-            if self.next_lab:
-                image = PUBLISHED_SOURCE_032["images"][role]
-                return f"{image['repository']}@{image['index_digest']}"
             image = PUBLISHED_SOURCE["images"][role]
             if self.source != SOURCE:
                 return f"{image['repository']}:{self.source}"
@@ -1010,7 +871,7 @@ class Stack:
             + ("COMPOSE_FILE=docker-compose.yml:docker-compose.https.yml\n" if self.https else "")
             + f"PREFIXD_POSTGRES_MAJOR={self.major}\n"
             f"POSTGRES_PASSWORD={password}\n"
-            "# speaker on the qualified 0.90.2 build\n"
+            "# keep the installed speaker across the controller upgrade\n"
             f"PREFIXD_RUSTBGPD_IMAGE={RUSTBGPD}\n"
             "# published release images; updated by prefixdctl update apply\n"
             f"PREFIXD_IMAGE={source_image('controller')}\n"
@@ -1699,7 +1560,6 @@ class ApplyRun:
         api_override=None,
     ):
         self.stack = stack
-        self.next_lab = stack.next_lab
         self.barrier = barrier
         self.answers = list(answers) if answers is not None else [stack.target + "\n"] * 4
         self.answered = 0
@@ -1707,7 +1567,7 @@ class ApplyRun:
         self.err_parts = []
         self.lock = threading.Lock()
         ctx = stack.ctx
-        env = ctx.lab.env(barrier=barrier, next_lab=self.next_lab)
+        env = ctx.lab.env(barrier=barrier)
         env["HOME"] = str(stack.project)
         if stack.https:
             env["SSL_CERT_FILE"] = str(stack.ca_cert)
@@ -1716,7 +1576,7 @@ class ApplyRun:
         if path_prefix:
             env["PATH"] = str(path_prefix) + os.pathsep + env.get("PATH", "/usr/bin:/bin")
         api = api_override or getattr(stack, "ingress", stack.api_base)
-        pctl = ctx.next_pctl if self.next_lab else ctx.pctl
+        pctl = ctx.pctl
         base = [str(pctl), "--api", api, "--token-file", str(stack.cli_token_path())]
         if command == "apply":
             cmd = [*base, "update", "apply", stack.target, *args]
@@ -1858,6 +1718,9 @@ def assert_confirmation(text, stack):
         "confirmation misses automatic rollback sentence",
     )
     require(f"Type {target} to start" in text, "confirmation prompt missing")
+    before = [line for line in low.splitlines() if "before you continue:" in line]
+    require(any("router_session_down" in line and "detail" in line for line in before), text)
+    require(not any("stop" in line or "back up" in line for line in before), text)
     assert_no_secrets(stack, text, "apply stdout")
 
 
@@ -1964,10 +1827,13 @@ def assert_storage_and_rules_after_happy(stack, before, seed, out):
     )
     require(COPY in oids, f"copy {COPY} is missing: {oids}")
     require(oids[COPY] != oids["prefixd"], "copy shares the live database oid")
-    require(stack.schema() == 46, f"live schema is {stack.schema()}, expected 46")
     require(
-        stack.sql("SELECT max(version) FROM schema_migrations", db=COPY) == "39",
-        "copy is not at schema 39",
+        stack.schema() == TARGET_SCHEMA,
+        f"live schema is {stack.schema()}, expected {TARGET_SCHEMA}",
+    )
+    require(
+        stack.sql("SELECT max(version) FROM schema_migrations", db=COPY) == str(SOURCE_SCHEMA),
+        f"copy is not at schema {SOURCE_SCHEMA}",
     )
     ready = stack.sql("SELECT count(*) FROM controller_ready")
     require(ready and int(ready) >= 1, "controller_ready row missing after upgrade")
@@ -2022,7 +1888,7 @@ def assert_storage_and_rules_after_happy(stack, before, seed, out):
     )
     # Lease re-adds are sent only for rules observed unchanged at the speaker.
     stack.note(f"0 repairs, {int(metrics['prefixd_lease_readds_total'])} unchanged lease re-adds")
-    for phrase in ("Done.", "prefixd 0.32.0 is running"):
+    for phrase in ("Done.", f"prefixd {TARGET} is running"):
         require(phrase in out, f"success output missing {phrase!r}")
     assert_no_secrets(stack, out, "apply output")
     if stack.state_path().exists():
@@ -2157,7 +2023,7 @@ def apply_happy(ctx, major):
         stack.monitor.stop()
         out = run.stdout
         assert_confirmation(out, stack)
-        require("prefixd 0.32.0 is running" in out, "missing success line")
+        require(f"prefixd {TARGET} is running" in out, "missing success line")
         require(COPY in out or "old copy" in out.lower(), "output misses old copy")
         wait_first_reconciliation(stack)
         wait_for(
@@ -2226,7 +2092,7 @@ def plan_case(ctx, major):
             "plan did not verify both configurations",
         )
         require(
-            re.search(r"Database schema: 39 to 46", out),
+            re.search(rf"Database schema: {SOURCE_SCHEMA} to {TARGET_SCHEMA}", out),
             "plan did not show the database migration evidence",
         )
         assert_no_secrets(stack, out, "plan output")
@@ -2303,7 +2169,7 @@ def refusal_case(ctx, major):
             code = run.wait(timeout=120)
             out = run.stdout + run.stderr
             require(code == 7 and "speaker in prefixd.yaml" in out, out)
-            require("other.sock" not in out and "Type 0.32.0" not in out, out)
+            require("other.sock" not in out and f"Type {TARGET}" not in out, out)
             require(not stack.state_path().exists() and stack.db_oids() == before["oids"], out)
             require(not (stack.project / "prefixd-backup").exists(), out)
             require(stack.env_path().read_text() == before["env"], out)
@@ -2325,7 +2191,8 @@ def refusal_case(ctx, major):
         require(code == 7, f"wrong confirmation exited {code}\n{out}")
         require(stack.env_path().read_text() == before["env"], "abort changed .env")
         require(
-            stack.schema() == 39 and stack.container_snapshot("prefixd-rustbgpd")["running"],
+            stack.schema() == SOURCE_SCHEMA
+            and stack.container_snapshot("prefixd-rustbgpd")["running"],
             "abort changed the running stack",
         )
         # With active leases, unknown speaker state is a hard refusal.
@@ -2361,16 +2228,52 @@ def refusal_case(ctx, major):
 # --------------------------------------------------------------------------
 
 
-def inject_migration_failure(stack):
-    """Make migration 041 fail via a statement trigger after the copy exists."""
-    require(stack.schema() == 39, f"live schema is {stack.schema()} before migration injection")
+def inject_ready_failure(stack):
+    """Fail only the target version before readiness; the old version can still write."""
     stack.sql(
-        "CREATE OR REPLACE FUNCTION prefixd_lab_fail() RETURNS trigger "
-        "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'lab migration failure'; END $$; "
-        "CREATE TRIGGER prefixd_lab_fail BEFORE UPDATE ON operations_incidents "
-        "FOR EACH STATEMENT EXECUTE FUNCTION prefixd_lab_fail();"
+        "CREATE OR REPLACE FUNCTION prefixd_lab_ready_fail() RETURNS trigger "
+        "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'lab readiness failure'; END $$; "
+        "DROP TRIGGER IF EXISTS prefixd_lab_ready_fail ON controller_ready; "
+        "CREATE TRIGGER prefixd_lab_ready_fail BEFORE INSERT OR UPDATE ON controller_ready "
+        f"FOR EACH ROW WHEN (NEW.version = '{TARGET}') "
+        "EXECUTE FUNCTION prefixd_lab_ready_fail();"
     )
-    stack.note("injected migration 041 failure trigger on live database")
+    stack.note(f"injected {TARGET} readiness failure trigger on live database")
+
+
+def inject_migration_failure(stack):
+    """Let migration 047 commit, then block target readiness so rollback swaps."""
+    require(
+        stack.schema() == SOURCE_SCHEMA,
+        f"live schema is {stack.schema()} before migration injection",
+    )
+    inject_ready_failure(stack)
+
+
+def inject_migration_abort(stack):
+    """Fail migration 047 before it commits, leaving the copy path unused."""
+    require(
+        stack.schema() == SOURCE_SCHEMA,
+        f"live schema is {stack.schema()} before migration abort injection",
+    )
+    stack.sql(
+        "CREATE OR REPLACE FUNCTION prefixd_lab_migration_fail() RETURNS trigger "
+        "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'lab migration 047 failure'; END $$; "
+        "DROP TRIGGER IF EXISTS prefixd_lab_migration_fail ON schema_migrations; "
+        "CREATE TRIGGER prefixd_lab_migration_fail BEFORE INSERT ON schema_migrations "
+        f"FOR EACH ROW WHEN (NEW.version = {TARGET_SCHEMA}) "
+        "EXECUTE FUNCTION prefixd_lab_migration_fail();"
+    )
+    stack.note("injected migration 047 failure trigger on live database")
+
+
+def clear_triggers(stack):
+    stack.sql(
+        "DROP TRIGGER IF EXISTS prefixd_lab_migration_fail ON schema_migrations; "
+        "DROP FUNCTION IF EXISTS prefixd_lab_migration_fail(); "
+        "DROP TRIGGER IF EXISTS prefixd_lab_ready_fail ON controller_ready; "
+        "DROP FUNCTION IF EXISTS prefixd_lab_ready_fail();"
+    )
 
 
 def inject_acknowledged_audit(stack, marker):
@@ -2456,7 +2359,7 @@ def back_failure_case(ctx, major, mode):
             run = ApplyRun(stack, [], barrier="pinned")
             lab = stack.ctx.lab
             lab.wait_reached("pinned")
-            inject_migration_failure(stack)
+            inject_migration_abort(stack)
             lab.release("pinned")
             code = run.wait(timeout=420)
         elif mode in ("exits", "hang"):
@@ -2470,12 +2373,12 @@ def back_failure_case(ctx, major, mode):
                     "ALTER DATABASE prefixd SET default_transaction_read_only = on", db="postgres"
                 )
             else:
-                # Make migration 040 sleep inside the new controller's own
+                # Make migration 047 sleep inside the new controller's own
                 # session. It keeps the migration lock after the controller is
                 # stopped, exactly as a long statement of a lost client does.
                 stack.sql(
                     "CREATE OR REPLACE FUNCTION prefixd_lab_slow_migration() RETURNS trigger "
-                    "LANGUAGE plpgsql AS $$ BEGIN IF NEW.version = 40 THEN "
+                    f"LANGUAGE plpgsql AS $$ BEGIN IF NEW.version = {TARGET_SCHEMA} THEN "
                     "PERFORM pg_sleep(180); END IF; RETURN NEW; END $$; "
                     "CREATE TRIGGER prefixd_lab_slow_migration BEFORE INSERT "
                     "ON schema_migrations FOR EACH ROW "
@@ -2524,7 +2427,7 @@ def back_failure_case(ctx, major, mode):
         )
         # Old images, old configuration, old schema, same rules and deadlines.
         require(pins_kind(stack, before) == "old", ".env does not hold the old pins after rollback")
-        require(stack.schema() == 39, f"schema after rollback is {stack.schema()}")
+        require(stack.schema() == SOURCE_SCHEMA, f"schema after rollback is {stack.schema()}")
         assert_active_rules_survive(stack, before, seed)
         oids = stack.db_oids()
         require("prefixd" in oids, "live database missing after rollback")
@@ -2548,7 +2451,8 @@ def back_failure_case(ctx, major, mode):
         else:
             # No swap was needed because the old version knew all committed migrations.
             require(
-                stack.sql("SELECT count(*) FROM schema_migrations WHERE version > 39") == "0",
+                stack.sql(f"SELECT count(*) FROM schema_migrations WHERE version > {SOURCE_SCHEMA}")
+                == "0",
                 "live database gained newer migrations without a swap",
             )
         # Dashboard was not replaced before the new version became ready.
@@ -2628,7 +2532,7 @@ def both_fail_case(ctx, major, *, late=False):
         require("Tested backup" in out, "both-fail output misses the tested backup path")
         assert_no_secrets(stack, out, "both-fail output")
         require(pins_kind(stack, before) == "old", "both-fail pins are not old")
-        require(stack.schema() == 39, "both-fail did not restore the old schema")
+        require(stack.schema() == SOURCE_SCHEMA, "both-fail did not restore the old schema")
         oids = stack.db_oids()
         failed = [name for name in oids if name.startswith("prefixd_failed_")]
         require(
@@ -2653,7 +2557,10 @@ def ready_then_dies_case(ctx, major):
         lab = stack.ctx.lab
         lab.wait_reached("dashboard")
         # The new version is ready before the dashboard step is reached.
-        require(stack.schema() == 46, "dashboard barrier reached before migration completed")
+        require(
+            stack.schema() == TARGET_SCHEMA,
+            "dashboard barrier reached before migration completed",
+        )
         ready_row = stack.sql("SELECT count(*) FROM controller_ready")
         require(ready_row and int(ready_row) >= 1, "dashboard barrier reached without ready row")
         time.sleep(1.0)
@@ -2672,12 +2579,15 @@ def ready_then_dies_case(ctx, major):
             "ready-then-dies output missing named state",
         )
         require(
-            not re.search(r"running again with your data|Going back to 0\.31\.1", out),
+            not re.search(rf"running again with your data|Going back to {re.escape(SOURCE)}", out),
             "ready-then-dies went back after the new version was ready",
         )
         assert_no_secrets(stack, out, "ready-then-dies output")
         require(pins_kind(stack, before) == "new", "ready-then-dies changed .env back to old pins")
-        require(stack.schema() == 46, "ready-then-dies lost the migrated database")
+        require(
+            stack.schema() == TARGET_SCHEMA,
+            "ready-then-dies lost the migrated database",
+        )
         oids = stack.db_oids()
         require(
             oids.get("prefixd") == before["oids"].get("prefixd"),
@@ -2705,7 +2615,9 @@ def ready_then_dies_case(ctx, major):
         wait_new_running(stack, timeout=180)
         require(not stack.state_path().exists(), "back after ready left the journal")
         require(
-            not re.search(r"running again with your data|Going back to 0\.31\.1", back_out),
+            not re.search(
+                rf"running again with your data|Going back to {re.escape(SOURCE)}", back_out
+            ),
             "back after ready went back to the old version",
         )
         require(
@@ -2716,7 +2628,7 @@ def ready_then_dies_case(ctx, major):
             not any(name.startswith("prefixd_failed_") for name in stack.db_oids()),
             "back after ready swapped the database",
         )
-        require(stack.schema() == 46, "back after ready changed the migrated schema")
+        require(stack.schema() == TARGET_SCHEMA, "back after ready changed the migrated schema")
         require(pins_kind(stack, before) == "new", "back after ready restored old pins")
 
 
@@ -2740,7 +2652,7 @@ def concurrent_case(ctx, major):
         lab.release("copied")
         code1 = run1.wait(timeout=360)
         require(code1 == 0, f"first apply exited {code1}\n{run1.stdout}")
-        require(stack.schema() == 46, "first apply did not finish")
+        require(stack.schema() == TARGET_SCHEMA, "first apply did not finish")
         assert_no_secrets(stack, run1.stdout, "first apply output")
         assert_active_rules_survive(stack, before, seed)
 
@@ -2769,8 +2681,8 @@ def signals_case(ctx, major):
         code = run.wait(timeout=360)
         stack.monitor.stop()
         require(code == 0, f"signals run exited {code}\n{run.stdout}\n{run.stderr}")
-        require("prefixd 0.32.0 is running" in run.stdout, "signals run did not finish")
-        require(stack.schema() == 46, "signals run did not migrate")
+        require(f"prefixd {TARGET} is running" in run.stdout, "signals run did not finish")
+        require(stack.schema() == TARGET_SCHEMA, "signals run did not migrate")
         assert_no_secrets(stack, run.stdout, "signals output")
         assert_active_rules_survive(stack, before, seed)
 
@@ -2821,7 +2733,7 @@ def disk_full_case(ctx, major):
             any(int(free) < int(required) for free, required in measurements),
             f"disk-full output misses the actual free and required bytes: {out[-1200:]}",
         )
-        require(stack.schema() == 39, "disk-full changed the live schema")
+        require(stack.schema() == SOURCE_SCHEMA, "disk-full changed the live schema")
         oids = stack.db_oids()
         require(COPY not in oids, "disk-full kept a copy after the copy failed")
         require(
@@ -2837,7 +2749,7 @@ def disk_full_case(ctx, major):
         run2 = ApplyRun(stack, [])
         code2 = run2.wait(timeout=420)
         require(code2 == 0, f"apply after freeing disk exited {code2}\n{run2.stdout}")
-        require(stack.schema() == 46, "apply after freeing disk did not migrate")
+        require(stack.schema() == TARGET_SCHEMA, "apply after freeing disk did not migrate")
 
 
 def write_slow_docker(work_root, real_docker):
@@ -2882,7 +2794,7 @@ def slow_docker_case(ctx, major):
         stack.monitor.stop()
         require(code == 0, f"slow-docker exited {code}\n{run.stdout}\n{run.stderr}")
         assert_no_secrets(stack, run.stdout, "slow-docker output")
-        require(stack.schema() == 46, "slow-docker did not finish migration")
+        require(stack.schema() == TARGET_SCHEMA, "slow-docker did not finish migration")
         require(COPY in stack.db_oids(), "slow-docker lost the copy")
         assert_active_rules_survive(stack, before, seed)
         events = stack.monitor.snapshot()
@@ -2913,7 +2825,7 @@ def speaker_restart_case(ctx, major):
         run = ApplyRun(stack, [])
         code = run.wait(timeout=420)
         require(code == 0, f"speaker-restart apply exited {code}\n{run.stdout}\n{run.stderr}")
-        require(stack.schema() == 46, "speaker-restart apply did not migrate")
+        require(stack.schema() == TARGET_SCHEMA, "speaker-restart apply did not migrate")
         wait_new_running(stack)
         # New controller restores the active rules from the database.
         prefixes = {victim + "/32" for victim in seed["victims"]}
@@ -2932,7 +2844,7 @@ def speaker_restart_case(ctx, major):
 
 def stale_copy_recovery(stack, seed):
     # The old controller can acknowledge new work even after the last copy.
-    # Fail a migration on retry: a swap to the first copy loses this rule.
+    # Fail readiness after migration on retry: a swap to the first copy loses this rule.
     wait_old_running(stack)
     victim, rule = stack.add_short_rule(1800)
     seed["victims"][victim] = rule
@@ -3014,7 +2926,7 @@ def env_changed_case(ctx, major):
             not any(name.startswith("prefixd_failed_") for name in stack.db_oids()),
             "env-changed swapped the database",
         )
-        require(stack.schema() == 39, "env-changed changed the live schema")
+        require(stack.schema() == SOURCE_SCHEMA, "env-changed changed the live schema")
         wait_old_running(stack, timeout=10)
         require(
             any(
@@ -3031,7 +2943,7 @@ def env_changed_case(ctx, major):
         run2 = ApplyRun(stack, [])
         code2 = run2.wait(timeout=420)
         require(code2 == 0, f"retry after restoring .env exited {code2}\n{run2.stdout}")
-        require(stack.schema() == 46, "retry after restoring .env did not migrate")
+        require(stack.schema() == TARGET_SCHEMA, "retry after restoring .env did not migrate")
 
 
 def old_session_write(stack, kind):
@@ -3204,8 +3116,11 @@ def old_write_case(ctx, major, kind, clock=None):
         require(code != 0 and "No swap." in out, f"{kind} not detected: {out[-900:]}")
         if clock:
             require(f"matches live data in {table}. No swap." in out, out)
-        require(stack.schema() == 40 and stack.db_oids() == oids, "migration did not stop in place")
-        stack.sql("DROP TRIGGER prefixd_lab_fail ON operations_incidents")
+        require(
+            stack.schema() == TARGET_SCHEMA and stack.db_oids() == oids,
+            "migration did not stop in place",
+        )
+        clear_triggers(stack)
         next_apply(stack)
         wait_new_running(stack)
         require(stack.db_oids()["prefixd"] == oids["prefixd"], "live OID changed")
@@ -3246,8 +3161,8 @@ def env_live_data_case(ctx, major):
             "acknowledged audit row lost",
         )
         assert_active_rules_survive(stack, before, seed)
-        # Remove only the migration fault. The acknowledged row must survive.
-        stack.sql("DROP TRIGGER prefixd_lab_fail ON operations_incidents")
+        # Remove only the readiness fault. The acknowledged row must survive.
+        clear_triggers(stack)
         forward = ApplyRun(stack, [])
         forward.check_exit(0)
         wait_new_running(stack)
@@ -3287,7 +3202,7 @@ def current_schema_or_none(stack):
 def kill_at_row(stack, row):
     spec = ROW_SPECS[row]
     steps = spec["barrier"].split(",")
-    run = ApplyRun(stack, [], barrier=spec["barrier"], answers=["0.32.0\n"] * 4)
+    run = ApplyRun(stack, [], barrier=spec["barrier"], answers=[f"{TARGET}\n"] * 4)
     lab = stack.ctx.lab
     for step in steps:
         lab.wait_reached(step, timeout=180)
@@ -3317,7 +3232,8 @@ def assert_killed_state(stack, before, seed, row):
             f"{row}: old controller is not running",
         )
         require(
-            schema == 39 and not copy_exists and not failed, f"{row}: database changed unexpectedly"
+            schema == SOURCE_SCHEMA and not copy_exists and not failed,
+            f"{row}: database changed unexpectedly",
         )
         require(
             oids.get("prefixd") == before["oids"].get("prefixd"), f"{row}: live database changed"
@@ -3331,7 +3247,7 @@ def assert_killed_state(stack, before, seed, row):
             "stopped: controller should be stopped on the old image",
         )
         require(
-            schema == 39 and not copy_exists and not failed,
+            schema == SOURCE_SCHEMA and not copy_exists and not failed,
             "stopped: copy or schema changed too early",
         )
     elif row == "copied":
@@ -3343,7 +3259,10 @@ def assert_killed_state(stack, before, seed, row):
             "copied: controller should be stopped on the old image",
         )
         require(copy_exists, "copied: copy database missing")
-        require(not failed and schema == 39, "copied: live database or failed name changed")
+        require(
+            not failed and schema == SOURCE_SCHEMA,
+            "copied: live database or failed name changed",
+        )
     elif row == "final":
         require(pins == "old", "final: pins should not be written before the final barrier")
         require(
@@ -3353,7 +3272,8 @@ def assert_killed_state(stack, before, seed, row):
             "final: controller changed before pins",
         )
         require(
-            copy_exists and not failed and schema == 39, "final: final copy or database state wrong"
+            copy_exists and not failed and schema == SOURCE_SCHEMA,
+            "final: final copy or database state wrong",
         )
     elif row == "pinned":
         require(pins == "new", "pinned: new pins missing")
@@ -3363,7 +3283,10 @@ def assert_killed_state(stack, before, seed, row):
             and controller["image_id"] == before["controller"]["image_id"],
             "pinned: controller should still be the stopped old container",
         )
-        require(copy_exists and not failed and schema == 39, "pinned: copy or schema wrong")
+        require(
+            copy_exists and not failed and schema == SOURCE_SCHEMA,
+            "pinned: copy or schema wrong",
+        )
     elif row == "starting":
         require(pins == "new", "starting: new pins missing")
         require(
@@ -3389,6 +3312,10 @@ def assert_killed_state(stack, before, seed, row):
             oids.get("prefixd") == before["oids"].get("prefixd"),
             "rollback: swapped before the rollback barrier",
         )
+        require(
+            schema == TARGET_SCHEMA,
+            "rollback: migration 047 did not commit before readiness failed",
+        )
         require(not failed, "rollback: failed database exists before the swap")
     elif row == "swapped":
         require(pins == "new", "swapped: new pins missing")
@@ -3401,6 +3328,7 @@ def assert_killed_state(stack, before, seed, row):
             oids["prefixd"] != before["oids"]["prefixd"],
             "swapped: live oid did not become the copy",
         )
+        require(schema == SOURCE_SCHEMA, "swapped: live schema is not the old one")
         require(
             controller is None or not controller["running"],
             "swapped: controller should be stopped after swap",
@@ -3417,7 +3345,7 @@ def assert_killed_state(stack, before, seed, row):
         require(pins == "old", "oldpins: old pins not written")
         require(not copy_exists and len(failed) == 1, "oldpins: swap bookkeeping wrong")
         require(oids["prefixd"] != before["oids"]["prefixd"], "oldpins: live database not swapped")
-        require(schema == 39, "oldpins: schema is not the old one")
+        require(schema == SOURCE_SCHEMA, "oldpins: schema is not the old one")
         require(
             controller is None
             or not controller["running"]
@@ -3432,7 +3360,10 @@ def assert_killed_state(stack, before, seed, row):
             and controller["image_id"] == stack.ctx.lab.new_controller_id,
             "dashboard: new version is not running",
         )
-        require(not failed and copy_exists and schema == 46, "dashboard: database state wrong")
+        require(
+            not failed and copy_exists and schema == TARGET_SCHEMA,
+            "dashboard: database state wrong",
+        )
         require(
             oids.get("prefixd") == before["oids"].get("prefixd"), "dashboard: live database swapped"
         )
@@ -3461,7 +3392,7 @@ def assert_reboot_state(stack, before, row):
             and controller["image_id"] == old_image,
             f"reboot-{row}: old controller should stay explicitly stopped",
         )
-        require(stack.schema() == 39, f"reboot-{row}: live schema changed")
+        require(stack.schema() == SOURCE_SCHEMA, f"reboot-{row}: live schema changed")
     elif row == "pinned":
         require(pins == "new", "reboot-pinned: new pins expected")
         require(
@@ -3478,7 +3409,7 @@ def assert_reboot_state(stack, before, row):
             and controller["image_id"] == new_image,
             "reboot-swapped: stopped new container was lost or started",
         )
-        require(stack.schema() == 39, "reboot-swapped: promoted schema changed")
+        require(stack.schema() == SOURCE_SCHEMA, "reboot-swapped: promoted schema changed")
     elif row == "starting":
         require(pins == "new", "reboot-starting: new pins expected")
         require(
@@ -3500,10 +3431,13 @@ def assert_reboot_state(stack, before, row):
             and not controller["running"],
             "reboot-rollback: stopped new controller was lost or started",
         )
-        require(stack.schema() == 40, "reboot-rollback: lost the migration before the failed 041")
+        require(
+            stack.schema() == TARGET_SCHEMA,
+            "reboot-rollback: lost the committed migration before readiness",
+        )
     elif row == "oldpins":
         require(pins == "old", "reboot-oldpins: old pins expected")
-        require(stack.schema() == 39, "reboot-oldpins: schema is not 39")
+        require(stack.schema() == SOURCE_SCHEMA, "reboot-oldpins: schema is not the old one")
         if controller is not None and controller["running"]:
             require(
                 controller["image_id"] == old_image,
@@ -3555,7 +3489,7 @@ def assert_up_state(stack, before, row):
 
 
 def next_apply(stack, *, expected_codes=(0,), timeout=420, answers=None):
-    run = ApplyRun(stack, [], answers=answers or ["0.32.0\n"] * 4)
+    run = ApplyRun(stack, [], answers=answers or [f"{TARGET}\n"] * 4)
     code = run.wait(timeout=timeout)
     require(
         code in expected_codes,
@@ -3566,7 +3500,7 @@ def next_apply(stack, *, expected_codes=(0,), timeout=420, answers=None):
 
 
 def next_back(stack, *, expected_codes=(0, 1), timeout=420):
-    run = ApplyRun(stack, [], command="back", answers=["0.32.0\n"] * 4)
+    run = ApplyRun(stack, [], command="back", answers=[f"{TARGET}\n"] * 4)
     code = run.wait(timeout=timeout)
     require(
         code in expected_codes,
@@ -3600,7 +3534,7 @@ def next_command_for_row(stack, before, seed, row, mechanism):
         run, code = next_apply(stack, expected_codes=(0,))
         require(code == 0, "next apply failed")
         wait_new_running(stack)
-        require(stack.schema() == 46, "next apply did not migrate")
+        require(stack.schema() == TARGET_SCHEMA, "next apply did not migrate")
         require(pins_kind(stack, before) == "new", "next apply pins missing")
         require(
             COPY in stack.db_oids()
@@ -3615,16 +3549,18 @@ def next_command_for_row(stack, before, seed, row, mechanism):
         run, code = next_apply(stack, expected_codes=(0,))
         require(code == 0, f"{row} rerun did not finish the new attempt\n{run.stdout}")
         require(
-            "Type 0.32.0 to start" in run.stdout,
+            f"Type {TARGET} to start" in run.stdout,
             f"{row} rerun did not require fresh confirmation",
         )
         require(
-            re.search(r"running again with your data|Going back to 0\.31\.1", run.stdout),
+            re.search(
+                rf"running again with your data|Going back to {re.escape(SOURCE)}", run.stdout
+            ),
             f"{row} rerun did not restore the old version before the fresh attempt",
         )
         assert_confirmation(run.stdout, stack)
         wait_new_running(stack)
-        require(stack.schema() == 46, f"{row} next apply did not migrate")
+        require(stack.schema() == TARGET_SCHEMA, f"{row} next apply did not migrate")
         require(pins_kind(stack, before) == "new", f"{row} next apply pins missing")
         assert_archived_fresh_copy(old_copy_oid, row)
         assert_active_rules_survive(stack, before, seed)
@@ -3636,11 +3572,17 @@ def next_command_for_row(stack, before, seed, row, mechanism):
             f"returning apply did not report the way back: {run.stdout[-800:]}",
         )
         require(
-            not re.search(r"0\.32\.0 failed|prefixd 0\.32\.0 is running|ready at", run.stdout),
+            not re.search(
+                rf"{re.escape(TARGET)} failed|prefixd {re.escape(TARGET)} is running|ready at",
+                run.stdout,
+            ),
             "returning apply restarted the failed new version instead of going back",
         )
         wait_old_running(stack)
-        require(stack.schema() == 39, "rollback resume did not restore old schema")
+        require(
+            stack.schema() == SOURCE_SCHEMA,
+            "rollback resume did not restore old schema",
+        )
         require(pins_kind(stack, before) == "old", "rollback resume pins missing")
         oids = stack.db_oids()
         require(
@@ -3648,7 +3590,8 @@ def next_command_for_row(stack, before, seed, row, mechanism):
             "rollback resume did not keep the failed database",
         )
         require(
-            stack.sql("SELECT count(*) FROM schema_migrations WHERE version > 39") == "0",
+            stack.sql(f"SELECT count(*) FROM schema_migrations WHERE version > {SOURCE_SCHEMA}")
+            == "0",
             "rollback resume left a newer migration in the live database",
         )
         dashboard = stack.container_snapshot("dashboard")
@@ -3663,7 +3606,7 @@ def next_command_for_row(stack, before, seed, row, mechanism):
         if mechanism == "next" or mechanism == "reboot":
             run, code = next_back(stack, expected_codes=(0, 1))
             wait_old_running(stack)
-            require(stack.schema() == 39, "back after swap did not run old schema")
+            require(stack.schema() == SOURCE_SCHEMA, "back after swap did not run old schema")
             require(pins_kind(stack, before) == "old", "back after swap pins missing")
             oids = stack.db_oids()
             failed = [name for name in oids if name.startswith("prefixd_failed_")]
@@ -3687,7 +3630,10 @@ def next_command_for_row(stack, before, seed, row, mechanism):
                 oids_now["prefixd"] != before["oids"]["prefixd"],
                 "forward run did not keep the promoted copy",
             )
-            require(stack.schema() == 46, "forward apply lost the migrated database")
+            require(
+                stack.schema() == TARGET_SCHEMA,
+                "forward apply lost the migrated database",
+            )
             if code == 0:
                 wait_new_running(stack)
             assert_active_rules_survive(stack, before, seed)
@@ -3703,7 +3649,7 @@ def next_command_for_row(stack, before, seed, row, mechanism):
             any(name.startswith("prefixd_failed_") for name in stack.db_oids()),
             "oldpins lost the failed database",
         )
-        require(stack.schema() == 39, "oldpins schema is not 39")
+        require(stack.schema() == SOURCE_SCHEMA, "oldpins schema is not the old one")
         require(
             not stack.state_path().exists(),
             "oldpins next command left the journal behind",
@@ -3723,7 +3669,7 @@ def next_command_for_row(stack, before, seed, row, mechanism):
             controller["running"] and controller["image_id"] == stack.ctx.lab.new_controller_id,
             "dashboard next apply changed the running new controller",
         )
-        require(stack.schema() == 46, "dashboard next apply changed schema")
+        require(stack.schema() == TARGET_SCHEMA, "dashboard next apply changed schema")
         require(pins_kind(stack, before) == "new", "dashboard pins changed")
         assert_active_rules_survive(stack, before, seed)
     else:
@@ -3881,7 +3827,13 @@ CASES = {
     "late-apply": lambda ctx, major: late_resume_case(ctx, major, False),
     "late-back": lambda ctx, major: late_resume_case(ctx, major, True),
 }
-for module in (update_apply_cases, update_apply_copy, update_apply_failures, update_apply_next):
+for module in (
+    update_apply_cases,
+    update_apply_copy,
+    update_apply_failures,
+    update_apply_next,
+    update_apply_return,
+):
     CASES.update(module.register(sys.modules[__name__]))
 OLD_WRITES = ("withdraw", "create", "extend", "ban", "token", "revoke", "password", "pause")
 for _kind in OLD_WRITES:
@@ -3921,26 +3873,13 @@ def parse_cases(value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pctl", required=True, help="absolute prefixdctl debug test-utils binary")
     parser.add_argument(
-        "--controller-image", required=True, help="local branch controller image tag"
-    )
-    parser.add_argument("--dashboard-image", required=True, help="local branch dashboard image tag")
-    parser.add_argument(
-        "--next-pctl",
-        default=os.environ.get("PREFIXD_NEXT_PCTL"),
-        help="0.33.0 debug test-utils prefixdctl for next-* cases",
+        "--pctl", required=True, help="absolute 0.33.0 prefixdctl debug test-utils binary"
     )
     parser.add_argument(
-        "--next-controller-image",
-        default=os.environ.get("PREFIXD_NEXT_CONTROLLER_IMAGE", "prefixd-apply:lab-033"),
-        help="isolated 0.33.0 controller image tag for next-* cases",
+        "--controller-image", required=True, help="local 0.33.0 controller image tag"
     )
-    parser.add_argument(
-        "--next-dashboard-image",
-        default=os.environ.get("PREFIXD_NEXT_DASHBOARD_IMAGE", "prefixd-dashboard-apply:lab-033"),
-        help="isolated 0.33.0 dashboard image tag for next-* cases",
-    )
+    parser.add_argument("--dashboard-image", required=True, help="local 0.33.0 dashboard image tag")
     parser.add_argument(
         "--commit",
         default=os.environ.get("PREFIXD_BUILD_SHA"),
@@ -3957,20 +3896,6 @@ def main():
     sampler = pctl.parent / "examples" / "update_sampler"
     require(sampler.is_file(), f"build --example update_sampler with test-utils: {sampler}")
     wanted = parse_cases(args.case)
-    uses_next = any(name.startswith("next-") for name, _ in wanted)
-    next_pctl = sampler_next = None
-    if uses_next:
-        require(
-            args.next_pctl,
-            "next-* cases need --next-pctl from scripts/update_apply_next.py build",
-        )
-        next_pctl = Path(args.next_pctl).resolve()
-        require(next_pctl.is_file(), f"next prefixdctl not found: {next_pctl}")
-        sampler_next = next_pctl.parent / "examples" / "update_sampler"
-        require(
-            sampler_next.is_file(),
-            f"build next --example update_sampler with test-utils: {sampler_next}",
-        )
     commit = args.commit
     if not commit:
         commit = run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], timeout=20).stdout.strip()
@@ -3998,8 +3923,6 @@ def main():
                 f"fixed container name {name!r} is in use; stop/remove that Compose stack first"
             )
     image_tags = [args.controller_image, args.dashboard_image]
-    if uses_next:
-        image_tags += [args.next_controller_image, args.next_dashboard_image]
     for tag in image_tags:
         require(image_id(tag), f"local image tag not found: {tag}")
 
@@ -4012,15 +3935,11 @@ def main():
             commit,
             args.controller_image,
             args.dashboard_image,
-            args.next_controller_image if uses_next else None,
-            args.next_dashboard_image if uses_next else None,
         )
         lab.build()
         ctx = SimpleNamespace(
             pctl=pctl,
             sampler=sampler,
-            next_pctl=next_pctl,
-            next_sampler=sampler_next,
             registry=registry,
             lab=lab,
             work_root=work_root,

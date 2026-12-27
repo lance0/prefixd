@@ -93,7 +93,10 @@ def _helper_dies_before_finish(h, ctx, major):
         h.assert_no_secrets(stack, out, "helper-dies-before-finish")
         h.wait_new_running(stack, timeout=150)
         stack.require_ready(timeout=60)
-        h.require(stack.schema() == 46 and h.pins_kind(stack, before) == "new", "schema/pins")
+        h.require(
+            stack.schema() == h.TARGET_SCHEMA and h.pins_kind(stack, before) == "new",
+            "schema/pins",
+        )
         state = stack.state()
         dash = stack.container_snapshot("dashboard")
         h.require(

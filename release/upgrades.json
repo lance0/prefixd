@@ -130,7 +130,7 @@
           "points": [
             {
               "when": "before",
-              "text": "Stop all controllers, back up at schema 46, and ensure incident clients accept router_session_down and optional detail.",
+              "text": "Ensure incident clients accept router_session_down and optional detail.",
               "guide": "docs/how-to/upgrading.md#router-session-alerts-and-migration-047"
             },
             {
