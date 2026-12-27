@@ -1211,6 +1211,7 @@ class Stack:
             "id": info["Id"],
             "image_id": info["Image"],
             "restart_count": info.get("RestartCount", 0),
+            "started_at": info["State"]["StartedAt"],
             "running": info["State"]["Running"],
             "status": info["State"]["Status"],
         }
@@ -1789,6 +1790,14 @@ def base_before(stack, seed):
     }
 
 
+def assert_support_unchanged(stack, before):
+    for service in ("postgres", "rustbgpd"):
+        now = stack.container_snapshot(service)
+        require(now and now["running"], f"{service} is no longer running")
+        for field in ("id", "image_id", "restart_count", "started_at"):
+            require(now[field] == before[service][field], f"{service} changed {field}")
+
+
 def assert_storage_and_rules_after_happy(stack, before, seed, out):
     # Same rule ids and deadlines for the rules that stay active.
     after_rows = {row["id"]: row for row in stack.mitigations()}
@@ -1815,15 +1824,7 @@ def assert_storage_and_rules_after_happy(stack, before, seed, out):
     for audit_id, row in before["audit"].items():
         require(after_audit.get(audit_id) == row, f"audit row {audit_id} lost or changed")
     require(len(after_audit) >= len(before["audit"]), "audit log shrank")
-    # PostgreSQL and speaker containers were not recreated or restarted.
-    for service in ("postgres", "rustbgpd"):
-        now = stack.container_snapshot(service)
-        require(now["id"] == before[service]["id"], f"{service} container was recreated")
-        require(now["image_id"] == before[service]["image_id"], f"{service} image changed")
-        require(
-            now["restart_count"] == before[service]["restart_count"],
-            f"{service} container restarted",
-        )
+    assert_support_unchanged(stack, before)
     # Database identity: live database kept, copy made beside it.
     oids = stack.db_oids()
     require(
@@ -2028,7 +2029,9 @@ def apply_happy(ctx, major):
         stack.monitor.stop()
         out = run.stdout
         assert_confirmation(out, stack)
-        require(f"prefixd {TARGET} is running" in out, "missing success line")
+        _, done, advice = out.partition(f"prefixd {TARGET} is running")
+        require(done, "missing success line")
+        require("docker compose up -d" in advice and "restart the speaker" in advice, advice)
         require(COPY in out or "old copy" in out.lower(), "output misses old copy")
         wait_first_reconciliation(stack)
         wait_for(
@@ -2431,6 +2434,7 @@ def back_failure_case(ctx, major, mode):
             stack, samples, expected, stop_ms=stop_ms, ready_ms=ready_ms, start_ms=window_start
         )
         # Old images, old configuration, old schema, same rules and deadlines.
+        assert_support_unchanged(stack, before)
         require(pins_kind(stack, before) == "old", ".env does not hold the old pins after rollback")
         require(stack.schema() == SOURCE_SCHEMA, f"schema after rollback is {stack.schema()}")
         assert_active_rules_survive(stack, before, seed)
@@ -3611,6 +3615,8 @@ def next_command_for_row(stack, before, seed, row, mechanism):
         if mechanism == "next" or mechanism == "reboot":
             run, code = next_back(stack, expected_codes=(0, 1))
             wait_old_running(stack)
+            if mechanism == "next":
+                assert_support_unchanged(stack, before)
             require(stack.schema() == SOURCE_SCHEMA, "back after swap did not run old schema")
             require(pins_kind(stack, before) == "old", "back after swap pins missing")
             oids = stack.db_oids()
@@ -3705,6 +3711,7 @@ def late_resume_case(ctx, major, back):
             "original hold cannot be extended" in run.stdout,
             "expired hold was not skipped on recovery",
         )
+        assert_support_unchanged(stack, before)
         assert_active_rules_survive(stack, before, seed)
 
 

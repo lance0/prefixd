@@ -66,6 +66,10 @@ new file and a rename. Everything else must fit the new images as it is:
   keep running and may be older, as after an upgrade by the guide: only their version, their
   data volume or socket and their network are checked. An own override file, another database
   address or a published PostgreSQL port is refused.
+  The optional `router-check` reader inherits the controller image pin. Ignore that
+  image in the layout comparison only when it matches the controller. Neither
+  direction replaces the reader. The helper sees the read-only reports volume,
+  not the reader's keys. Start or update the reader separately after success.
 - **Images.** Environment, volumes, entrypoint, command and user must be equal in the old
   and new image, for controller and dashboard. The one reviewed addition is
   `BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS=0` in the dashboard: Bun must resolve the
@@ -203,8 +207,13 @@ window closes before the rename, it restarts the original controller and
 archives the copy. The helper waits 80 seconds for the fence, longer than
 the host's 75-second stop limit. Host handshakes allow 25 seconds plus any
 lease sampling period; the speaker report allows 30 seconds.
-If the stop times out or loses its reply, close the helper and start the exact
-admitted container by ID with unchanged pins. No copy has been authorized.
+If the stop times out or loses its reply, close the helper. A `docker start`
+during shutdown can succeed without restarting anything. Wait up to another
+75 seconds for `docker wait` on the admitted ID before starting that same
+container. If the wait expires or fails, do not start it. Keep the old pins
+and the `Stopping` journal. No copy was authorized. Check Docker and the
+controller, then repeat `apply`. Exit 1 if the controller answers ready or 14
+if it does not. The wait does not extend the lease.
 After a positive `released` without a lease, do not wait for the helper to exit.
 
 After interruption, `watch` can resume the hold on the way back without taking the

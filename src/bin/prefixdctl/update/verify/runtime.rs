@@ -887,6 +887,7 @@ mod tests {
             "services": {
                 "prefixd-rustbgpd": {"image": "old-controller", "environment": {"A": "1"}},
                 "init": {"image": "old-controller"},
+                "router-check": {"image": "old-controller", "read_only": true},
                 "dashboard": {"image": "old-dashboard"},
                 "rustbgpd": {"image": "speaker"},
                 "postgres": {"image": "postgres"}
@@ -897,11 +898,23 @@ mod tests {
             "/x-controller/image",
             "/services/prefixd-rustbgpd/image",
             "/services/init/image",
+            "/services/router-check/image",
             "/services/dashboard/image",
         ] {
             *repinned.pointer_mut(path).unwrap() = serde_json::json!("new");
         }
         assert_eq!(
+            compose::layout_digest(&base),
+            compose::layout_digest(&repinned)
+        );
+        let mut reader = repinned.clone();
+        reader["services"]["router-check"]["image"] = serde_json::json!("unrelated");
+        assert_ne!(
+            compose::layout_digest(&base),
+            compose::layout_digest(&reader)
+        );
+        repinned["services"]["router-check"]["read_only"] = serde_json::json!(false);
+        assert_ne!(
             compose::layout_digest(&base),
             compose::layout_digest(&repinned)
         );

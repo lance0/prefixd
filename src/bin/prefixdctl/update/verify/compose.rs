@@ -121,6 +121,13 @@ pub(super) fn layout_digest(config: &Value) -> String {
     if let Some(object) = copy.get_mut("x-controller").and_then(Value::as_object_mut) {
         object.remove("image");
     }
+    // The optional reader inherits init's controller image. Its running
+    // container is not an upgrade target, but Compose renders the new pin.
+    if let Some(image) = copy.pointer_mut("/services/router-check/image")
+        && *image == config["services"]["prefixd-rustbgpd"]["image"]
+    {
+        *image = Value::Null;
+    }
     if let Some(services) = copy.get_mut("services").and_then(Value::as_object_mut) {
         for service in ["prefixd-rustbgpd", "prefixd-gobgp", "init", "dashboard"] {
             if let Some(object) = services.get_mut(service).and_then(Value::as_object_mut) {
