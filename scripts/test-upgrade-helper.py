@@ -854,7 +854,6 @@ def run_tests(ctx):
         def test_blocked_release_leased():
             pg.reset(leased=1)
             gen = ctx.rust.reset_lease(owner, 20)
-            started = time.monotonic()
             helper, latest = ctx.start(pg, owner, 20, gen, latest_offset_ms=26_000)
             helper.fenced()
             required = helper.expect_space()
@@ -865,14 +864,15 @@ def run_tests(ctx):
             end_ms, _ = ctx.rust.deadline_ms(owner)
             require(end_ms <= latest, f"initial lease past latest: {end_ms} > {latest}")
             helper.accept_copy(required)
+            copied_at = time.monotonic()
             require(helper.proc.poll() is None, "helper exited at copied")
-            code = helper.expect_exit(40)
-            elapsed = time.monotonic() - started
+            code = helper.expect_exit(20)
+            elapsed = time.monotonic() - copied_at
             require(code == 1, f"blocked leased release exit {code}: {helper.stderr_text()}")
             require("released" not in helper.out, f"blocked release handed off: {helper.out}")
             require(
-                22.0 <= elapsed <= 34.0,
-                f"blocked leased release exited at {elapsed:.2f}s, latest window 26s",
+                8.0 <= elapsed <= 13.5,
+                f"blocked leased release exited {elapsed:.2f}s after copied",
             )
             require(helper.stderr_text().strip(), "blocked leased release printed no error")
             assert_fence_free(pg, owner)
