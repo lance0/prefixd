@@ -9,6 +9,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use testcontainers::ContainerAsync;
 pub mod authority;
+pub mod controller;
 pub mod gobgp;
 pub mod log_capture;
 pub mod postgres_server;
