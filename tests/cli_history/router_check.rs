@@ -56,6 +56,78 @@ async fn reader(input: &str) -> (Option<i32>, String, String) {
 }
 
 #[tokio::test]
+async fn watching_ends_on_a_signal_and_leaves_no_report() {
+    use rustix::process::{Pid, Signal, kill_process};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    for signal in [Signal::TERM, Signal::INT] {
+        let settings = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        // Without a key the reader reports a failure and never starts ssh.
+        let router = json!({
+            "router": "192.0.2.1", "peer": "198.51.100.10", "local": "198.51.100.9",
+            "user": "observer", "key": settings.path().join("none"), "known_hosts": "/pins",
+        });
+        std::fs::write(settings.path().join("edge-1.json"), router.to_string()).unwrap();
+        std::fs::write(
+            out.path().join("edge-9.json"),
+            r#"{"schema":"prefixd-router-report-v1"}"#,
+        )
+        .unwrap();
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixd-router-check"))
+            .arg("--watch")
+            .arg("--config-dir")
+            .arg(settings.path())
+            .arg("--out-dir")
+            .arg(out.path())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        // The reader says why before it writes, and takes a signal after it wrote.
+        let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+        let line = stderr.next_line().await.unwrap().unwrap();
+        assert_eq!(line, "edge-1: read failed: key (request ssh, element -)");
+        let pid = Pid::from_raw(child.id().unwrap().try_into().unwrap()).unwrap();
+        kill_process(pid, signal).unwrap();
+        assert_eq!(child.wait().await.unwrap().code(), Some(0));
+        assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn watching_needs_its_own_options_only() {
+    for args in [
+        &["--watch"][..],
+        &["--watch", "--config-dir", "/a"],
+        &["--config-dir", "/a", "--out-dir", "/b"],
+        &[
+            "--watch",
+            "--config-dir",
+            "/a",
+            "--out-dir",
+            "/b",
+            "--config",
+            "/c",
+        ],
+        &["--watch", "--config-dir", "/none", "--out-dir", "/none"],
+        &["--config", "/c"],
+        &[],
+    ] {
+        let run = tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixd-router-check"))
+            .args(args)
+            .output();
+        let out = run.await.unwrap();
+        assert_eq!(
+            (out.status.code(), out.stdout),
+            (Some(3), vec![]),
+            "{args:?}"
+        );
+        assert!(!out.stderr.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn only_live_local_intent_reaches_the_pipe() {
     let mut rows = vec![candidate(1)];
     for (field, value) in [

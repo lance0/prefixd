@@ -1,15 +1,48 @@
-use super::netconf::{Reply, frame};
+use super::netconf::{JUNOS, Reply, frame};
 use super::observation::{authorize, epoch, sample, version};
 use super::*;
 
 // Trimmed NETCONF replies from the Junos qualification runs. Standalone
 // replays use message-id 1. No credentials or unrelated filter data.
-fn fixture(name: &str) -> Reply {
+pub fn fixture(name: &str) -> Reply {
     let bytes = std::fs::read_to_string(format!("tests/fixtures/junos/{name}.xml")).unwrap();
     Reply { bytes, id: 1 }
 }
 
-fn config() -> Config {
+/// The check stops at the key: the address in the settings is never tried.
+#[tokio::test]
+async fn one_check_refuses_a_key_that_others_can_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, content: String| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, content).unwrap();
+        path
+    };
+    let key = write("key", String::new());
+    let config = serde_json::json!({
+        "router": "192.0.2.1", "peer": "198.51.100.10", "local": "198.51.100.9",
+        "user": "observer", "key": key, "known_hosts": "/pins",
+        "profile": "vjunos-router-25.4R1.12",
+    });
+    let rules = r#"[{"dst_prefix":"203.0.113.31/32","protocol":17,"dst_ports":[9001],"action_type":"discard"}]"#;
+    let config = write("router.json", config.to_string());
+    let rules = write("rules.json", rules.into());
+    for mode in [0o644, 0o640] {
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+        let args = Args {
+            config: Some(config.clone()),
+            rules: Some(rules.clone()),
+            json: false,
+            watch: false,
+            config_dir: None,
+            out_dir: None,
+        };
+        assert_eq!(check(args).await.unwrap_err().code, netconf::OPEN_KEY);
+    }
+}
+
+pub fn config() -> Config {
     serde_json::from_str(r#"{"router":"192.0.2.1","peer":"198.51.100.10","local":"198.51.100.9","user":"observer","key":"/key","known_hosts":"/pins","profile":"vjunos-router-25.4R1.12"}"#).unwrap()
 }
 
@@ -533,6 +566,25 @@ fn reject_partial_foreign_and_mismatched_evidence() {
 }
 
 #[test]
+fn a_second_programming_block_is_only_about_advertising() {
+    let first = "Action(s): discard,count</tsi>\n        <tsi/>";
+    for (block, state) in [
+        (
+            "Page 0 idx 1, (group EXAMPLE type External)",
+            State::Installed,
+        ),
+        ("KRT in dfwd;\nAction(s): discard,count", State::Unknown),
+        ("Something else", State::Unknown),
+    ] {
+        let mut data = pair();
+        let both = format!("Action(s): discard,count</tsi>\n        <tsi>{block}</tsi>");
+        assert!(data[2].bytes.contains(first));
+        data[2].bytes = data[2].bytes.replace(first, &both);
+        assert_eq!(get("peer", &data).lookup(hit()).0, state, "{block}");
+    }
+}
+
+#[test]
 fn session_build_and_grant_are_required() {
     assert!(epoch(&fixture("uptime"), &fixture("down"), &config()).is_err());
     let mut peer = fixture("peer");
@@ -547,9 +599,9 @@ fn session_build_and_grant_are_required() {
         .replace("<junos-version>25.4R1.12", "<junos-version>26.1");
     assert!(version(&info).is_err());
     let mut auth = fixture("auth");
-    authorize(&auth).unwrap();
+    authorize(&auth, JUNOS).unwrap();
     auth.bytes = auth.bytes.replace(">view<", ">all<");
-    assert!(authorize(&auth).is_err());
+    assert!(authorize(&auth, JUNOS).is_err());
 }
 
 #[tokio::test]
@@ -563,11 +615,14 @@ async fn cutoff_and_resource_limits() {
     );
     for name in ["cutoff", "mid-cutoff"] {
         let b = std::fs::read(format!("tests/fixtures/junos/{name}.txt")).unwrap();
-        assert_eq!(frame(&mut b.as_slice()).await, Err("incomplete_read"));
+        assert_eq!(
+            frame(&mut b.as_slice()).await,
+            Err("incomplete_read".into())
+        );
     }
     assert_eq!(
         frame(&mut vec![b'x'; 4 * 1024 * 1024 + 1].as_slice()).await,
-        Err("size_limit")
+        Err("size_limit".into())
     );
     for (tag, n) in [("x", 35), ("rt", 4097), ("policer", 4097)] {
         let body = if tag == "x" {
@@ -582,7 +637,23 @@ async fn cutoff_and_resource_limits() {
         );
         // Fail at the offending opening tag even if the server never
         // sends the frame terminator.
-        assert_eq!(frame(&mut info.bytes.as_bytes()).await, Err("xml_limit"));
+        assert_eq!(
+            frame(&mut info.bytes.as_bytes()).await,
+            Err("xml_limit".into())
+        );
+    }
+    // One XML declaration may come first, after the line break of the last reply.
+    let declared = format!(
+        "\n<?xml version=\"1.0\"?>{}]]>]]>",
+        fixture("software").bytes
+    );
+    let bytes = frame(&mut declared.as_bytes()).await.unwrap();
+    version(&Reply { bytes, id: 1 }).unwrap();
+    for bad in ["<a/><?xml version=\"1.0\"?>]]>]]>", "<?other?><a/>]]>]]>"] {
+        assert_eq!(
+            frame(&mut bad.as_bytes()).await,
+            Err("invalid_reply".into())
+        );
     }
     let mut info = fixture("software");
     info.bytes
