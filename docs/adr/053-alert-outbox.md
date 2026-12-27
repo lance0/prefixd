@@ -119,6 +119,8 @@ and recent closed rows by `operations_incidents_resolved` (`resolved_at`), for t
 positive sequence only. Key by event type, incident ID and sequence. `Alert::operations_incident`
 uses POP, kind, causes, incident ID and opening/update/resolution times. Send `operations.degraded`
 for an open row and `operations.recovered` for a resolved row, using the stored cause labels.
+Send the stored `detail` of a router session incident as it is. A change of `detail` alone keeps
+the sequence and sends nothing, as today.
 Do not invent transient `DetectorNews`: omit source names, intervals and counts; on detector
 recovery say that individual detector recovery cannot be confirmed. If several transitions
 occur between reads, only the latest survives, possibly a recovery with no preceding page.
