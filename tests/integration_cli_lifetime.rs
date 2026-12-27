@@ -5,6 +5,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test]
 async fn cli_extends_with_authenticated_request_and_reports_saved_noop_and_refused_outcomes() {
@@ -1308,6 +1309,72 @@ async fn cli_exit_codes_follow_response_status_and_transport_failures() {
         );
         assert_eq!(*calls.lock().unwrap(), calls_expected);
     }
+}
+
+async fn read_request(socket: &mut tokio::net::TcpStream) {
+    let mut request = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        let n = socket.read(&mut buf).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        request.extend_from_slice(&buf[..n]);
+        let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+            continue;
+        };
+        let length = String::from_utf8_lossy(&request[..end])
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0);
+        if request.len() >= end + 4 + length {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn cli_create_reports_nothing_sent_when_create_cannot_connect() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        drop(listener);
+        read_request(&mut socket).await;
+        let body = br#"{"outcome":"admissible","candidate":{}}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        socket.write_all(reply.as_bytes()).await.unwrap();
+        socket.write_all(body).await.unwrap();
+        socket.flush().await.unwrap();
+    });
+    let (code, stdout, stderr) = run_cli(
+        &api,
+        &[
+            "mitigations",
+            "create",
+            "203.0.113.10",
+            "--ttl-seconds",
+            "30",
+            "--reason",
+            "test",
+        ],
+    )
+    .await;
+    server.await.unwrap();
+    assert_eq!(code, Some(3), "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.contains("cannot reach the controller, nothing was sent"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("outcome unknown"), "{stderr}");
 }
 
 /// `-f json` prints the validated withdrawal answer on stdout for both the

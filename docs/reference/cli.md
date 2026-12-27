@@ -1110,7 +1110,9 @@ the [Exit Codes](#exit-codes) mapping for their response status (for example
 `400` and `422` use 6, `401` and `403` use 4, and `404` uses 5). Only a
 `not_saved` answer with a compatible refusal code says this attempt saved
 nothing and sent no delete. A missing or contradictory code leaves the outcome
-unknown. A transport failure or unreadable required body stays exit 3. See the
+unknown. A transport failure or unreadable required body stays exit 3; a
+connection that was never made says `cannot reach the controller, nothing was
+sent` instead of claiming an unknown outcome. See the
 [withdrawal API](api.md#withdraw-mitigation) for the four outcomes and the
 original immutable actor and reason.
 
@@ -2056,7 +2058,7 @@ speaker call and, for bulk withdrawal, up to 20 rules in one request.
 | 0 | Success |
 | 1 | Any other failure, including a response this table does not name, a local validation or safety refusal, an invalid URL or request before sending, a parse error, a database error, or any `update check` failure; stderr carries the error |
 | 2 | Invalid command-line usage, such as an unknown command, a missing argument, or a token and a session cookie together |
-| 3 | Could not send the request or get the response headers, or a successful response's body that the command needs could not be read; includes a connection failure, timeout, redirect failure or TLS certificate failure |
+| 3 | Could not send the request or get the response headers, or a successful response's body that the command needs could not be read; includes a connection failure, timeout, redirect failure or TLS certificate failure. A change that never connected says nothing was sent; a failure after sending or following a redirect keeps its unknown outcome |
 | 4 | The controller answered `401 Unauthorized` or `403 Forbidden` |
 | 5 | The controller answered `404 Not Found` |
 | 6 | The controller answered `400 Bad Request` or `422 Unprocessable Entity` |
@@ -2072,8 +2074,13 @@ speaker call and, for bulk withdrawal, up to 20 rules in one request.
 codes come from the command's own failure, the HTTP response status, or the
 transport error, not from the error text. Any failure sending a request or
 waiting for response headers, including a server closing before headers or a
-redirect that loops or is refused, uses code 3. A builder error before anything
-is sent, such as an invalid URL, uses code 1. Once a response status arrives, it
+redirect that loops or is refused, uses code 3. A change whose connection was
+never made — refused, no route, name lookup failure, TLS handshake failure, or a
+connect timeout reported as a connect error — exits 3 with `cannot reach the
+controller, nothing was sent` and is not an unknown outcome. A redirect followed
+before a later connection failure, or a timeout after connecting, still leaves
+the outcome unknown. A builder error before anything is sent, such as an invalid
+URL, uses code 1. Once a response status arrives, it
 decides the exit code: 401 and 403 use 4, 404 uses 5, 400 and 422 use 6, other
 error statuses use 1, and a successful response whose body the command does not
 use uses 0, even if the error or unused body is cut off. Code 3 remains for a

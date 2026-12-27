@@ -323,6 +323,7 @@ async fn fetch<T>(
     path: &str,
     parse: fn(&[u8]) -> serde_json::Result<Page<T>>,
 ) -> Result<Page<T>, CliError> {
+    let redirects = client.redirect_count();
     let failed = |error: reqwest::Error| {
         if error.is_timeout() {
             CliError::new(
@@ -333,7 +334,7 @@ async fn fetch<T>(
                 ),
             )
         } else {
-            client.request_failed(error)
+            client.request_failed(error, redirects)
         }
     };
     let response = client

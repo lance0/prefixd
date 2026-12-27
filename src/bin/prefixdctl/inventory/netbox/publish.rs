@@ -72,11 +72,12 @@ fn interrupted_publication_never_exposes_partial_yaml() {
 }
 
 async fn verify(client: &Client, text: &str) -> Result<(), CliError> {
+    let redirects = client.redirect_count();
     let resp = client
         .request(reqwest::Method::GET, "/v1/config/inventory")
         .send()
         .await
-        .map_err(|e| client.request_failed(e))?;
+        .map_err(|e| client.request_failed(e, redirects))?;
     if resp.status() == reqwest::StatusCode::FORBIDDEN {
         return Err(admin_required());
     }

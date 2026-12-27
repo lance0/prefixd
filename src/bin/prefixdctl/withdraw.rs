@@ -2,9 +2,9 @@
 
 use super::{
     CliError, Client, ExitCategory, HttpFailure, MitigationResponse, OutputFormat, automation,
-    diagnostic, format_http_error, format_withdrawal_http_error, history, human_text,
-    mitigation_row, println_redacted, redact_secrets, response_body, same_mitigation_id,
-    valid_pending_withdrawal,
+    cannot_reach_controller, diagnostic, format_http_error, format_withdrawal_http_error, history,
+    human_text, mitigation_row, println_redacted, redact_secrets, response_body,
+    same_mitigation_id, valid_pending_withdrawal,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -55,6 +55,7 @@ fn pop_error(category: ExitCategory, cause: impl std::fmt::Display) -> CliError 
 }
 
 async fn fetch_controller_pop(client: &Client) -> Result<String, CliError> {
+    let redirects = client.redirect_count();
     let response = client
         .request(reqwest::Method::GET, "/v1/config/settings")
         .timeout(PAGE_TIMEOUT)
@@ -67,7 +68,7 @@ async fn fetch_controller_pop(client: &Client) -> Result<String, CliError> {
                     format!("timed out after {}s", PAGE_TIMEOUT.as_secs()),
                 )
             } else {
-                let failed = client.request_failed(err);
+                let failed = client.request_failed(err, redirects);
                 pop_error(failed.category, failed)
             }
         })?;
@@ -111,6 +112,7 @@ async fn fetch_all_active(client: &Client, pop: &str) -> Result<Vec<MitigationRe
             Some(token) => format!("{base}&cursor={}", urlencoding::encode(token)),
             None => base.clone(),
         };
+        let redirects = client.redirect_count();
         let response = client
             .request(reqwest::Method::GET, &path)
             .timeout(PAGE_TIMEOUT)
@@ -123,7 +125,7 @@ async fn fetch_all_active(client: &Client, pop: &str) -> Result<Vec<MitigationRe
                         format!("timed out after {}s", PAGE_TIMEOUT.as_secs()),
                     )
                 } else {
-                    let failed = client.request_failed(err);
+                    let failed = client.request_failed(err, redirects);
                     list_error(failed.category, failed)
                 }
             })?;
@@ -287,10 +289,10 @@ fn fail_chunks(
     message: &str,
 ) {
     let failed_chunk = remaining_chunks[0];
-    if status == "not_saved" {
-        summary.failed += failed_chunk.len() as u32;
-    } else {
-        summary.unknown += failed_chunk.len() as u32;
+    match status {
+        "not_saved" => summary.failed += failed_chunk.len() as u32,
+        "not_sent" => summary.not_sent += failed_chunk.len() as u32,
+        _ => summary.unknown += failed_chunk.len() as u32,
     }
     summary.results.extend(
         failed_chunk
@@ -310,6 +312,7 @@ fn fail_chunks(
 
 enum ChunkError {
     BeforeSend(CliError),
+    NotSent(CliError),
     Failed {
         error: CliError,
         not_saved: bool,
@@ -335,7 +338,9 @@ async fn send_chunk(
         .post_change_response("/v1/mitigations/withdraw", &body)
         .await
         .map_err(|err| {
-            if err.category == ExitCategory::Connection {
+            if err.not_sent {
+                ChunkError::NotSent(err)
+            } else if err.category == ExitCategory::Connection {
                 unknown_error(err.category, format!(": {err}"))
             } else {
                 ChunkError::BeforeSend(err)
@@ -497,9 +502,7 @@ pub(super) async fn cmd_withdraw_bulk(
     reason: String,
     format: OutputFormat,
 ) -> Result<(), CliError> {
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-    cmd_withdraw_bulk_to(client, ids, reason, format, &mut out).await
+    cmd_withdraw_bulk_to(client, ids, reason, format, &mut std::io::stdout()).await
 }
 
 pub(super) async fn cmd_withdraw_bulk_to(
@@ -537,6 +540,21 @@ pub(super) async fn cmd_withdraw_bulk_to(
                     print_table_items(out, &summary.results[batch_start..]);
                 }
                 fatal = Some(err);
+                break;
+            }
+            Err(ChunkError::NotSent(err)) => {
+                let fatal_error = cannot_reach_controller(err);
+                fail_chunks(
+                    &mut summary,
+                    &chunks[index..],
+                    "not_sent",
+                    None,
+                    &fatal_error.to_string(),
+                );
+                if matches!(format, OutputFormat::Table) {
+                    print_table_items(out, &summary.results[batch_start..]);
+                }
+                fatal = Some(fatal_error);
                 break;
             }
             Err(ChunkError::Failed {

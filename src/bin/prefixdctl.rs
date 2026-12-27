@@ -7,6 +7,8 @@ use prefixd::error::{ApiErrorCode, database_error_text};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[path = "prefixdctl/automation.rs"]
 mod automation;
@@ -1624,6 +1626,8 @@ impl ExitCategory {
 struct CliError {
     category: ExitCategory,
     message: String,
+    /// True only when the request failed before any request bytes were sent.
+    not_sent: bool,
 }
 
 impl CliError {
@@ -1631,6 +1635,7 @@ impl CliError {
         Self {
             category,
             message: message.into(),
+            not_sent: false,
         }
     }
 
@@ -1781,6 +1786,10 @@ struct Client {
     /// only plain HTTP works.
     no_https: Option<String>,
     session_cookie: Option<String>,
+    /// Counts redirects followed by the normal client. A connect error after
+    /// one is not proof that nothing was sent: the first request reached a
+    /// server. Custom builders that refuse redirects leave this `None`.
+    redirects: Option<Arc<AtomicU64>>,
 }
 
 impl Client {
@@ -1788,7 +1797,17 @@ impl Client {
     /// does not need one, so fall back to a client that trusts none. It still
     /// checks certificates, so every HTTPS request fails.
     fn new(base_url: String, token: Option<String>) -> Result<Self, String> {
-        Self::with_builder(base_url, token, READ_TIMEOUT, reqwest::Client::builder)
+        let redirects = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&redirects);
+        let mut client = Self::with_builder(base_url, token, READ_TIMEOUT, || {
+            let counted = Arc::clone(&counted);
+            reqwest::Client::builder().redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                reqwest::redirect::Policy::default().redirect(attempt)
+            }))
+        })?;
+        client.redirects = Some(redirects);
+        Ok(client)
     }
 
     fn with_builder(
@@ -1814,11 +1833,18 @@ impl Client {
             http,
             no_https,
             session_cookie: None,
+            redirects: None,
         })
     }
 
+    fn redirect_count(&self) -> u64 {
+        self.redirects
+            .as_ref()
+            .map_or(0, |count| count.load(Ordering::Relaxed))
+    }
+
     /// Not based on the URL: after a redirect, the error keeps the first one.
-    fn request_failed(&self, error: reqwest::Error) -> CliError {
+    fn request_failed(&self, error: reqwest::Error, redirects_before: u64) -> CliError {
         let tls_error = prefixd::auth::oidc::tls_error(&error).is_some();
         let message = match &self.no_https {
             Some(cause) if tls_error => format!(
@@ -1837,7 +1863,19 @@ impl Client {
         } else {
             ExitCategory::Connection
         };
-        CliError::new(category, message)
+        // hyper-util reports Connect only for connector and pool-checkout
+        // failures, before try_send_request writes bytes; post-checkout send
+        // failures are SendRequest or Canceled. A reused connection is retried
+        // only when take_message returns the request unsent. A redirect is not
+        // covered by that signal: reqwest returns the second hop's inner error
+        // unchanged after the first request was already sent, so a redirect
+        // forbids calling this nothing-sent.
+        let not_sent = error.is_connect() && self.redirect_count() == redirects_before;
+        CliError {
+            category,
+            message,
+            not_sent,
+        }
     }
 
     /// The credential each request sends, named for error messages.
@@ -1864,11 +1902,12 @@ impl Client {
     }
 
     async fn get<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, CliError> {
+        let redirects = self.redirect_count();
         let resp = self
             .request(reqwest::Method::GET, path)
             .send()
             .await
-            .map_err(|e| self.request_failed(e))?;
+            .map_err(|e| self.request_failed(e, redirects))?;
 
         if !resp.status().is_success() {
             return Err(response_error(resp, self.credential()).await);
@@ -1882,11 +1921,12 @@ impl Client {
         path: &str,
         body: &impl Serialize,
     ) -> Result<reqwest::Response, CliError> {
+        let redirects = self.redirect_count();
         self.request(reqwest::Method::POST, path)
             .json(body)
             .send()
             .await
-            .map_err(|e| self.request_failed(e))
+            .map_err(|e| self.request_failed(e, redirects))
     }
 
     async fn post<T: for<'de> Deserialize<'de>>(
@@ -1911,11 +1951,12 @@ impl Client {
         path: &str,
         body: &impl Serialize,
     ) -> Result<reqwest::Response, CliError> {
+        let redirects = self.redirect_count();
         self.change_request(reqwest::Method::POST, path)
             .json(body)
             .send()
             .await
-            .map_err(|e| self.request_failed(e))
+            .map_err(|e| self.request_failed(e, redirects))
     }
 
     async fn post_change<T: for<'de> Deserialize<'de>>(
@@ -1931,10 +1972,11 @@ impl Client {
     }
 
     async fn delete_change_response(&self, path: &str) -> Result<reqwest::Response, CliError> {
+        let redirects = self.redirect_count();
         self.change_request(reqwest::Method::DELETE, path)
             .send()
             .await
-            .map_err(|e| self.request_failed(e))
+            .map_err(|e| self.request_failed(e, redirects))
     }
 }
 
@@ -2026,11 +2068,23 @@ fn println_redacted(text: &str) {
     println!("{}", redact_secrets(text));
 }
 
+/// A request that never connected sent nothing, so its outcome is known.
+fn cannot_reach_controller(error: CliError) -> CliError {
+    CliError {
+        category: ExitCategory::Connection,
+        message: format!("cannot reach the controller, nothing was sent: {error}"),
+        not_sent: true,
+    }
+}
+
 /// A state-changing request whose transport failed may have reached the
 /// controller. Name the command that shows the current state.
 fn change_outcome_unknown(error: CliError, action: &str, check: &str) -> CliError {
     if error.category != ExitCategory::Connection {
         return error;
+    }
+    if error.not_sent {
+        return cannot_reach_controller(error);
     }
     CliError::new(
         error.category,
@@ -3413,6 +3467,9 @@ fn unreadable_withdrawal_answer(
     if status.is_none() && error.category != ExitCategory::Connection {
         return error;
     }
+    if status.is_none() && error.not_sent {
+        return cannot_reach_controller(error);
+    }
     let status = status.map(|s| format!(" ({s})")).unwrap_or_default();
     let WithdrawalSubject { name, check } = subject;
     CliError::new(
@@ -4111,6 +4168,9 @@ fn safelist_unknown_outcome(
 fn safelist_connection_unknown(error: CliError) -> CliError {
     if error.category != ExitCategory::Connection {
         return error;
+    }
+    if error.not_sent {
+        return cannot_reach_controller(error);
     }
     CliError::new(
         error.category,
@@ -6717,6 +6777,43 @@ mod tests {
             server.abort();
             let _ = server.await;
         }
+    }
+
+    #[tokio::test]
+    async fn connection_failure_after_a_redirect_is_not_marked_not_sent() {
+        use tokio::io::AsyncWriteExt;
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            let reply = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{closed_addr}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+        });
+        let client = Client::new(base, None).unwrap();
+        let result = automation::run(
+            &client,
+            automation::AutomationCommands::Pause {
+                reason: "redirected".into(),
+            },
+            OutputFormat::Table,
+        )
+        .await;
+        server.await.unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), 3, "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains("automation pause outcome unknown"),
+            "{message}"
+        );
+        assert!(!message.contains("nothing was sent"), "{message}");
     }
 
     #[tokio::test]

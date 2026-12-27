@@ -1,8 +1,9 @@
 //! Pause, review and resume automatic mitigations at this controller's POP.
 
 use super::{
-    CliError, Client, ExitCategory, HttpFailure, OutputFormat, confirm_prompt, diagnostic,
-    format_http_error, human_text, parse_reason, println_redacted, response_body,
+    CliError, Client, ExitCategory, HttpFailure, OutputFormat, cannot_reach_controller,
+    confirm_prompt, diagnostic, format_http_error, human_text, parse_reason, println_redacted,
+    response_body,
 };
 use clap::Subcommand;
 use reqwest::StatusCode;
@@ -251,11 +252,12 @@ async fn get_json(
     action: &str,
     format: Option<OutputFormat>,
 ) -> Result<Value, CliError> {
+    let redirects = client.redirect_count();
     let response = client
         .request(reqwest::Method::GET, path)
         .send()
         .await
-        .map_err(|err| client.request_failed(err))?;
+        .map_err(|err| client.request_failed(err, redirects))?;
     let status = response.status();
     if !status.is_success() {
         let body = response.json::<Value>().await.unwrap_or_default();
@@ -375,7 +377,9 @@ async fn send_mutation(
         .post_change_response(path, body)
         .await
         .map_err(|err| {
-            if err.category == ExitCategory::Connection {
+            if err.not_sent {
+                cannot_reach_controller(err)
+            } else if err.category == ExitCategory::Connection {
                 unknown_error(err.category, format!(": {err}"))
             } else {
                 err
