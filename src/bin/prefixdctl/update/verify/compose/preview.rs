@@ -219,7 +219,11 @@ pub(super) async fn run(from: &str, platform: &str, plan: &mut Plan) -> Option<D
             return None;
         }
     };
-    let deployment = review_running(&config, &data, expected, platform, plan)?;
+    let mut deployment = review_running(&config, &data, expected, platform, plan)?;
+    if let Err(reason) = super::complete_deployment(&mut deployment, &config, &project) {
+        plan.unknown(reason);
+        return None;
+    }
     (!overridden).then_some(deployment)
 }
 
@@ -269,7 +273,7 @@ fn known_applications(bytes: &[u8], template: &str) -> bool {
             && let Some((repo, _)) = default.as_str().and_then(|s| s.rsplit_once(':'))
             && matches!(
                 image.as_str().and_then(|s| s.strip_prefix(repo)),
-                Some(":0.31.0}" | ":0.31.1}")
+                Some(":0.31.0}" | ":0.31.1}" | ":0.32.0}")
             )
         {
             *image = default.clone();
@@ -835,6 +839,12 @@ fn review_running(
         controller_user: controller.user,
         controller_env: controller.environment,
         controller_ip,
+        project: String::new(),
+        overlays: Vec::new(),
+        network: String::new(),
+        controller_mounts: Vec::new(),
+        env_digest: String::new(),
+        layout_digest: String::new(),
     })
 }
 

@@ -1,5 +1,106 @@
 # Upgrade Guide
 
+## Upgrade the bundled Compose installation
+
+Use the **target release's** `prefixdctl` on the Linux host that runs Compose.
+Release 0.32.0 supports only the preview (`--plan`), not `apply` or `back`.
+For releases that support both commands, use one controller, rustbgpd and the bundled
+PostgreSQL 16 or 18 on the same host. For GoBGP, separate hosts, custom overrides
+or older versions, follow the [manual checklist](#upgrade-checklist).
+
+### Get the target command on the host
+
+From a trusted checkout, use the [first download script](../../scripts/first-download.sh),
+not a script from the unverified archive. On Linux x86_64 or arm64, install
+`curl`, `jq`, GNU coreutils, `tar` and gzip. Use cosign 3.1.6 or leave cosign
+off `PATH` to use its pinned image with local Docker. See
+[first download requirements](#first-download-of-prefixdctl) for network and Docker details.
+
+Replace `X.Y.Z` with the target version. Run these commands from the trusted
+checkout on the Compose host. The script verifies the signed manifest and archive
+digest before extracting `prefixdctl` into a fresh private directory.
+
+```bash
+version=X.Y.Z
+script="$PWD/scripts/first-download.sh"
+bindir=$(mktemp -d "$HOME/prefixdctl.XXXXXXXX") &&
+  (cd "$bindir" && sh "$script" "v$version") &&
+  export PATH="$bindir:$PATH" &&
+  prefixdctl --version
+```
+
+Stop if verification fails or the version differs. Keep that directory on `PATH`
+for recovery. In the same shell, change to the deployment directory. With Docker
+access and a token that can read health, run:
+
+```bash
+prefixdctl --token-file .prefixd/cli.token update apply "$version" --plan
+prefixdctl --token-file .prefixd/cli.token update apply "$version"
+```
+
+The first command checks the installation. The second verifies both releases,
+downloads the images, tests a private backup under `$HOME/prefixd-backup` and
+times the database copy and migrations. Keep the backup and `.prefixd/update.json`
+private. Read the manual steps before typing the target version. Press Enter to cancel.
+Do not change `.env`, the configuration or the Compose project during the upgrade.
+The command keeps the owner, group and mode of `.env` or refuses before stopping.
+Counts at confirmation reflect the rules after rehearsal. If either class changes
+between none and some, run the check again.
+
+**During the stop nobody can withdraw a rule or protect a new attack.** Allow
+about a minute, up to four minutes for both starts with leased rules. The speaker
+stays up. A rule can stay past its own end. A failed start can shorten
+protection to one lease (60 seconds by default). The planned latest end is
+four minutes plus one lease after the stop, not a guaranteed minimum.
+A late renewal or a stalled Docker stop can delay that end. Rely on the
+reported speaker observation, not a countdown. Unleased rules can stay longer.
+Without leased rules each start can wait ten minutes, plus three times the
+measured migration time for the new version. A minute without progress ends
+the wait. A lease with no rules does not prevent a quiet upgrade.
+
+If the new controller never became ready, the command tries the old version once
+when safe. It keeps the live database if the old version can read it. Otherwise
+it checks the copy against live data before swapping them and keeps the failed
+database. Promoting the copy signs everyone out and cancels pending SSO sign-ins
+without changing API tokens; keeping the live database preserves sign-ins.
+A swap can discard a corroborating signal accepted after the copy,
+even if the sender received HTTP 200. Neither command restores the dump.
+After readiness use the
+[manual rollback procedure](#rollback), even if the controller immediately dies.
+
+### Resume an interrupted upgrade
+
+Use the same binary, directory, API address and token file. Follow the last
+command printed. If the original controller restarted before handoff but is
+not ready, Docker keeps trying on exit. Check `docker logs --tail 50 prefixd`,
+fix the cause and repeat `apply` once the controller is ready. If killed
+during the forward upgrade, repeat `update apply X.Y.Z` with the same token.
+If interrupted while going back, run `prefixdctl update back`. A recorded return
+also continues on `apply`. If the command could not save that decision, fix disk
+space or permissions and use `back`. If the state file cannot be read, keep both
+databases and the tested backup. Restore the original private state file or
+follow the [one-way restore drill](#one-way-restore-drill). Do not run
+`docker compose down`: it stops the speaker and drops the routes. If the command
+is killed while the new controller keeps restarting, nothing enforces the hold
+limit. Resume promptly, even if the lease has already expired.
+If `down` already ran, resume directly. The command restores PostgreSQL,
+the speaker and the previously running nginx proxy. A proxy warning after
+completion does not undo the upgrade or return. Check nginx and test
+`/v1/ready` at your public address with normal certificate verification.
+If a plain `up` migrated the database again after the return decision,
+both commands continue forward. Keep any named unused copy until you have
+checked the installation.
+
+A failed comparison leaves both databases in place. Do not replace newer work
+with the copy. Fix the new version and resume forward, or follow the
+[one-way restore drill](#one-way-restore-drill) with the printed backup.
+After success, check the dashboard and reconciliation before removing the
+named old copy. A later `docker compose up -d` with a new Compose file can
+restart the speaker. Schedule that change for a quiet window. A running
+`router-check` container keeps its old image until `docker compose up -d`
+recreates it. To update just the reader after a successful upgrade, run
+`docker compose up -d --no-deps router-check`.
+
 ## Router session alerts and migration 047
 
 After 0.32.0, a router peer that prefixd previously saw enabled and Established
@@ -25,11 +126,9 @@ Migration 047 moves the database from schema 46 to schema 47:
 
 Actions before and during upgrade:
 
-- **Stop all controllers together.** Migration 047 is one-way; older binaries
-  refuse schema 47 at startup. Stop the active controller and every standby
-  sharing the database, take and verify a backup at schema 46, and upgrade all
-  controllers together with the dashboard following the
-  [v0.32.0 → 0.33.0 path](#v0320--0330).
+- **Choose the [v0.32.0 → 0.33.0 path](#v0320--0330) for your installation.**
+  Migration 047 is one-way. Older binaries refuse schema 47 at startup.
+  Leave the controller running if you use the bundled upgrade command.
 - **Accept `router_session_down` and optional `detail` in clients.** Consumers
   of `operations.incidents[].causes`, WebSocket `operations_incident` frames,
   and webhook `causes` arrays must accept `router_session_down` and the
@@ -5806,11 +5905,20 @@ prefixdctl migrations
 
 ### v0.32.0 → 0.33.0
 
-**Read first.** These changes need action:
-- [Router session alerts and migration 047](#router-session-alerts-and-migration-047): stop all controllers sharing the database, back up at schema 46, upgrade controllers and dashboard together (one-way migration to schema 47), and accept `router_session_down` and optional `detail` in incident consumers.
-- [Example router neighbor](#example-router-neighbor): remove the example `192.0.2.1` neighbor from an existing speaker config and recreate the speaker.
-- [Move rustbgpd to 0.90.4](#move-rustbgpd-to-0904): run `rustbgpd --check --strict` with 0.90.4 before replacing the speaker (it refuses blank `[peer_groups]` or `[policy.neighbor_sets]` names, neighbor `0.0.0.0`, and `slow_peer_isolation = true` with effective `slow_peer_duration = 0`), then replace the speaker in a quiet window.
+**Bundled rustbgpd installation.** Leave the controller running. Follow
+[Upgrade the bundled Compose installation](#upgrade-the-bundled-compose-installation)
+with `version=0.33.0`. From the deployment directory, use the verified 0.33.0 command:
 
+```bash
+prefixdctl --token-file .prefixd/cli.token update apply 0.33.0 --plan
+prefixdctl --token-file .prefixd/cli.token update apply 0.33.0
+```
+
+Before confirming, check that incident clients accept `router_session_down`
+and optional `detail` as described in [Router session alerts and migration 047](#router-session-alerts-and-migration-047).
+The command tests a backup and stops the controller itself.
+
+**Manual upgrade.** Check incident clients as above.
 Stop every controller sharing the database, verify a PostgreSQL backup at
 schema 46, pull the new controller and dashboard images, start the active
 controller to apply migration 047, verify schema **47/47** in
@@ -5820,7 +5928,15 @@ during the controller update. To go back, stop every controller and restore the
 schema 46 backup following the
 [database downgrade procedure](#database-schema-version-and-downgrade).
 
-After the controller is healthy, handle the speaker updates in a quiet window.
+**After either upgrade**, schedule a quiet window for the speaker. `update apply`
+and `update back` leave the running speaker in place. A later `docker compose up -d`
+with the new Compose file can replace rustbgpd 0.90.3 with 0.90.4.
+
+[Remove the example router neighbor](#example-router-neighbor) if present.
+Before [moving to rustbgpd 0.90.4](#move-rustbgpd-to-0904), run
+`rustbgpd --check --strict` with 0.90.4. It refuses blank `[peer_groups]` or
+`[policy.neighbor_sets]` names, neighbor `0.0.0.0`, and `slow_peer_isolation = true`
+with effective `slow_peer_duration = 0`.
 If both removing the example neighbor and moving to rustbgpd 0.90.4 apply, edit
 the speaker config before recreating the speaker container so BGP sessions drop
 only once. Recreating the speaker ends its BGP sessions and withdraws every

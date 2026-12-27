@@ -426,6 +426,13 @@ Check these on the release candidate before opening the release PR:
       confirmation flow and inspect the audit record.
       Record these browser results separately from the dashboard unit tests
       and build in `just gate`.
+- [ ] For every `images_only` source, run `scripts/test-update-apply.py` with the
+      candidate controller and dashboard on PostgreSQL 16 and 18 before release.
+      Build the debug host tools together with `cargo build --locked --features
+      test-utils --bin prefixdctl --example update_sampler`.
+      Record the sampled speaker inventory through first reconciliation, migration
+      failure, repeated exits, stalled startup, post-ready failure and interruption
+      results. Confirm the release binaries were built without `test-utils`.
 - [ ] The upgrade proof passes. Upgrade from the previous release tag to the
       candidate with a real previous-release database. Build that database
       from the tag; it should hold active manual and detector mitigations and a

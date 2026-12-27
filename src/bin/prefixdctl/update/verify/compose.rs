@@ -1,6 +1,8 @@
 //! Only the selected profile and fixed diagnostics leave the Compose reader.
 use super::{capture, local, policy::valid_digest};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{env, path::Path};
 use tokio::process::Command;
 
@@ -49,6 +51,217 @@ pub(super) struct Deployment {
     pub(super) controller_user: String,
     pub(super) controller_env: Option<Vec<String>>,
     pub(super) controller_ip: String,
+    pub(super) project: String,
+    pub(super) overlays: Vec<String>,
+    pub(super) network: String,
+    pub(super) controller_mounts: Vec<Mount>,
+    pub(super) env_digest: String,
+    pub(super) layout_digest: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum MountKind {
+    Volume,
+    Bind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Mount {
+    pub(super) kind: MountKind,
+    pub(super) source: String,
+    pub(super) target: String,
+    pub(super) read_only: bool,
+}
+
+pub(super) fn mount_spec(mount: &Mount, read_only: bool) -> Option<String> {
+    let kind = match mount.kind {
+        MountKind::Volume => "volume",
+        MountKind::Bind => "bind",
+    };
+    if mount.source.contains(',')
+        || mount.target.contains(',')
+        || mount.source.contains('\n')
+        || mount.target.contains('\n')
+    {
+        return None;
+    }
+    let mut spec = format!(
+        "type={kind},source={},target={}",
+        mount.source, mount.target
+    );
+    if read_only {
+        spec.push_str(",readonly");
+    }
+    Some(spec)
+}
+
+pub(super) struct Layout {
+    pub(super) profile: String,
+    pub(super) overlays: Vec<String>,
+    pub(super) project: String,
+    pub(super) config: Value,
+    pub(super) env_digest: String,
+    pub(super) layout_digest: String,
+}
+
+pub(super) fn shell_overridden() -> bool {
+    OVERRIDES.iter().any(|key| env::var_os(key).is_some())
+}
+
+fn config_digest(domain: &[u8], value: &Value) -> String {
+    let mut hash = Sha256::new();
+    hash.update(domain);
+    hash.update(serde_json::to_vec(value).unwrap_or_default());
+    format!("sha256:{}", hex::encode(hash.finalize()))
+}
+
+pub(super) fn layout_digest(config: &Value) -> String {
+    let mut copy = config.clone();
+    if let Some(object) = copy.get_mut("x-controller").and_then(Value::as_object_mut) {
+        object.remove("image");
+    }
+    // The optional reader inherits init's controller image. Its running
+    // container is not an upgrade target, but Compose renders the new pin.
+    if let Some(image) = copy.pointer_mut("/services/router-check/image")
+        && *image == config["services"]["prefixd-rustbgpd"]["image"]
+    {
+        *image = Value::Null;
+    }
+    if let Some(services) = copy.get_mut("services").and_then(Value::as_object_mut) {
+        for service in ["prefixd-rustbgpd", "prefixd-gobgp", "init", "dashboard"] {
+            if let Some(object) = services.get_mut(service).and_then(Value::as_object_mut) {
+                object.remove("image");
+            }
+        }
+    }
+    config_digest(b"prefixd.update.layout.v1\0", &copy)
+}
+
+pub(super) fn env_digest(config: &Value, profile: &str) -> String {
+    let service = format!("prefixd-{profile}");
+    config_digest(
+        b"prefixd.update.env.v1\0",
+        &config["services"][&service]["environment"],
+    )
+}
+
+pub(super) fn controller_environment(
+    config: &Value,
+    profile: &str,
+) -> Result<Vec<(String, String)>, &'static str> {
+    let service = format!("prefixd-{profile}");
+    let environment = &config["services"][&service]["environment"];
+    let Some(entries) = environment.as_object() else {
+        return Err("unknown: rendered controller environment unavailable");
+    };
+    let mut env = Vec::with_capacity(entries.len());
+    for (name, value) in entries {
+        let value = value
+            .as_str()
+            .ok_or("unknown: rendered controller environment unavailable")?;
+        env.push((name.clone(), value.to_owned()));
+    }
+    env.sort();
+    Ok(env)
+}
+
+pub(super) fn controller_mounts(config: &Value, profile: &str) -> Result<Vec<Mount>, &'static str> {
+    let service = format!("prefixd-{profile}");
+    let entries = config["services"][&service]["volumes"]
+        .as_array()
+        .ok_or(LAYOUT)?;
+    let mut mounts = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let kind = match entry["type"].as_str() {
+            Some("volume") => MountKind::Volume,
+            Some("bind") => MountKind::Bind,
+            _ => return Err(LAYOUT),
+        };
+        let target = entry["target"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or(LAYOUT)?;
+        let source = entry["source"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or(LAYOUT)?;
+        let source = match kind {
+            MountKind::Volume => config["volumes"][source]["name"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .ok_or(LAYOUT)?
+                .to_owned(),
+            MountKind::Bind => source.to_owned(),
+        };
+        mounts.push(Mount {
+            kind,
+            source,
+            target: normalize_path(target).to_owned(),
+            read_only: entry["read_only"] == true,
+        });
+    }
+    Ok(mounts)
+}
+
+pub(super) fn network_name(config: &Value) -> Result<String, &'static str> {
+    config["networks"]["default"]["name"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .ok_or(UNKNOWN)
+}
+
+fn complete_deployment(
+    deployment: &mut Deployment,
+    config: &Value,
+    project: &Project<'_>,
+) -> Result<(), &'static str> {
+    deployment.project = project_name(config)?.to_owned();
+    deployment.overlays = project.overlays.iter().map(|s| (*s).to_owned()).collect();
+    deployment.network = network_name(config)?;
+    deployment.controller_mounts = controller_mounts(config, project.profile)?;
+    deployment.env_digest = env_digest(config, project.profile);
+    deployment.layout_digest = layout_digest(config);
+    Ok(())
+}
+
+pub(super) async fn read_layout() -> Result<Layout, &'static str> {
+    const ENV_FORMAT: &str =
+        "The .env file uses a format the command cannot read; restore the deployment .env file.";
+    const ENV_PROFILE: &str = "The .env file must select exactly one supported speaker profile; set COMPOSE_PROFILES to rustbgpd.";
+    const ENV_FILES: &str =
+        "The .env file selects an unsupported Compose file; use the shipped Compose files only.";
+    const EXTRA_FILE: &str = "An additional Compose file is present in the project directory; move it away before continuing.";
+    const ENV_UNREADABLE: &str = "The deployment .env file could not be read; run the command from the Compose project directory.";
+    const RENDER: &str = "The Compose configuration could not be rendered; check Docker Compose and the shipped Compose files.";
+    if shell_overridden() {
+        return Err(
+            "Shell environment variables override Compose or Docker settings; unset them and retry.",
+        );
+    }
+    let cwd = env::current_dir().map_err(|_| ENV_UNREADABLE)?;
+    if extra_compose_file(&cwd) {
+        return Err(EXTRA_FILE);
+    }
+    let bytes = local(&cwd.join(".env")).ok_or(ENV_UNREADABLE)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| ENV_FORMAT)?;
+    let project = parse_project(text).map_err(|error| match error {
+        ProjectError::Profile => ENV_PROFILE,
+        ProjectError::Files => ENV_FILES,
+        ProjectError::Format => ENV_FORMAT,
+    })?;
+    let config = render(&cwd, &project).await.map_err(|_| RENDER)?;
+    let name = project_name(&config)?.to_owned();
+    Ok(Layout {
+        profile: project.profile.to_owned(),
+        overlays: project.overlays.iter().map(|s| (*s).to_owned()).collect(),
+        project: name,
+        env_digest: env_digest(&config, project.profile),
+        layout_digest: layout_digest(&config),
+        config,
+    })
 }
 
 pub(super) fn docker() -> Command {
@@ -579,7 +792,7 @@ pub(super) async fn inspect(from: &str, platform: &str) -> Result<Deployment, &'
     let config = render(&cwd, &p).await?;
     validate(&config, &p, from)?;
     let (controller, dashboard) = preview::inspect_running(&config, &p).await?;
-    Ok(Deployment {
+    let mut deployment = Deployment {
         profile: p.profile.to_owned(),
         platform: platform.to_owned(),
         controller,
@@ -590,7 +803,15 @@ pub(super) async fn inspect(from: &str, platform: &str) -> Result<Deployment, &'
         controller_user: String::new(),
         controller_env: None,
         controller_ip: String::new(),
-    })
+        project: String::new(),
+        overlays: Vec::new(),
+        network: String::new(),
+        controller_mounts: Vec::new(),
+        env_digest: String::new(),
+        layout_digest: String::new(),
+    };
+    complete_deployment(&mut deployment, &config, &p)?;
+    Ok(deployment)
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@ use super::{
     compose::{self, Deployment},
     plan::Plan,
     policy::Image,
+    runtime::Runtime,
 };
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, time::Duration};
@@ -36,7 +37,7 @@ const RUNNING_OWNER_UNKNOWN: &str = "The running controller did not report a lea
 const UNEXPECTED_LEASE: &str = "The running controller reports a lease that the configuration does not enable; align the configuration and the running controller before upgrading.";
 const LEASE_UNKNOWN: &str = "The speaker lease state is unknown while leased rules are active; restore a known lease state and run the plan again.";
 const LEASE_INTENT_MISMATCH: &str = "The running controller reports no leased intent while active leased rules exist; reconcile the controller and speaker before upgrading.";
-const LEASE_TOO_SHORT: &str = "The lease is too short to hold the rules during the handover; set blackhole.lease_seconds to at least 10 and restart prefixd first.";
+const LEASE_RANGE: &str = "To hold the rules during the upgrade, set blackhole.lease_seconds to 20 through 3360 and restart prefixd first.";
 const POP_MISMATCH: &str = "The running controller's POP differs from prefixd.yaml; check the API address and restore the matching configuration.";
 const SPEAKER_CHANGED: &str = "The speaker in prefixd.yaml is not the one registered in the database, and prefixd would refuse to start; restore the registered speaker before upgrading.";
 const POP_UNKNOWN: &str =
@@ -46,13 +47,7 @@ const EXTRA_LEASE_INTENT: &str = "The controller reports leased intent but the d
 // Docker can also exit 1 before it starts the process. Reserve 42 for a
 // rejection from prefixd itself; a failed pull or launch is missing evidence.
 // The time limit runs inside: killing the client does not stop a container.
-const CHECK: &str = "timeout -k 5 60 /usr/local/bin/prefixd --check --config /etc/prefixd; case $? in 0) exit 0;; 1) exit 42;; *) exit 125;; esac";
-
-enum ReadFile {
-    Present(Vec<u8>),
-    Absent,
-    Unreadable,
-}
+const CHECK: &str = "timeout -k 3 12 /usr/local/bin/prefixd --check --config /etc/prefixd; case $? in 0) exit 0;; 1) exit 42;; *) exit 125;; esac";
 
 pub(super) async fn inspect(deployment: &Deployment, plan: &mut Plan) {
     let id = deployment.controller_id.as_str();
@@ -102,6 +97,32 @@ fn check_result(
     }
 }
 
+pub(super) fn apply_controller_env(cmd: &mut Command, variables: &[String]) -> Option<()> {
+    for variable in variables {
+        let (name, value) = variable.split_once('=')?;
+        // The host client needs its own PATH, and the controller image has one.
+        if name == "PATH" {
+            continue;
+        }
+        // These values also reach the host Docker client. Never let a container
+        // redirect the client, change its loader or select a host executable.
+        if name.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || name.starts_with("DOCKER_")
+            || name.starts_with("LD_")
+            || name.starts_with("DYLD_")
+            || matches!(
+                name,
+                "HOME" | "BASH_ENV" | "ENV" | "GODEBUG" | "GOTRACEBACK"
+            )
+        {
+            return None;
+        }
+        cmd.env(name, value).args(["-e", name]);
+    }
+    Some(())
+}
+
 fn check_command(deployment: &Deployment, image: &Image) -> Option<Command> {
     // A drifted account is already a refusal. Do not run a check as root.
     if deployment.controller_user != "999:999" {
@@ -123,28 +144,7 @@ fn check_command(deployment: &Deployment, image: &Image) -> Option<Command> {
         "--entrypoint",
         "/bin/sh",
     ]);
-    for variable in deployment.controller_env.as_ref()? {
-        let (name, value) = variable.split_once('=')?;
-        // The host client needs its own PATH, and the new image has one.
-        if name == "PATH" {
-            continue;
-        }
-        // These values also reach the host Docker client. Never let a container
-        // redirect the client, change its loader or select a host executable.
-        if name.is_empty()
-            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            || name.starts_with("DOCKER_")
-            || name.starts_with("LD_")
-            || name.starts_with("DYLD_")
-            || matches!(
-                name,
-                "HOME" | "BASH_ENV" | "ENV" | "GODEBUG" | "GOTRACEBACK"
-            )
-        {
-            return None;
-        }
-        cmd.env(name, value).args(["-e", name]);
-    }
+    apply_controller_env(&mut cmd, deployment.controller_env.as_ref()?)?;
     cmd.arg(format!("{}@{}", image.repository, image.index_digest))
         .args(["-c", CHECK]);
     Some(cmd)
@@ -159,31 +159,139 @@ pub(super) async fn new_check(deployment: &Deployment, image: &Image, plan: &mut
     plan.new_config_valid = check_result(result, plan, NEW_CHECK_FAILED, NEW_CHECK_UNAVAILABLE);
 }
 
-async fn read_config_file(id: &str, name: &'static str) -> ReadFile {
-    let path = format!("{CONFIG_DIR}/{name}");
-    let script =
-        format!("if [ -e '{path}' ] || [ -L '{path}' ]; then cat '{path}'; else exit 44; fi");
-    let mut cmd = compose::docker();
-    cmd.args(["exec", id, "sh", "-c", &script]);
-    match capture(cmd).await {
-        Ok(bytes) => ReadFile::Present(bytes),
-        Err(super::CommandError::Exited(44)) => ReadFile::Absent,
-        Err(_) => ReadFile::Unreadable,
+// Frame raw bytes, including empty files, in one exec. An incomplete read
+// or a different byte count invalidates the entire snapshot.
+const READ_CONFIG: &str = r#"cd "$1"; shift
+for file do
+    if [ -e "$file" ] || [ -L "$file" ]; then
+        test -f "$file"
+        wc -c < "$file"
+        cat "$file"
+    else
+        echo -
+    fi
+done"#;
+
+fn decode_files(mut bytes: &[u8]) -> Option<BTreeMap<&'static str, Vec<u8>>> {
+    let mut files = BTreeMap::new();
+    for name in FILES {
+        let end = bytes.iter().position(|&b| b == b'\n')?;
+        let header = std::str::from_utf8(&bytes[..end]).ok()?.trim();
+        bytes = &bytes[end + 1..];
+        if header != "-" {
+            let (file, rest) = bytes.split_at_checked(header.parse().ok()?)?;
+            files.insert(name, file.to_vec());
+            bytes = rest;
+        }
     }
+    bytes.is_empty().then_some(files)
 }
 
 async fn read_config_files(id: &str) -> Option<BTreeMap<&'static str, Vec<u8>>> {
-    let mut files = BTreeMap::new();
-    for name in FILES {
-        match read_config_file(id, name).await {
-            ReadFile::Present(bytes) => {
-                files.insert(name, bytes);
-            }
-            ReadFile::Absent => {}
-            ReadFile::Unreadable => return None,
-        }
+    let mut cmd = compose::docker();
+    cmd.args(["exec", id, "sh", "-ec", READ_CONFIG, "sh", CONFIG_DIR])
+        .args(FILES);
+    decode_files(&capture(cmd).await.ok()?)
+}
+
+const CONFIG_DIGEST_UNREADABLE: &str = "The configuration files could not be read from the controller container; check Docker access and retry.";
+const CONFIG_DIGEST_MISMATCH: &str =
+    "The configuration files changed after the checks; restore the configuration and try again.";
+const OLD_IMAGE_CHECK_FAILED: &str =
+    "The old version rejects the configuration in its check; fix the configuration and try again.";
+const OLD_IMAGE_CHECK_UNAVAILABLE: &str = "The old version configuration check could not be run; check the old controller image and Docker access, then retry.";
+const NEW_IMAGE_CHECK_FAILED: &str =
+    "The new version rejects the configuration in its check; fix the configuration and try again.";
+const NEW_IMAGE_CHECK_UNAVAILABLE: &str = "The new version configuration check could not be run; check the new controller image and Docker access, then retry.";
+
+fn valid_container_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub(super) async fn digest_in(container_id: &str) -> Result<String, &'static str> {
+    if !valid_container_id(container_id) {
+        return Err(CONFIG_DIGEST_UNREADABLE);
     }
-    Some(files)
+    let files = read_config_files(container_id)
+        .await
+        .ok_or(CONFIG_DIGEST_UNREADABLE)?;
+    Ok(config_digest(&files))
+}
+
+pub(super) async fn verify_digest(container_id: &str, expected: &str) -> Result<(), &'static str> {
+    if digest_in(container_id).await? == expected {
+        Ok(())
+    } else {
+        Err(CONFIG_DIGEST_MISMATCH)
+    }
+}
+
+enum ImageCheck {
+    Valid,
+    Rejected,
+    Unavailable,
+}
+
+async fn run_image_check(runtime: &Runtime, reference: &str) -> ImageCheck {
+    if runtime.controller_user != "999:999" {
+        return ImageCheck::Unavailable;
+    }
+    let Ok(environment) = runtime.controller_env().await else {
+        return ImageCheck::Unavailable;
+    };
+    let Ok(image) = runtime.local_image_id(reference).await else {
+        return ImageCheck::Unavailable;
+    };
+    let Some(mounts) = runtime
+        .controller_mounts
+        .iter()
+        .map(|mount| compose::mount_spec(mount, true))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return ImageCheck::Unavailable;
+    };
+    let mut cmd = compose::docker();
+    cmd.args([
+        "run",
+        "--rm",
+        "--pull=never",
+        "--network",
+        "none",
+        "--read-only",
+        "--log-driver=none",
+        "--user",
+        "999:999",
+        "--entrypoint",
+        "/bin/sh",
+    ]);
+    for mount in mounts {
+        cmd.args(["--mount", &mount]);
+    }
+    if apply_controller_env(&mut cmd, &environment).is_none() {
+        return ImageCheck::Unavailable;
+    }
+    cmd.arg(image).args(["-c", CHECK]);
+    match capture(cmd).await {
+        Ok(_) => ImageCheck::Valid,
+        Err(super::CommandError::Exited(42)) => ImageCheck::Rejected,
+        Err(_) => ImageCheck::Unavailable,
+    }
+}
+
+pub(super) async fn check_old(runtime: &Runtime) -> Result<(), &'static str> {
+    match run_image_check(runtime, &runtime.old[0]).await {
+        ImageCheck::Valid => Ok(()),
+        ImageCheck::Rejected => Err(OLD_IMAGE_CHECK_FAILED),
+        ImageCheck::Unavailable => Err(OLD_IMAGE_CHECK_UNAVAILABLE),
+    }
+}
+
+pub(super) async fn check_new(runtime: &Runtime) -> Result<(), &'static str> {
+    match run_image_check(runtime, &runtime.new[0]).await {
+        ImageCheck::Valid => Ok(()),
+        ImageCheck::Rejected => Err(NEW_IMAGE_CHECK_FAILED),
+        ImageCheck::Unavailable => Err(NEW_IMAGE_CHECK_UNAVAILABLE),
+    }
 }
 
 fn config_digest(files: &BTreeMap<&'static str, Vec<u8>>) -> String {
@@ -263,8 +371,11 @@ fn evaluate_lease(plan: &mut Plan) {
         Some(_) => {}
     }
     // The running keeper, not a pending edit to prefixd.yaml, renews until stop.
-    if plan.lease_seconds.is_some_and(|seconds| seconds < 10) {
-        plan.refuse(LEASE_TOO_SHORT);
+    if plan.lease_seconds.is_some_and(|seconds| {
+        !(u64::from(super::helper::MIN_LEASE)..=u64::from(super::helper::MAX_LEASE))
+            .contains(&seconds)
+    }) {
+        plan.refuse(LEASE_RANGE);
     }
     if plan.has_leased_intent == Some(false) {
         plan.refuse(LEASE_INTENT_MISMATCH);
@@ -311,6 +422,32 @@ mod tests {
 
     fn owner_pop(pop: &str) -> String {
         prefixd::domain::controller_owner(pop, target())
+    }
+
+    #[test]
+    fn config_snapshot_distinguishes_empty_absent_and_failed_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = || {
+            std::process::Command::new("sh")
+                .args(["-ec", READ_CONFIG, "sh"])
+                .arg(dir.path())
+                .args(FILES)
+                .output()
+                .unwrap()
+        };
+        std::fs::write(dir.path().join(FILES[0]), b"\xff\n-\n").unwrap();
+        std::fs::write(dir.path().join(FILES[3]), b"").unwrap();
+        let mut output = read();
+        assert!(output.status.success());
+        assert_eq!(
+            decode_files(&output.stdout).unwrap(),
+            BTreeMap::from([(FILES[0], b"\xff\n-\n".to_vec()), (FILES[3], vec![]),])
+        );
+        assert!(decode_files(&output.stdout[..output.stdout.len() - 1]).is_none());
+        output.stdout.push(0);
+        assert!(decode_files(&output.stdout).is_none());
+        std::fs::create_dir(dir.path().join(FILES[4])).unwrap();
+        assert!(!read().status.success());
     }
 
     #[test]
@@ -363,6 +500,12 @@ mod tests {
                 format!("PREFIXD_OIDC_SECRET={secret}"),
                 format!("DATABASE_URL=postgres://prefixd:{secret}@postgres/prefixd"),
             ]),
+            project: String::new(),
+            overlays: Vec::new(),
+            network: String::new(),
+            controller_mounts: Vec::new(),
+            env_digest: String::new(),
+            layout_digest: String::new(),
         };
         let image = Image {
             repository: "ghcr.io/lance0/prefixd".into(),
@@ -534,6 +677,12 @@ mod tests {
             controller_id: id.into(),
             controller_user: "999:999".into(),
             controller_env: serde_json::from_slice(&capture(env).await.unwrap()).unwrap(),
+            project: String::new(),
+            overlays: Vec::new(),
+            network: String::new(),
+            controller_mounts: Vec::new(),
+            env_digest: String::new(),
+            layout_digest: String::new(),
         };
         let mut clean = Plan::default();
         inspect(&d, &mut clean).await;
@@ -674,8 +823,17 @@ mod tests {
     }
 
     #[test]
-    fn handover_needs_ten_seconds_only_for_active_leased_rules() {
-        for (leased, seconds, refused) in [(1, 9, true), (1, 10, false), (0, 5, false)] {
+    fn handover_range_applies_only_to_active_leased_rules() {
+        for (leased, seconds, refused) in [
+            (1, 15, true),
+            (1, 19, true),
+            (1, 20, false),
+            (1, 3360, false),
+            (1, 3361, true),
+            (1, 3600, true),
+            (0, 3600, false),
+            (0, 5, false),
+        ] {
             let mut plan = Plan::default();
             plan.leased = Some(leased);
             plan.unleased = Some(1);
@@ -686,7 +844,7 @@ mod tests {
             plan.renewal_overdue = Some(false);
             evaluate_lease(&mut plan);
             if refused {
-                assert_eq!(plan.refusals, [LEASE_TOO_SHORT]);
+                assert_eq!(plan.refusals, [LEASE_RANGE]);
             } else {
                 assert!(plan.refusals.is_empty());
             }

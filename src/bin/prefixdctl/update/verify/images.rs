@@ -334,6 +334,18 @@ fn difference(role: Role, field: Field) -> &'static str {
     }
 }
 
+fn compatible_environment(role: Role, old: &[String], new: &[String]) -> bool {
+    const DNS: &str = "BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS=";
+    old == new
+        || (role == Role::Dashboard
+            && new.len() == old.len() + 1
+            && !old.iter().any(|v| v.starts_with(DNS))
+            && new
+                .iter()
+                .filter(|v| *v != "BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS=0")
+                .eq(old))
+}
+
 fn judge(
     role: Role,
     running: Option<bool>,
@@ -362,7 +374,10 @@ fn judge(
     };
     if let (Some(old), Some(new)) = (old, new) {
         for (field, changed) in [
-            (Field::Environment, old.env != new.env),
+            (
+                Field::Environment,
+                !compatible_environment(role, &old.env, &new.env),
+            ),
             (Field::Volumes, old.volumes != new.volumes),
             (Field::Entrypoint, old.entrypoint != new.entrypoint),
             (Field::Command, old.cmd != new.cmd),
@@ -482,6 +497,21 @@ mod tests {
             cmd: Some(vec!["serve".into()]),
             user: Some("1000:1000".into()),
         }
+    }
+
+    #[test]
+    fn only_dashboard_may_add_zero_dns_ttl() {
+        let old = base().env;
+        let mut new = old.clone();
+        new.insert(0, "BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS=0".into());
+        assert!(compatible_environment(Role::Dashboard, &old, &new));
+        assert!(!compatible_environment(Role::Controller, &old, &new));
+        let mut changed = new.clone();
+        changed[0].push('1');
+        assert!(!compatible_environment(Role::Dashboard, &old, &changed));
+        assert!(!compatible_environment(Role::Dashboard, &changed, &new));
+        new.insert(0, new[0].clone());
+        assert!(!compatible_environment(Role::Dashboard, &changed, &new));
     }
 
     #[test]

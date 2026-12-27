@@ -18,7 +18,7 @@ const READ_ONLY: &str = "SET default_transaction_read_only = on; \
 // The guide's PostgreSQL 16 to 18 query plus the connection limit, together
 // with the schema, target binding, sessions, route intent and database size.
 // Tables are qualified so a non-default search path cannot change the read.
-const READ: &str = r#"
+const READ_SQL: &str = r#"
 SELECT json_build_object(
   'major', current_setting('server_version_num')::int / 10000,
   'extras', (
@@ -27,6 +27,10 @@ SELECT json_build_object(
       SELECT 'extra' AS reason
       FROM pg_database
       WHERE datname NOT IN ('prefixd', 'postgres', 'template0', 'template1')
+        AND NOT (datname ~ '^prefixd_before_[A-Za-z0-9_]+_[0-9]{8}_[0-9]{6}_[0-9a-f]{8}$'
+          AND coalesce(shobj_description(oid, 'pg_database'), '') = 'prefixd_upgrade_archive:' || datname)
+        AND NOT (datname ~ '^prefixd_failed_[0-9]{8}_[0-9]{4,6}$'
+          AND coalesce(shobj_description(oid, 'pg_database'), '') = 'prefixd_upgrade_failed:' || datname)
       UNION ALL
       SELECT 'extra'
       FROM pg_roles
@@ -102,6 +106,8 @@ SELECT json_build_object(
           AND coalesce(d.snapshot_json::jsonb ->> 'dry_run', 'false') <> 'true'
       ),
       'leased', count(owner),
+      'first_owner', min(owner),
+      'last_owner', max(owner),
       'last_end_seconds', floor(extract(epoch FROM (
           max(expires_at) FILTER (WHERE owner IS NOT NULL) - statement_timestamp()
       )))::bigint,
@@ -119,6 +125,10 @@ SELECT json_build_object(
   'data_directory', current_setting('data_directory')
 )::text
 "#;
+
+pub(super) fn read() -> &'static str {
+    READ_SQL
+}
 
 const DB_UNREADABLE: &str = "The database state could not be read, so check that PostgreSQL is running and reachable before upgrading.";
 const SETTINGS: &str = "Database or role settings other than the shipped defaults are present, so remove them or move them by hand as the PostgreSQL 16 to 18 guide describes before upgrading.";
@@ -186,7 +196,7 @@ fn apply_extras(extras: &Value, plan: &mut Plan) {
 }
 
 /// POP, target ID, and the target's backend, endpoint and namespace.
-type Binding = (String, Uuid, [String; 3]);
+pub(super) type Binding = (String, Uuid, [String; 3]);
 
 fn apply_bindings(bindings: &[Binding], plan: &mut Plan) {
     match bindings {
@@ -215,6 +225,19 @@ fn apply_sessions(sessions: &[Session], controller_ip: &str, plan: &mut Plan) {
     }) {
         plan.refuse(SESSION);
     }
+}
+
+pub(super) async fn current_rules(pg: &str) -> Result<(u64, u64), &'static str> {
+    let mut snapshot = psql(pg).await.ok_or(DB_UNREADABLE)?;
+    let routes: Routes =
+        serde_json::from_value(snapshot["routes"].take()).map_err(|_| ROUTES_UNREADABLE)?;
+    let mut plan = Plan::default();
+    let counts = (routes.leased, routes.unleased);
+    apply_routes(routes, &mut plan);
+    if let Some(reason) = plan.refusals.first().or(plan.unverified.first()) {
+        return Err(reason);
+    }
+    Ok(counts)
 }
 
 fn apply_routes(routes: Routes, plan: &mut Plan) {
@@ -257,7 +280,7 @@ fn parse_df(output: &str) -> Option<u64> {
     available.parse::<u64>().ok()?.checked_mul(1024)
 }
 
-fn resolve_backup_parent(home: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_backup_parent(home: &Path) -> Option<PathBuf> {
     if !home.is_dir() {
         return None;
     }
@@ -273,6 +296,43 @@ fn resolve_backup_parent(home: &Path) -> Option<PathBuf> {
         access(&parent, Access::WRITE_OK | Access::EXEC_OK).ok()?;
     }
     Some(parent)
+}
+
+pub(crate) fn ensure_backup_parent() -> Result<PathBuf, &'static str> {
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .ok_or(BACKUP_INVALID)?;
+    if !home.is_dir() {
+        return Err(BACKUP_INVALID);
+    }
+    let parent = home.join("prefixd-backup");
+    match std::fs::symlink_metadata(&parent) {
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+                let mut builder = std::fs::DirBuilder::new();
+                builder.mode(0o700);
+                builder.create(&parent).map_err(|_| BACKUP_INVALID)?;
+                std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|_| BACKUP_INVALID)?;
+            }
+            #[cfg(not(unix))]
+            std::fs::create_dir(&parent).map_err(|_| BACKUP_INVALID)?;
+        }
+        _ => return Err(BACKUP_INVALID),
+    }
+    resolve_backup_parent(&home).ok_or(BACKUP_INVALID)
+}
+
+pub(crate) fn data_directory(major: u64) -> Option<&'static str> {
+    match major {
+        16 => Some("/var/lib/postgresql/data"),
+        18 => Some("/var/lib/postgresql/18/docker"),
+        _ => None,
+    }
 }
 
 #[cfg(unix)]
@@ -329,7 +389,8 @@ fn apply_space(
     }
 }
 
-async fn psql(postgres_id: &str) -> Option<Value> {
+pub(super) async fn psql(postgres_id: &str) -> Option<Value> {
+    let read_sql = read();
     let mut cmd = compose::docker();
     cmd.args([
         "exec",
@@ -348,12 +409,12 @@ async fn psql(postgres_id: &str) -> Option<Value> {
         "-c",
         READ_ONLY,
         "-c",
-        READ,
+        read_sql,
     ]);
     serde_json::from_slice(&capture(cmd).await.ok()?).ok()
 }
 
-async fn container_free(postgres_id: &str, data_directory: &str) -> Option<u64> {
+pub(crate) async fn container_free(postgres_id: &str, data_directory: &str) -> Option<u64> {
     let mut cmd = compose::docker();
     cmd.args(["exec", postgres_id, "df", "-Pk", data_directory]);
     let bytes = capture(cmd).await.ok()?;

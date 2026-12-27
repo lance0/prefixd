@@ -12,6 +12,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY build.rs ./
 COPY proto ./proto
 COPY benches ./benches
+COPY examples ./examples
 
 # Create dummy src to cache dependencies
 RUN mkdir -p src/bin && \

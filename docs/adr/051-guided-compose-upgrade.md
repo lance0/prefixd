@@ -1,6 +1,6 @@
 # ADR 051: Upgrade a Compose install with one command
 
-**Accepted, 2026-12-25. Only the preview (`--plan`) is implemented.**
+**Accepted, 2026-12-25. Amended 2026-12-26: recovery, copy permission and lease timing.**
 
 ## Context
 
@@ -66,8 +66,15 @@ new file and a rename. Everything else must fit the new images as it is:
   keep running and may be older, as after an upgrade by the guide: only their version, their
   data volume or socket and their network are checked. An own override file, another database
   address or a published PostgreSQL port is refused.
+  The optional `router-check` reader inherits the controller image pin. Ignore that
+  image in the layout comparison only when it matches the controller. Neither
+  direction replaces the reader. The helper sees the read-only reports volume,
+  not the reader's keys. Start or update the reader separately after success.
 - **Images.** Environment, volumes, entrypoint, command and user must be equal in the old
-  and new image, for controller and dashboard. A difference is refused.
+  and new image, for controller and dashboard. The one reviewed addition is
+  `BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS=0` in the dashboard: Bun must resolve the
+  replacement controller's address instead of using its cached address. A change
+  to an existing value, a duplicate or any other difference is refused.
 - **Configuration.** The new and the old `--check` pass on the files. The new one runs in the
   new controller image, without a network and with the environment and the mounts, read-only,
   of the running controller. No copy of the files is made. Their digests are kept; a change
@@ -91,6 +98,11 @@ new file and a rename. Everything else must fit the new images as it is:
 command copies that database the way it will later copy the real one, and the new version
 migrates it. This tests the backup and the rights, and measures copy and migration. Both
 scratch databases are removed before the stop.
+Each scratch database gets the run ID as a database comment immediately after creation.
+Cleanup checks the derived name, live role and comment. A collision, or a kill between
+creation and marking, leaves an unproven database. Stop and name it for manual inspection;
+never drop it on the strength of a journal alone. Discard unfinished dumps on failure or
+on the next run. Report the path of every retained backup.
 
 **Manual points.** Each source version in `release/upgrades.json` has points with one
 sentence and a guide link: `check` (the command tests it), `before` (shown before the
@@ -102,10 +114,18 @@ first that a plain `docker compose up -d` with a new Compose file can restart th
 ### 3. Active rules are held, for at most five minutes
 
 While prefixd is stopped, the command renews the lease so that active leased rules stay,
-also past their own end. Nobody can withdraw a rule in that time. **All renewals together
-end at one latest time: four minutes plus `blackhole.lease_seconds` after the stop begins,
-so five minutes with the shipped 60 seconds.** It is fixed once, stored, and kept by every
-rerun. The plan names it before the confirmation. Only the command keeps this limit: if it
+also past their own end. Nobody can withdraw a rule in that time. **The planned latest
+end is four minutes plus `blackhole.lease_seconds` after the stop begins, so five minutes
+with the shipped 60 seconds. There is no four-minute minimum.** The 0.31.1 controller
+can renew to one lease before its port opens and fail before the helper repairs that
+shorter renewal. Never extend the hold on exit: the command may no longer have the
+fence or know which rules still belong to it. A controller request handled
+late within its 30-second deadline can move the end by that delay; so can a Docker stop
+that hangs. The planned end is fixed once, stored, and kept by every
+rerun. The host saves the Linux boot ID and the deadline in milliseconds of boot time
+(`/proc/sys/kernel/random/boot_id` and `/proc/uptime`). The helper must share the host's
+time namespace. It refuses a different boot and checks boot time before each send.
+Wall time is for display only. The plan names the limit before confirmation. If the command
 is killed while the new version fails again and again, the last sentence of
 [After an interruption](#after-an-interruption) applies, and the confirmation says so.
 
@@ -115,54 +135,101 @@ is killed while the new version fails again and again, the last sentence of
 | Read the speaker, renew | 5 s |
 | Copy | twice the measured time, `C` |
 | New version: migrate, then no progress | three times the measured time, `M`, + 30 s |
-| Stop it (10 s), check, renew, swap (10 s) | 20 s |
+| Stop it and record the return | 10 s |
+| Wait for its sessions, end exact matches and wait again | 5 s + 5 s |
+| Check, renew, swap | 10 s |
 | Old version: no progress, stop it | 30 s + 10 s |
 | Last lease of an old version that died near the end | `lease_seconds` |
 
-That is 160 s + `lease_seconds` + 2`C` + 3`M`; `C` and `M` count as at least 5 seconds. With
-leased rules active, a plan that ends after the latest time is refused, so if 2`C` + 3`M` is
-over 80 s with any `lease_seconds`; the message names both times. A minute less would leave
-only 20 s. A step that takes longer than allowed is stopped. Without leased rules there is no
-latest time. Rules without a lease stay until a controller withdraws them.
+That is 170 s + `lease_seconds` + 2`C` + 3`M`; `C` and `M` count as at least 5 seconds. With
+leased rules active, refuse the upgrade if 2`C` + 3`M` exceeds 70 s, regardless of
+`lease_seconds`. A minute less would leave only 10 s, below the 25 s minimum.
+These are planning allowances, not the sum of all subprocess timeouts.
+Slow Docker calls, a database restart or a slow return can exhaust the hold before
+a controller is ready. Without leased rules there is no latest time. Rules without
+a lease stay until a controller withdraws them.
+
+The database fence can pass to the helper before Compose returns from stopping
+the controller. The first free-space request allows the unspent part of that
+same stop timeout before its five-second reply window. The helper keeps checking
+the fence and lease during that wait. Neither the copy nor the hold gets a new
+deadline, and a closed input cancels the wait.
 
 - **The speaker says what is true.** The command prints only an end time that it has just
   read from the speaker. A missing answer is an error, not "no rules".
-- With leased rules, `lease_seconds` must be at least 10. The old version renews every third
+- With leased rules, `lease_seconds` must be 20 through 3,360. Adding the 240-second
+  upgrade window must fit the speaker's 3,600-second maximum. The old version renews every third
   of it, so normally two thirds are left when it exits, and the handover may take 5 seconds.
   Right before the stop, the speaker must report at least half of it as left. The command
   waits up to one lease for that and otherwise refuses. A speaker that fails its renewals
   only during the stop is not covered.
 - A held rule past its own end is removed as soon as a controller works again, also by an old
   version that starts on the way back and then fails. That is its normal end, not a loss.
-- The command never shortens a lease, never renews for less than 5 or more than 3,600
-  seconds (the rustbgpd limits) and never while a withdrawal is pending. If the latest time
-  is further away, a later renewal covers the rest. A renewal carries a duration, and the
+- Under the fence the command checks for pending withdrawals before it renews and
+  refuses if there is one. It never cuts a longer lease. Every renewal asks for at least
+  the configured `lease_seconds`, even under the fence: a controller renewal still in
+  flight can arrive first. Both versions use the same configuration. The speaker accepts
+  5 to 3,600 seconds. Each helper renewal is one attempt with a 5-second gRPC deadline.
+  A renewal carries a duration, and the
   speaker counts from when it handles it. So each request asks for 5 seconds, its own time
   limit, less than what is left. One that the speaker handles even later can end later by
   that delay.
-- **A controller that is not ready yet never shortens the lease it adopts.** It renews only
+- **A starting controller can renew early after a slow read.** It renews only
   when less than its own `lease_seconds` is left. It counts from the start of
   its read, so after a slow answer it can renew early by that delay. The lease then has
-  `lease_seconds` left, never less. So a new version that dies or hangs does
-  not cut the hold. When it is ready, it renews to its own `lease_seconds`. From then on,
+  `lease_seconds` left at renewal. The helper tries to repair the shorter hold
+  while it is running. The older controller does not wait for a short lease.
+  When it is ready, the controller renews to its own `lease_seconds`. From then on,
   [ADR 003](003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls) and
-  [ADR 036](036-unban-hold.md#5-bounds) limit the lease as before. One exception: if all
-  leased rules are past their own end by then, it sends no renewal, also none that would
-  shorten the hold, and its first reconciliation removes them. If it dies before that, they
-  stay until the hold ends.
+  [ADR 036](036-unban-hold.md#5-bounds) limit the lease as before. If all leased
+  rules have expired at startup, the startup snapshot alone permits no renewal.
+  Reconciliation reads active rows before removing expired rules. That read can
+  grant the runtime margin and a renewal after readiness can shorten the hold
+  to the configured lease. An empty read alone cannot lift the startup stop.
 - If a withdrawal or diversion appeared during the stop, or the renewal fails, the old
   version starts again.
 
 **One helper, one fence.** A helper container from the new image is created before the stop
-and waits for the controller fence. It gets it when the old process is gone, renews at once,
+and waits for the controller fence. It gets it when the old process is gone, checks and renews,
 and makes the copy in the same session. When `.env` is written and the new version may
-start, or when the command dies, it closes that session and with it the fence.
+start, the helper must receive a positive unlock reply before reporting release.
+Before release it checks the fence before each renewal, including while measuring
+space or copying. The check uses one persistent read-only probe session on the
+`postgres` database. It matches the fenced backend's start time as well as its PID, and
+has its own second after a slow lease read. The first input line has 5 seconds. Closing
+input or sending ready before the copy completes is an error. After `copied`, the helper
+finishes `release` before processing the next line. Ready or EOF stops the watch; other
+input fails it. The fence expires at the boot deadline. Without leased rules the helper
+allows at most 10 minutes overall. In both modes it allows at most 10 seconds from
+`copied` to release. The host has eight seconds total to check the database,
+configuration, layout and stopped controller and publish the pins. If that
+window closes before the rename, it restarts the original controller and
+archives the copy. The helper waits 80 seconds for the fence, longer than
+the host's 75-second stop limit. Host handshakes allow 25 seconds plus any
+lease sampling period; the speaker report allows 30 seconds.
+If the stop times out or loses its reply, close the helper. A `docker start`
+during shutdown can succeed without restarting anything. Wait up to another
+75 seconds for `docker wait` on the admitted ID before starting that same
+container. If the wait expires or fails, do not start it. Keep the old pins
+and the `Stopping` journal. No copy was authorized. Check Docker and the
+controller, then repeat `apply`. Exit 1 if the controller answers ready or 14
+if it does not. The wait does not extend the lease.
+After a positive `released` without a lease, do not wait for the helper to exit.
 
-It keeps watching the lease: every 2 seconds it reads it and renews if it got shorter,
-because a last renewal of the old process can arrive late, also during the migration or the
-way back. This ends when a version is ready, or at the latest time. Before that no
-controller answers requests, so no new withdrawal can appear. If a version becomes ready
-between two reads, the helper can lengthen its lease once more, never past the latest time.
+After interruption, `watch` can resume the hold on the way back without taking the
+fence or making a second copy. It checks the database binding, speaker generation and
+the original boot deadline. It must not run alongside another helper.
+
+The helper watches for a late renewal from the old process, even during migration or
+the way back. It starts a read every 2 seconds, allows 5 seconds for the answer, one
+second for the fence check and 5 for repair. A controller can renew just after a repair
+lands. The helper must allow up to 5 seconds for that repair's reply before it can trust
+a fresh read. The 20-second minimum leaves 2 seconds to spare (5 + 2 + 5 + 1 + 5 = 18
+seconds). It stops when a version
+is ready or less than `lease_seconds` + 5 seconds remain. It checks for ready after
+each read and before each send. After fence release one last renewal can race readiness
+and a pending withdrawal. It cannot block the delete. The ready controller renews at
+once and every third of the lease; if it dies too, the hold can last to the confirmed limit.
 
 ### 4. The database copy
 
@@ -171,10 +238,27 @@ state before the migration. PostgreSQL makes it completely or not at all, and re
 another session is connected; later connections wait. `FILE_COPY` writes almost no WAL; the
 default writes the whole database again and stopped PostgreSQL in every full-disk test.
 
-The free space is read again after the stop. If the disk fills up anyway, PostgreSQL can
-stop and restart until there is space. The command calls this state **"the database is
-recovering"**: it waits within the limit, then says how much space to free and that
-`update back` continues. It never starts a controller against it.
+A space measurement is not permission to copy. Only after `copy ready` may the host
+send `copy`. Before that send, a failed helper cannot have started the statement.
+Restart the old controller then, or on a definite `not copied` reply, even if a
+diagnostic space measurement fails. Once permission may have reached the helper,
+a lost reply without conclusive read-back is unknown. Never start either version
+on that evidence. A recovering server or a name collision is also inconclusive.
+The copy name uses the target version with each punctuation character replaced by `_`.
+After the host measures free space, the fenced session repeats the database checks and
+size calculation immediately before creation. Only insufficient space, a full disk or
+PostgreSQL recovery warrants space advice. Report free and required bytes separately,
+and never ask for zero more bytes when space is already sufficient.
+
+Bound the statement on the server. The statement timeout and the helper's own wait are
+capped to the time left before the boot deadline, at most 10 minutes and at most
+PostgreSQL's 32-bit millisecond limit. On timeout or a lost reply, close the session. A
+new read-only session on the same cluster must see the creating backend gone before a
+fresh catalog read can say `copied without fence` or `not copied`. Otherwise the
+outcome is `unknown`. A copy name that already exists is also `unknown`, never
+`not copied`. Never start a controller on `unknown` or during recovery. Rerun
+to resolve the state. A copy confirmed without the fence is archived, never
+used for handoff. The original controller restarts with the old pins.
 
 ### 5. Going back
 
@@ -185,15 +269,19 @@ the copy is complete, and the old version's check passes.** The confirmation say
 version and the time into one row for its lease owner, and only then starts its background
 tasks and answers requests. Only lease renewal runs earlier. A standby writes the row when
 it takes the fence. If the write fails, a starting controller exits and a standby stays in
-standby and tries again. The row counts if it differs
-from the one in the copy. Migrations commit one by one, so a failed one can leave a schema
+standby and tries again. Only the target version's row counts, and only if it is
+not already in the copy. Starting the old controller again can change its own row;
+that is not evidence for the target. Migrations commit one by one, so a failed one can leave a schema
 between both versions. If the table is missing and the migration that creates it is not
 recorded, the new version was never ready. If that migration is recorded and the table is
 missing, or either cannot be read, the command does not go back. Before this row, a
 controller writes only what the old version also writes from the same files at its next
 start: configured safelist entries, the end of open attacks they cover, the speaker target,
-and missing origin labels with their audit entry. This is the only loss, and the reason why
-no list of "work" is needed.
+and missing origin labels with their audit entry. A controller from before migration 46
+can acknowledge work without a ready row. An absent row alone cannot authorize a swap.
+
+After a failed PostgreSQL probe, count exits from the first successful read.
+Neither failed reads nor recovery extend the startup deadlines.
 
 **Failed** means: the container exited twice, there is no progress for 30 seconds, or it is
 not ready 30 seconds + 3`M` after its start. A higher schema version or a working migration
@@ -202,21 +290,51 @@ session is progress; a restart is not. Without leased rules it is 60 seconds and
 ready row, so for it "ready" means that `/v1/ready` answers 200 from a container with the old
 image digest. The row only decides whether the command may go back.
 
-1. Pin the old images, then stop the new controller with 10 seconds of grace: it has no work
-   of its own yet. End the database sessions it left; PostgreSQL rolls the migration back.
-2. Keep its last log lines and check the three conditions. If it became ready after all, pin
-   the new images again and start it.
-3. Read the lease and renew it to the latest time.
+1. Keep the new pins. Before stopping the target, identify its PostgreSQL sessions by
+   controller container address, role, database, PID and backend start. Stop with 10 seconds
+   of grace and record the return intent, OIDs and failed database name. Give those sessions
+   five seconds to leave. End only exact matches on the same cluster and live database,
+   then wait up to five seconds for them to disappear. Never end an unidentified session.
+   If the container already exited, it may have no address. Leave unidentified sessions
+   alone and repeat `back` when the migration finishes. After a swap, use the promoted
+   database's OID, not the failed database's OID, to identify the live sessions.
+   Re-read schema and readiness. If the new version became ready, restart it, never the old one.
+2. If the old version knows every committed migration, keep the live data. No swap.
+3. Otherwise check for work accepted after the copy, under the same connection guard
+   as the swap. Compare event, mitigation, withdrawal and audit counts, latest times
+   and timestamp sums, excluding startup origin tagging. Count acknowledgements,
+   completions and mitigations by status. Compare PostgreSQL digests of operators, tokens,
+   notification preferences, OIDC identities and nonzero automation revisions.
+   Signal groups and membership, corroboration, observations, incidents, paused events
+   and attack ends are derived or short-lived; safelist, diversion and speaker changes
+   have transactional audit entries or repeat from startup configuration.
+   Counts detect inserts behind a future maximum. Sums detect changes to older
+   timestamps, but offsetting changes can cancel. This is not a row-by-row comparison.
+   Comparison and rename have separate ten-second limits.
+   This checks for intervening writes, not arbitrary database corruption. A difference
+   or an unreadable column refuses the swap and names the table, never its contents.
+   A standby can sign users out or consume an SSO callback before recording readiness,
+   so after comparison and under the same guard, clear sessions, SSO grants and pending
+   sign-ins from the copy only; abort on error and repeat the cleanup on retry.
 4. Swap in one transaction: `prefixd` becomes `prefixd_failed_<time>`, the copy becomes
-   `prefixd`. Nothing is deleted. Then start the old version and wait until it is ready.
+   `prefixd`. Both databases are kept. Only now pin the old images and start the old version.
 
-PostgreSQL cannot rename a database while a session is connected, so the fence is given up
-just before the swap. A controller that connects in that moment makes the swap fail and
-changes nothing.
+Both commands continue a recorded return. A proven mismatch disqualifies the
+copy and leaves `apply` to continue forward. After restoring the old controller,
+restore its dashboard too; a dashboard failure does not undo the return.
 
-This is tried once. If the old version does not start either, the command stops it, renews
-to the latest time, reads the speaker and prints the true state and the next command. After
-an interruption, `prefixdctl update back` does the same with the same conditions.
+On a rerun the OIDs distinguish an interrupted swap from a completed one. Never swap
+twice. If the promoted database has already been migrated by a plain `up`, continue
+forward without a copy. The same applies if the return kept the original database
+and a plain `up` migrated it before the old pins were written. A copy already retired
+by that decision may be stale. Name it if still present; never swap it in.
+On failure name the tested backup and the manual restore guide.
+
+Try once. If both versions fail, stop all controllers, read the speaker and print the
+observed end or "unknown", then the next command. A late `apply` or `back` skips an
+expired hold and still starts a controller. Never move the deadline to cover a retry.
+Before handoff only the original container has run, so leave Docker retrying
+that container on its unchanged database and pins, even on an early `apply`.
 
 **After the new version was ready, nothing goes back by itself**, and the command never
 restores a dump. The price of going back without a question: a cause outside prefixd, such
@@ -224,6 +342,9 @@ as a dead disk, also leads to the swap, and then the old version fails too.
 
 ### 6. Confirmation, state and reruns
 
+Refresh rule counts after rehearsal and show them at confirmation. A change between
+zero and nonzero in either class requires a new check. A different positive count does
+not change the plan. Recheck the last leased expiry and all other gates after confirmation.
 The operator types the version again. Automation passes `--confirm 0.32.0`; it is refused if
 rules are active or a `before` point exists. `--plan` downloads only the new controller
 image, for the configuration check, and stops before the rehearsal.
@@ -231,30 +352,41 @@ image, for the configuration check, and stops before the rehearsal.
 One file, `.prefixd/update.json` (mode 0600, no secrets), holds both versions, the image
 digests, the configuration digests, the backup folder, the latest time and "the copy is
 final". It is written before the stop and synced to disk. "Final" is set before the images
-are pinned; from then on the copy is never made again, also when a release has no migration.
-A rerun compares the file with containers, `.env`, database names and speaker, and reality
-wins. If the old version runs on its old images, that attempt is over and the next one
-starts anew. Otherwise a rerun skips the checks that need a running controller.
+are pinned and counts only with the new pins. With old pins the old controller may have
+worked in the meantime. Preserve that copy under a unique name, start the old version
+on its live data and get fresh confirmation before making a new copy. After a confirmed
+copy, a failure before pinning must start the original container even if archiving or
+writing the journal fails. Keep the journal for another attempt in that case. A rerun checks
+containers, `.env`, database names and OIDs, and the speaker. Skip checks that require
+a running controller only while recovering a stopped installation.
 
-One lock beside the file covers `apply` and `back`. After the stop, the command ignores
+One lock on the directory covers `apply` and `back`. After the stop, the command ignores
 Ctrl-C and a closed terminal until it reaches a named state.
 
 Exit codes: 0 done, 7 refused, 8 not verified, 1 failed and the old or new version runs, and
-a new code 14 for "prefixd is not running".
+14 when readiness or the upgrade state cannot be established.
 
 ## After an interruption
 
 This table is for a command that was killed. **A reboot and `docker compose down` also stop
 the speaker: BGP sessions drop, and all rules are gone until a controller runs.** Data and
 the state file stay. After `down`, `apply` and `back` first start PostgreSQL and speaker.
+The command records whether nginx was running. Once the controller and dashboard are
+settled, clear the journal before restoring and checking that proxy. A proxy failure
+warns with a next step, never reopens a finished upgrade or return. Do not publish a
+port on an installation that had no proxy. A failed database read at the startup limit
+stops the unconfirmed new controller without authorizing a swap. A recovery
+error during the copy leaves the outcome unknown and both controllers stopped.
 
 | Killed during | State | After a reboot | Plain `up -d` | After `down` | Next |
 |---|---|---|---|---|---|
 | Checks, backup, rehearsal | Old version runs; scratch files may be left | Old runs | No change | `up -d` starts the old | `apply` cleans up |
 | Stop, hold, copy | Old images and data, stopped; rules end at the latest time, before the first renewal with the old lease | **Stays stopped** | Starts the old | `up -d` starts the old | `apply` or `up -d` |
-| Start, migration | New images, final copy; new version starting or failing | New starts | Starts the new | `up -d` starts the new | `apply` waits for it or goes back |
-| Going back, before the swap | Old images, new data; new version failing or stopped | New starts, or **stays stopped** | Old refuses newer data; if nothing was migrated yet, it starts with the current data | The same | `back`, not `up -d` |
-| Going back, after the swap | Old images and data, stopped or starting | Stopped or old runs | Starts the old | `up -d` starts the old | `back` or `up -d` |
+| Original restarted before handoff, not ready | Old pins and data; Docker retries on exit | Old retries | Old retries | `up -d` starts the old | Check controller logs, fix the cause, then `apply` |
+| Start or migration | New pins and final copy | New starts or stays stopped | Starts the new | `up -d` starts the new | `apply` waits or goes back |
+| Return recorded, before swap | New pins, final copy, stopped | Stays stopped | Starts the new | `up -d` starts the new | `back` or `apply` resumes the return unless the new version reached ready |
+| After swap, before old pins | New pins, old data | Stopped | Can migrate again | Same | `back` checks OIDs; `apply` if migrated |
+| After old pins | Old images and data | Stopped or old runs | Starts the old | `up -d` starts the old | `back` or `up -d` |
 | Dashboard | New version runs | New runs | Replaces the dashboard | `up -d` starts the new | `apply` finishes |
 
 While Docker restarts a failing new version, nobody enforces the latest time: near its end
@@ -267,65 +399,54 @@ A good run:
 ```text
 Upgrade prefixd 0.31.1 to 0.32.0
 
-  Release                   ok, signature verified
-  Your configuration        ok with 0.32.0, and with 0.31.1 for the way back
-  Backup                    ok, tested: /home/ops/prefixd-backup/20261225-2110
-  Database change           39 to 45, took 2 s on a copy
-  Active rules              3 with a lease, 1 without
-
-prefixd will be stopped for about a minute. BGP sessions and active rules stay.
-  - New attacks get no rule until prefixd is back.
-  - A rule can stay past its end, at most until 5 minutes after the stop. If this command
-    is killed and 0.32.0 keeps failing, it can stay longer: run the command again.
-  - If 0.32.0 does not start, prefixd goes back to 0.31.1 by itself.
-
-Before you continue: scripts that read operations.incident need a change.  <guide link>
-
+Release verified. Both versions accept the configuration.
+Backup tested: /home/ops/prefixd-backup/prefixd-rehearsal-<id>/prefixd.dump
+Database change: 39 to 46, 2000 ms on the copy.
+Active rules: 3 with a lease, 1 without.
+For about a minute nobody can withdraw a rule or protect a new attack.
+With leased rules, allow up to four minutes for both starts under normal conditions.
+A failed start can shorten protection to one lease (60 seconds). The planned latest end is 300 seconds after the stop. A slow stop or late renewal can delay it.
+If this command is killed and the new version keeps failing, the limit is not enforced. Run the command again.
+If 0.32.0 never becomes ready, prefixd goes back by itself only if the old configuration passes and the database checks find no conflicting work.
+Before you continue: Update SQL reports that read mitigations.unban_hold_until.  <guide link>
 Type 0.32.0 to start, or press Enter to stop: 0.32.0
-
-  Stopping 0.31.1           21:14:10 UTC, rules held until 21:19:10 UTC at the latest
-  Database copied           ok
-  0.32.0 started            ok, ready at 21:14:52 UTC
-  Rules                     4 of 4 still there
-  Dashboard                 ok
-
-Done. prefixd 0.32.0 is running. Still to do, no hurry:
-  - Install the new alert rules.  <guide link>
-  - In a few days, delete the old copy:
-    docker compose exec postgres dropdb -U prefixd prefixd_before_0_32_0
+Stopping 0.31.1 at 2026-12-25T21:14:10Z.
+Planned latest lease end: 2026-12-25T21:19:10Z.
+Database copied.
+0.32.0 ready at 2026-12-25T21:14:52Z.
+Speaker: 3 leased rules, 1 unleased, 0 expired blackholes.
+Observed lease end: 2026-12-25T21:15:52Z.
+Dashboard ready. Done. prefixd 0.32.0 is running.
+- Move rustbgpd to 0.90.2 when a BGP session restart is safe.  <guide link>
+After checking the upgrade, remove the old copy: docker compose exec postgres dropdb -U prefixd prefixd_before_0_32_0
 ```
 
 The new version does not start:
 
 ```text
-  0.32.0 started            FAILED, it stopped twice:
-                            "Cannot assign requested address (os error 99)"
-  Going back to 0.31.1      ok, ready at 21:15:20 UTC
-  Rules                     4 of 4 still there
-
+0.32.0 failed: The controller exited twice.
+The failed database is kept: prefixd_failed_20261225_211410
+Going back to 0.31.1.
+Speaker: 3 leased rules, 1 unleased, 0 expired blackholes.
+Observed lease end: 2026-12-25T21:16:20Z.
 prefixd 0.31.1 is running again with your data. The upgrade was not done.
-The failed database is kept: prefixd_failed_20261225_2115
+Next: prefixdctl update apply 0.32.0
 ```
 
 The worst case, neither version starts:
 
 ```text
-PREFIXD IS NOT RUNNING.
-
-  New attacks get no rule.
-  3 rules with a lease stay until 21:19:10 UTC (3 minutes), then they are removed.
-  1 rule without a lease stays until prefixd runs again.
-  Your data is safe in the database prefixd.
-
-  0.32.0 did not start:  "Cannot assign requested address (os error 99)"
-  0.31.1 did not start:  "Cannot assign requested address (os error 99)"
-
-Do not run "docker compose up" or "docker compose down" now.
-Fix the cause, then run:
-
-    /home/ops/prefixdctl update back
-
-If you need a rule before that, set it on the router:  <guide link>
+0.32.0 failed: The controller exited twice.
+The failed database is kept: prefixd_failed_20261225_211410
+Going back to 0.31.1.
+0.31.1 failed: The controller stopped making progress.
+Speaker: 3 leased rules, 1 unleased, 0 expired blackholes.
+Observed lease end: 2026-12-25T21:19:03Z.
+Neither version started. Fix the cause before retrying.
+PREFIXD IS NOT RUNNING OR COULD NOT BE REACHED. New attacks may get no rule.
+Tested backup: /home/ops/prefixd-backup/prefixd-rehearsal-<id>/prefixd.dump
+https://github.com/lance0/prefixd/blob/main/docs/how-to/upgrading.md#one-way-restore-drill
+Next: prefixdctl update back
 ```
 
 ## Slices
@@ -343,9 +464,10 @@ a source can bring the command, so 0.32.0 need not wait.
 | 5. `apply` and `back` | The previous release with its unchanged files and the full stack, on PostgreSQL 16 and 18, upgrades: rule IDs, deadlines and lease generation stay, no repairs, speaker and PostgreSQL not recreated | Kill at every row of the table, then reboot, `up -d` or `down`, and continue; a version that dies or hangs before ready goes back; one that was ready does not; both fail; the test without the copy step fails |
 | 6. Later | GoBGP; own override files; download by the installed version; dashboard shows the command | Set with each one |
 
-Slices 2, 4 and 5 get a second review. Slice 5 is the proof for `images_only`, and the
-release workflow runs it for every listed source. Tests accept a test signature only in a
-`test-utils` build; the release workflow checks that a release has none.
+Slices 2, 4 and 5 get a second review. The release checklist requires the slice 5 proof
+for every `images_only` source. Only a debug build with `test-utils` can load local lab
+manifests instead of authenticating the releases. The lab uses a private registry for the
+candidate images. Release builds have no such switch.
 
 ## Consequences
 

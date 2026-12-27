@@ -1,4 +1,4 @@
-//! Preview only. Untrusted observations never become printable diagnostics.
+//! Shared admission for preview and apply. Only fixed diagnostics are printable.
 use super::{
     Args, Failure, OutputFormat, REPO, Report, authenticate, compose, configuration, database, hop,
     host, images, policy::Manifest, signature, version,
@@ -10,7 +10,6 @@ const POLICY: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/release/upgrades.json"
 ));
-const UNAVAILABLE: &str = "Applying an upgrade is not available yet; use --plan to preview it.";
 const BUILD: &str =
     "This binary does not match the target release; use the target release's prefixdctl.";
 const MANUAL: &str =
@@ -51,7 +50,7 @@ pub(super) struct Plan {
     pub(super) old_config_valid: Option<bool>,
     pub(super) new_config_valid: Option<bool>,
     pub(super) schema: Option<u32>,
-    schema_after: Option<u32>,
+    pub(super) schema_after: Option<u32>,
     pub(super) postgres_major: Option<u64>,
     pub(super) database_bytes: Option<u64>,
     pub(super) volume_free_bytes: Option<u64>,
@@ -98,7 +97,7 @@ impl Plan {
             self.unverified.push(reason);
         }
     }
-    fn outcome(&self) -> (u8, &'static str) {
+    pub(super) fn outcome(&self) -> (u8, &'static str) {
         if !self.errors.is_empty() {
             (1, "error")
         } else if !self.refusals.is_empty() {
@@ -116,7 +115,13 @@ impl Plan {
             (0, "ready for rehearsal")
         }
     }
-    fn print(mut self, format: OutputFormat, verbose: bool) -> ExitCode {
+    pub(super) fn points(&self, when: &str) -> impl Iterator<Item = (&str, &str)> {
+        self.points
+            .iter()
+            .filter(move |p| p.when == when)
+            .map(|p| (p.text.as_str(), p.guide.as_str()))
+    }
+    pub(super) fn print(mut self, format: OutputFormat, verbose: bool) -> ExitCode {
         let (code, status) = self.outcome();
         if code == 8 && self.unverified.is_empty() {
             self.unknown("Deployment evidence is incomplete; check both releases and the running Compose project.");
@@ -144,7 +149,7 @@ impl Plan {
                 );
                 if self.images_verified {
                     println!(
-                        "Controller and dashboard: signed source images match; image settings unchanged"
+                        "Controller and dashboard: signed source images match; image settings compatible"
                     );
                 }
                 if self.old_config_valid == Some(true) && self.new_config_valid == Some(true) {
@@ -273,12 +278,56 @@ pub(crate) fn credential_error(format: OutputFormat) -> ExitCode {
     .print(format, false)
 }
 
-pub(crate) fn unavailable(format: OutputFormat) -> ExitCode {
-    Plan {
-        refusals: vec![UNAVAILABLE],
-        ..Default::default()
+pub(super) fn target_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+pub(crate) fn lab() -> bool {
+    #[cfg(all(debug_assertions, feature = "test-utils"))]
+    {
+        std::env::var_os("PREFIXD_UPDATE_LAB").is_some()
     }
-    .print(format, false)
+    #[cfg(not(all(debug_assertions, feature = "test-utils")))]
+    {
+        false
+    }
+}
+
+async fn release(args: &Args, tag: &str) -> Result<Manifest, Failure> {
+    #[cfg(all(debug_assertions, feature = "test-utils"))]
+    if let Some(dir) = std::env::var_os("PREFIXD_UPDATE_LAB") {
+        let path = std::path::PathBuf::from(dir).join(format!("{tag}.json"));
+        let bytes = std::fs::read(path).map_err(|_| Failure::Refused("missing lab manifest"))?;
+        let mut manifest = super::policy::parse(&bytes, tag).map_err(Failure::Refused)?;
+        if tag == args.to
+            && let Ok(registry) = std::env::var("PREFIXD_UPDATE_REGISTRY")
+        {
+            manifest.images.controller.repository = format!("{registry}/prefixd");
+            manifest.images.dashboard.repository = format!("{registry}/prefixd-dashboard");
+        }
+        return Ok(manifest);
+    }
+    authenticate(args, tag, &mut Report::new()).await
+}
+
+pub(super) struct Admission {
+    pub deployment: compose::Deployment,
+    pub old: [String; 2],
+    pub new: [String; 2],
+}
+
+fn pins(m: &Manifest) -> [String; 2] {
+    [&m.images.controller, &m.images.dashboard]
+        .map(|i| format!("{}@{}", i.repository, i.index_digest))
+}
+
+pub(super) fn points(from: &str) -> Plan {
+    let mut plan = Plan {
+        target: target_version().to_owned(),
+        ..Default::default()
+    };
+    plan.policy(from);
+    plan
 }
 
 pub(crate) async fn run(
@@ -287,25 +336,36 @@ pub(crate) async fn run(
     format: OutputFormat,
     client: Option<crate::Client>,
 ) -> ExitCode {
+    assess(target, client.as_ref())
+        .await
+        .0
+        .print(format, verbose)
+}
+
+pub(super) async fn assess(
+    target: String,
+    client: Option<&crate::Client>,
+) -> (Plan, Option<Admission>) {
     let mut plan = Plan::default();
     if version(&target).is_none() {
         plan.errors
             .push("Invalid target; supply a stable version as X.Y.Z.");
-        return plan.print(format, verbose);
+        return (plan, None);
     }
     plan.target = target;
     plan.effects = EFFECTS;
     let Some(client) = client else {
         plan.errors
             .push("Cannot initialize the controller client; check the API address.");
-        return plan.print(format, verbose);
+        return (plan, None);
     };
-    host::preview(&client, &mut plan).await;
+    host::preview(client, &mut plan).await;
     let from = plan.from.clone();
     let tag = format!("v{}", plan.target);
-    if plan.target != env!("CARGO_PKG_VERSION")
-        || option_env!("PREFIXD_BUILD_REF") != Some(tag.as_str())
-        || option_env!("PREFIXD_BUILD_DIRTY") != Some("false")
+    if plan.target != target_version()
+        || (!lab()
+            && (option_env!("PREFIXD_BUILD_REF") != Some(tag.as_str())
+                || option_env!("PREFIXD_BUILD_DIRTY") != Some("false")))
     {
         plan.refuse(BUILD);
     }
@@ -347,17 +407,20 @@ pub(crate) async fn run(
         tags: None,
         trust: Default::default(),
     };
-    if let Err(error) = args.trust.get_or_try_init(signature::initialize).await {
+    if !lab()
+        && let Err(error) = args.trust.get_or_try_init(signature::initialize).await
+    {
         match error {
             Failure::Incomplete(reason) => plan.unknown(reason),
             _ => plan.failure(error, false),
         }
-        return plan.print(format, verbose);
+        return (plan, None);
     }
-    let target = authenticate(&args, &args.to, &mut Report::new()).await;
+    let target = release(&args, &args.to).await;
+    let mut admission = None;
     if let Ok(target) = &target {
         plan.target_verified = true;
-        if option_env!("PREFIXD_BUILD_SHA") != Some(target.release.commit.as_str()) {
+        if !lab() && option_env!("PREFIXD_BUILD_SHA") != Some(target.release.commit.as_str()) {
             plan.refuse(BUILD);
         }
         if let Some(from) = from.as_deref() {
@@ -368,11 +431,18 @@ pub(crate) async fn run(
         }
     }
     if let Some(from) = from {
-        match authenticate(&args, &format!("v{from}"), &mut Report::new()).await {
+        match release(&args, &format!("v{from}")).await {
             Ok(source) => {
                 plan.source_verified = true;
-                if let (Some(d), Ok(target)) = (&deployment, &target) {
-                    images::preview(d, &source, target, &mut plan).await;
+                if let (Some(d), Ok(target)) = (deployment, &target) {
+                    images::preview(&d, &source, target, &mut plan).await;
+                    if plan.outcome().0 == 0 {
+                        admission = Some(Admission {
+                            deployment: d,
+                            old: pins(&source),
+                            new: pins(target),
+                        });
+                    }
                 }
             }
             Err(error) => plan.failure(error, true),
@@ -381,12 +451,28 @@ pub(crate) async fn run(
     if let Err(error) = target {
         plan.failure(error, false);
     }
-    plan.print(format, verbose)
+    (plan, admission)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn router_upgrade_keeps_the_controller_running_until_confirmation() {
+        let mut plan = Plan {
+            target: "0.33.0".into(),
+            ..Default::default()
+        };
+        plan.policy("0.32.0");
+        assert!(plan.refusals.is_empty());
+        let before = plan
+            .points("before")
+            .map(|(text, _)| text.to_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(before.contains("router_session_down") && before.contains("detail"));
+        assert!(!before.contains("stop") && !before.contains("back up"));
+    }
     #[test]
     fn only_qualified_paths_print_reviewed_points() {
         let mut plan = Plan {

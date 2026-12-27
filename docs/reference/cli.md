@@ -637,14 +637,47 @@ releases, the compiled upgrade policy, Compose services, image settings,
 configuration, database, disk space and active rules. It reads the running
 lease owner from authenticated `GET /v1/health/detail`, so the controller
 can record normal token or session use. The database checks are read-only.
+With active leased rules, the preview requires `blackhole.lease_seconds` from 20
+through 3,360. The lease plus 240 seconds must fit the speaker's 3,600-second maximum.
 
 `-v` shows space and lease measurements. Space estimates reserve one database
 size each for WAL and the dump pending a rehearsal. `-f json` separates
 `refusals`, `unverified` checks and `errors`. Exit 0 means ready for a
 rehearsal, 7 a known refusal, 8 missing evidence without a known refusal,
 and 1 a local error. The preview lists manual steps but does not rehearse,
-back up, stop or change the deployment. Without `--plan`, the command
-reports that applying upgrades is unavailable.
+back up, stop or change the deployment.
+
+### Apply or resume a Compose upgrade
+
+```bash
+prefixdctl --token-file .prefixd/cli.token update apply X.Y.Z
+prefixdctl update back
+```
+
+Version 0.32.0 can preview only. Use the target version in place of `X.Y.Z`.
+Run from the [bundled Compose installation](../how-to/upgrading.md#upgrade-the-bundled-compose-installation)
+on the Docker host. `apply` tests a backup, then asks for the exact target
+version before stopping the controller. `--confirm X.Y.Z` replaces typing only
+when there are no active rules and no manual steps before the upgrade.
+The command changes only the two image pins in `.env`, preserving the file's
+owner, group and permissions. Keep `.prefixd/update.json`
+for recovery. `back` resumes the recorded attempt, not a downgrade. It restores
+the old version before handoff or continues the new version after readiness.
+Both commands continue a recorded return unless the restored database has
+already migrated again or the new controller became ready.
+In either case they continue forward. A proxy warning after completion means
+you should check nginx and your public `/v1/ready` endpoint, not repeat the upgrade.
+With no recorded attempt, `back` reports the running version from public
+health and makes no changes to the deployment. Recovery commands repeat
+`--token-file` with the supplied path, never the token.
+Use text output for `apply` and `back`. Only the preview accepts `-f json`.
+Neither command restores a dump. The controller and dashboard never need the
+Docker socket.
+
+Exit 0 means done, 1 means the upgrade failed but a controller answered ready,
+7 means refusal or a failure before recording the attempt (including rehearsal),
+8 means verification was incomplete and 14 means readiness or upgrade state
+could not be confirmed. Follow the printed recovery instructions.
 
 ### Verify an upgrade
 

@@ -35,6 +35,8 @@ enum RollbackCommand {
     Verify,
 }
 
+const DEFAULT_API: &str = "http://127.0.0.1";
+
 #[derive(Parser)]
 #[command(name = "prefixdctl", about = "Control CLI for prefixd", version)]
 struct Cli {
@@ -42,7 +44,7 @@ struct Cli {
     #[arg(
         short,
         long,
-        default_value = "http://127.0.0.1",
+        default_value = DEFAULT_API,
         env = "PREFIXD_API",
         hide_env_values = true
     )]
@@ -79,6 +81,8 @@ enum OutputFormat {
 
 #[derive(Subcommand)]
 enum Commands {
+    #[command(subcommand, hide = true)]
+    UpgradeHelper(update::verify::helper::Command),
     /// Inspect, pause or resume automatic mitigations at this POP
     #[command(subcommand)]
     Automation(automation::AutomationCommands),
@@ -208,13 +212,18 @@ enum UpdateCommands {
     Check,
     /// Verify a signed release and its direct upgrade path without installing
     Verify(update::verify::Args),
-    /// Preview a Compose upgrade (applying changes is not available)
+    /// Resume recovery of an interrupted Compose upgrade
+    Back,
+    /// Upgrade the bundled Compose deployment or resume an interrupted upgrade
     Apply {
         /// Stable release version, without a leading v
         target: String,
         /// Check the deployment without applying the upgrade
         #[arg(long)]
         plan: bool,
+        /// Supply the target version instead of typing it (no active rules or manual steps)
+        #[arg(long, conflicts_with = "plan")]
+        confirm: Option<String>,
         /// Include storage and lease measurements
         #[arg(short, long)]
         verbose: bool,
@@ -2104,6 +2113,9 @@ async fn main() -> ExitCode {
     let mut cli = Cli::try_parse().unwrap_or_else(|error| {
         // Clap normally echoes unexpected arguments. Never echo a misplaced
         // database URL, including when the caller used an unsupported flag.
+        if error.use_stderr() && std::env::args_os().skip(1).any(|a| a == "upgrade-helper") {
+            clap::Error::raw(clap::error::ErrorKind::InvalidValue, "invalid upgrade helper arguments\n").exit();
+        }
         if error.use_stderr() && std::env::args_os().skip(1).any(|a| a == "rollback") {
             clap::Error::raw(
                 clap::error::ErrorKind::InvalidValue,
@@ -2113,16 +2125,10 @@ async fn main() -> ExitCode {
         }
         if error.use_stderr() && std::env::args_os().skip(1).any(|a| a == "apply") {
             clap::Error::raw(clap::error::ErrorKind::InvalidValue,
-                "Usage: prefixdctl [OPTIONS] update apply X.Y.Z --plan [-v]\n").exit();
+                "Usage: prefixdctl [OPTIONS] update apply X.Y.Z [--plan [-v] | --confirm X.Y.Z]\n").exit();
         }
         error.exit()
     });
-    if matches!(
-        cli.command,
-        Commands::Update(UpdateCommands::Apply { plan: false, .. })
-    ) {
-        return update::verify::plan::unavailable(cli.format.unwrap_or_default());
-    }
     // A blank or whitespace-only token or cookie, such as `PREFIXD_TOKEN=`, is
     // unset: it is no credential to send and conflicts with no other source.
     cli.token = cli.token.filter(|token| !token.trim().is_empty());
@@ -2173,6 +2179,8 @@ async fn main() -> ExitCode {
             | Commands::Version
             | Commands::Rollback { .. }
             | Commands::Update(UpdateCommands::Check)
+            | Commands::Update(UpdateCommands::Back)
+            | Commands::UpgradeHelper(_)
     );
     let no_token = no_token
         || matches!(
@@ -2211,7 +2219,7 @@ async fn main() -> ExitCode {
     let verifying = matches!(
         command,
         Commands::Update(UpdateCommands::Verify(_))
-            | Commands::Update(UpdateCommands::Apply { .. })
+            | Commands::Update(UpdateCommands::Apply { .. } | UpdateCommands::Back)
             | Commands::Inventory(inventory::Command::Import(_))
     );
     let client = |api| {
@@ -2231,8 +2239,37 @@ async fn main() -> ExitCode {
 
     let result = async {
         match command {
+            Commands::UpgradeHelper(command) => return Ok(command.run().await),
+            Commands::Update(UpdateCommands::Back) => {
+                return Ok(update::verify::apply::run(
+                    None,
+                    None,
+                    update::verify::apply::retry_prefix(&cli.api, cli.token_file.as_deref()),
+                    client(cli.api).ok(),
+                    format,
+                )
+                .await);
+            }
             Commands::Update(UpdateCommands::Apply {
-                target, verbose, ..
+                target,
+                confirm,
+                plan: false,
+                ..
+            }) => {
+                return Ok(update::verify::apply::run(
+                    Some(target),
+                    confirm,
+                    update::verify::apply::retry_prefix(&cli.api, cli.token_file.as_deref()),
+                    client(cli.api).ok(),
+                    format,
+                )
+                .await);
+            }
+            Commands::Update(UpdateCommands::Apply {
+                target,
+                verbose,
+                plan: true,
+                ..
             }) => {
                 return Ok(update::verify::plan::run(
                     target,

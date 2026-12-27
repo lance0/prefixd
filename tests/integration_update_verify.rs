@@ -8,9 +8,9 @@ const BUNDLE: &str = "prefixd-release-manifest.sigstore.json";
 const SECRET: &str = "secret-that-must-never-appear";
 
 #[test]
-fn applying_is_inert_and_preview_reports_unavailable_verification() {
+fn wrong_apply_binary_refuses_and_preview_reports_unavailable_verification() {
     let dir = tempfile::tempdir().unwrap();
-    for (target, preview, code) in [("0.32.0", false, 7), (SECRET, true, 1), ("0.32.0", true, 7)] {
+    for (target, preview, code) in [("0.0.1", false, 7), (SECRET, true, 1), ("0.32.0", true, 7)] {
         for options in [
             vec![],
             vec!["-v"],
@@ -31,24 +31,21 @@ fn applying_is_inert_and_preview_reports_unavailable_verification() {
                 .args(&options);
             if preview {
                 cmd.arg("--plan");
-            } else {
-                cmd.env("PREFIXD_TOKEN_FILE", dir.path().join(SECRET));
             }
             let out = cmd.output().unwrap();
             assert_eq!(out.status.code(), Some(code));
             for bytes in [&out.stdout, &out.stderr] {
                 assert!(!String::from_utf8_lossy(bytes).contains(SECRET));
             }
-            if options.contains(&"json") {
+            if !preview {
+                let text = String::from_utf8(out.stdout).unwrap();
+                assert!(text.contains("Refused."));
+                assert!(text.contains("target release's prefixdctl"));
+                assert!(text.contains("upgrading.md#upgrade-the-bundled-compose-installation"));
+                assert!(!text.contains("Next:"));
+            } else if options.contains(&"json") {
                 let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-                if !preview {
-                    assert!(
-                        report["refusals"][0]
-                            .as_str()
-                            .unwrap()
-                            .contains("not available")
-                    );
-                } else if target != SECRET {
+                if target != SECRET {
                     assert!(
                         report["unverified"]
                             .as_array()
