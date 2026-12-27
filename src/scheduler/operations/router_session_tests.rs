@@ -261,7 +261,7 @@ async fn armed_peer_opens_after_hold_while_never_up_and_single_snapshot_do_not()
     assert_eq!(incident.causes, vec![CAUSE_ROUTER_SESSION_DOWN]);
     assert_eq!(
         incident.detail.as_deref(),
-        Some("Router sessions at east: 1 down (192.0.2.1 (edge-1): active)")
+        Some("Router sessions at east: 1 down (192.0.2.1 (edge-1))")
     );
     // Never-up peer 192.0.2.2 is excluded from both persisted peers and alert.
     assert!(!incident.detail.as_deref().unwrap().contains("192.0.2.2"));
@@ -272,7 +272,7 @@ async fn armed_peer_opens_after_hold_while_never_up_and_single_snapshot_do_not()
     assert!(
         alert
             .message
-            .contains("Router sessions at east: 1 down (192.0.2.1 (edge-1): active)"),
+            .contains("Router sessions at east: 1 down (192.0.2.1 (edge-1))"),
         "{}",
         alert.message
     );
@@ -400,7 +400,7 @@ async fn several_routers_update_detail_without_extra_alert_and_unchanged_pass_wr
     assert_eq!(updated.incident_id, opened.incident_id);
     assert_eq!(
         updated.detail.as_deref(),
-        Some("Router sessions at east: 2 down (192.0.2.1 (edge-a): active, 192.0.2.2: connect)")
+        Some("Router sessions at east: 2 down (192.0.2.1 (edge-a), 192.0.2.2)")
     );
     assert!(
         repo.operations_write_count.load(SeqCst) > writes_after_open,
@@ -415,7 +415,7 @@ async fn several_routers_update_detail_without_extra_alert_and_unchanged_pass_wr
         ws_frame,
         crate::ws::WsMessage::OperationsIncident { ref incident }
             if incident.detail.as_deref()
-                == Some("Router sessions at east: 2 down (192.0.2.1 (edge-a): active, 192.0.2.2: connect)")
+                == Some("Router sessions at east: 2 down (192.0.2.1 (edge-a), 192.0.2.2)")
     ));
 
     // Co-existing controller cause (`withdrawal_pending`): when router_session_down
@@ -924,7 +924,7 @@ async fn rustbgpd_and_gobgp_latches_and_disables_behave_consistently() {
         detail,
         "Router sessions at east: 4 down (192.0.2.1 (r-maxpfx): max_prefix_latched, \
          192.0.2.2: session_crash_latched, 192.0.2.3 (gobgp-pfx): pfx_ct, \
-         interface:swp1 (leaf-1): idle)"
+         interface:swp1 (leaf-1))"
     );
     assert!(!detail.contains("192.0.2.4"));
     assert!(!detail.contains("192.0.2.5"));
@@ -984,6 +984,145 @@ async fn lost_commit_ack_rereads_both_incident_and_peers_without_duplicate_alert
     assert_eq!(rig.evaluator.queued, 0);
 }
 
+/// Confirmed down peer moving through ordinary BGP FSM states (`active`,
+/// `connect`, `idle`, `opensent`) over fresh reads must perform zero database
+/// writes, send zero WebSocket frames, and keep `updated_at` unchanged.
+/// Transitioning into a latch updates `detail` once (and no second alert).
+#[tokio::test(start_paused = true)]
+async fn confirmed_peer_bgp_state_churn_causes_no_writes_or_frames_while_latch_updates_once() {
+    let repo = Arc::new(MockRepository::new());
+    let (state, target_id) =
+        bound_controller(repo.clone(), "east", OperationMode::Enforced, 30).await;
+    let mut ws = state.ws_broadcast.subscribe();
+    let mut rig = SessionRig::new(state);
+
+    // Arm 192.0.2.1 and confirm it down in Active state.
+    rig.sample_and_step(Some(Ok(vec![established("192.0.2.1")])))
+        .await
+        .unwrap();
+    pass(30 * SEC).await;
+    rig.sample_and_step(Some(Ok(vec![down(
+        "192.0.2.1",
+        SessionState::Active,
+        Some("edge-1"),
+    )])))
+    .await
+    .unwrap();
+    pass(60 * SEC).await;
+    rig.sample_and_step(Some(Ok(vec![down(
+        "192.0.2.1",
+        SessionState::Active,
+        Some("edge-1"),
+    )])))
+    .await
+    .unwrap();
+
+    let opened = open_controller(&*repo, "east").await.unwrap();
+    assert_eq!(
+        opened.detail.as_deref(),
+        Some("Router sessions at east: 1 down (192.0.2.1 (edge-1))")
+    );
+    let persisted = repo.router_session_peers("east", target_id).await.unwrap();
+    assert_eq!(persisted.len(), 1);
+    assert!(persisted[0].confirmed_down);
+    assert_eq!(persisted[0].down_state, None);
+    let _open_frame = ws.try_recv().unwrap();
+    assert_eq!(rig.evaluator.queued, 1);
+
+    let writes_after_open = repo.operations_write_count.load(SeqCst);
+    let updated_at_after_open = opened.updated_at;
+
+    // Cycle through active, connect, idle, opensent over several fresh reads:
+    // zero writes, zero WebSocket frames, same updated_at.
+    for fsm_state in [
+        SessionState::Active,
+        SessionState::Connect,
+        SessionState::Idle,
+        SessionState::OpenSent,
+        SessionState::Connect,
+        SessionState::Idle,
+    ] {
+        pass(30 * SEC).await;
+        rig.sample_and_step(Some(Ok(vec![down("192.0.2.1", fsm_state, Some("edge-1"))])))
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.operations_write_count.load(SeqCst),
+            writes_after_open,
+            "BGP state {fsm_state:?} must not trigger a database write"
+        );
+        assert!(
+            matches!(
+                ws.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "BGP state {fsm_state:?} must not emit a WebSocket frame"
+        );
+        let current = open_controller(&*repo, "east").await.unwrap();
+        assert_eq!(
+            current.updated_at, updated_at_after_open,
+            "BGP state {fsm_state:?} must not change updated_at"
+        );
+        assert_eq!(rig.evaluator.queued, 1);
+    }
+
+    // A change to a latch updates detail once (one write, one WS frame, no extra alert).
+    pass(30 * SEC).await;
+    rig.sample_and_step(Some(Ok(vec![peer(
+        "192.0.2.1",
+        SessionState::Idle,
+        PeerAdminState::MaxPrefixLatched,
+        Some("edge-1"),
+    )])))
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.operations_write_count.load(SeqCst),
+        writes_after_open + 1,
+        "transition to latch must write once"
+    );
+    let latched = open_controller(&*repo, "east").await.unwrap();
+    assert_eq!(
+        latched.detail.as_deref(),
+        Some("Router sessions at east: 1 down (192.0.2.1 (edge-1): max_prefix_latched)")
+    );
+    let persisted_latched = repo.router_session_peers("east", target_id).await.unwrap();
+    assert_eq!(
+        persisted_latched[0].down_state.as_deref(),
+        Some("max_prefix_latched")
+    );
+    assert_eq!(rig.evaluator.queued, 1);
+    let latch_frame = ws.try_recv().unwrap();
+    assert!(matches!(
+        latch_frame,
+        crate::ws::WsMessage::OperationsIncident { ref incident }
+            if incident.detail.as_deref()
+                == Some("Router sessions at east: 1 down (192.0.2.1 (edge-1): max_prefix_latched)")
+    ));
+
+    // Staying in the same latch across fresh reads writes nothing and emits no frame.
+    let writes_after_latch = repo.operations_write_count.load(SeqCst);
+    let updated_at_after_latch = latched.updated_at;
+    pass(30 * SEC).await;
+    rig.sample_and_step(Some(Ok(vec![peer(
+        "192.0.2.1",
+        SessionState::Active,
+        PeerAdminState::MaxPrefixLatched,
+        Some("edge-1"),
+    )])))
+    .await
+    .unwrap();
+    assert_eq!(repo.operations_write_count.load(SeqCst), writes_after_latch);
+    assert!(matches!(
+        ws.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    assert_eq!(
+        open_controller(&*repo, "east").await.unwrap().updated_at,
+        updated_at_after_latch
+    );
+}
+
 /// Rule 5 & Rule 7 on real PostgreSQL: controller restart / takeover preserves
 /// armed peers and open incident, restarts holds from new samples, rejects
 /// standby and stale fence writes, and unchanged passes perform zero writes.
@@ -1035,8 +1174,10 @@ async fn postgres_restart_takeover_fence_and_unchanged_pass_zero_writes() {
     assert_eq!(opened.causes, vec![CAUSE_ROUTER_SESSION_DOWN]);
     let _first = rig_a.next_alert(0).await;
 
-    // Verify unchanged pass writes NOTHING to PostgreSQL (updated_at unchanged
-    // on both operations_incidents and router_session_peers).
+    // Verify unchanged pass AND BGP FSM state churn (active -> connect -> idle
+    // -> opensent) write NOTHING to PostgreSQL (updated_at unchanged on both
+    // operations_incidents and router_session_peers, zero WebSocket frames).
+    let mut ws_a = state_a.ws_broadcast.subscribe();
     let before_timestamps: (jiff_sqlx::Timestamp, Vec<jiff_sqlx::Timestamp>) = (
         sqlx::query_scalar("SELECT updated_at FROM operations_incidents WHERE incident_id = $1")
             .bind(opened.incident_id)
@@ -1050,14 +1191,28 @@ async fn postgres_restart_takeover_fence_and_unchanged_pass_zero_writes() {
         .await
         .unwrap(),
     );
-    pass_live(30 * SEC).await;
-    rig_a
-        .sample_and_step(Some(Ok(vec![
-            down("192.0.2.1", SessionState::Active, Some("r1")),
-            established("192.0.2.2"),
-        ])))
-        .await
-        .unwrap();
+    for fsm_state in [
+        SessionState::Active,
+        SessionState::Connect,
+        SessionState::Idle,
+        SessionState::OpenSent,
+    ] {
+        pass_live(30 * SEC).await;
+        rig_a
+            .sample_and_step(Some(Ok(vec![
+                down("192.0.2.1", fsm_state, Some("r1")),
+                established("192.0.2.2"),
+            ])))
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                ws_a.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "BGP state {fsm_state:?} must not emit a WebSocket frame"
+        );
+    }
     let after_timestamps: (jiff_sqlx::Timestamp, Vec<jiff_sqlx::Timestamp>) = (
         sqlx::query_scalar("SELECT updated_at FROM operations_incidents WHERE incident_id = $1")
             .bind(opened.incident_id)
@@ -1073,7 +1228,7 @@ async fn postgres_restart_takeover_fence_and_unchanged_pass_zero_writes() {
     );
     assert_eq!(
         after_timestamps, before_timestamps,
-        "unchanged pass must not write to PostgreSQL"
+        "BGP state churn must not write to PostgreSQL"
     );
 
     // Start recovery on Controller A (30 s up), then Controller A loses its fence.
@@ -1155,7 +1310,7 @@ async fn postgres_restart_takeover_fence_and_unchanged_pass_zero_writes() {
     assert_eq!(adopted.incident_id, opened.incident_id);
     assert_eq!(
         adopted.detail.as_deref(),
-        Some("Router sessions at east: 1 down (192.0.2.2 (r2): connect)")
+        Some("Router sessions at east: 1 down (192.0.2.2 (r2))")
     );
     assert_eq!(rig_b.evaluator.queued, 0);
 

@@ -5639,8 +5639,9 @@ this POP.
 `detector_traffic_stale`. When `router_session_down` is active, each incident
 entry may also include an optional `detail` string listing the count and up to
 32 sorted confirmed-down peer addresses (with descriptions when present) and
-states; `detail` updates when peer membership changes without sending a new
-alert. `causes` never names a source or peer; read `detector_watches` or
+any latch state (`max_prefix_latched`, `session_crash_latched`, `pfx_ct`);
+ordinary BGP states stay in `router_sessions`. `detail` updates when peer
+membership or latch state changes without sending a new alert. `causes` never names a source or peer; read `detector_watches` or
 `router_sessions` for live detail. An incident is kept
 across restarts and failover. It
 resolves only after positive evidence for every cause over the recovery hold.

@@ -379,7 +379,10 @@ impl RouterSessionTracker {
                         // Never-up peers stay visible in health/doctor without paging.
                         continue;
                     };
-                    let down_state = status.down_state().to_string();
+                    // Keep only a state that says why the session stays down
+                    // (latches / prefix-count limit); ordinary BGP FSM churn
+                    // stays in `router_sessions` and must not rewrite rows.
+                    let down_state = status.admin_state.down_state_name().map(str::to_owned);
                     let description = sanitize_peer_description(status.description.as_deref());
                     tracked.retire_since = None;
                     tracked.retire_reason = None;
@@ -387,28 +390,26 @@ impl RouterSessionTracker {
                         let since = *tracked.down_since.get_or_insert(*observed);
                         if observed.duration_since(since) >= hold {
                             tracked.confirmed_down = true;
-                            tracked.down_state = Some(down_state.clone());
+                            tracked.down_state = down_state.clone();
                             tracked.description = description.clone();
                             tracked.clear_timers();
                             next_cleared.remove(peer_name);
                             changes.upserts.push(RouterSessionPeer {
                                 peer_address: peer_name.to_string(),
                                 confirmed_down: true,
-                                down_state: Some(down_state),
+                                down_state,
                                 description,
                             });
                         }
                     } else {
                         tracked.recovery_since = None;
-                        if tracked.down_state.as_deref() != Some(down_state.as_str())
-                            || tracked.description != description
-                        {
-                            tracked.down_state = Some(down_state.clone());
+                        if tracked.down_state != down_state || tracked.description != description {
+                            tracked.down_state = down_state.clone();
                             tracked.description = description.clone();
                             changes.upserts.push(RouterSessionPeer {
                                 peer_address: peer_name.to_string(),
                                 confirmed_down: true,
-                                down_state: Some(down_state),
+                                down_state,
                                 description,
                             });
                         }
@@ -502,10 +503,7 @@ fn confirmed_down_peers(peers: &BTreeMap<String, TrackedPeer>) -> Vec<RouterSess
         .filter(|(_, peer)| peer.confirmed_down)
         .map(|(address, peer)| RouterSessionDownPeer {
             peer_address: address.clone(),
-            down_state: peer
-                .down_state
-                .clone()
-                .unwrap_or_else(|| "down".to_string()),
+            down_state: peer.down_state.clone(),
             description: peer.description.clone(),
         })
         .collect()

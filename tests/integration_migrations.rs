@@ -2651,21 +2651,29 @@ async fn migration_047_adds_router_session_cause_detail_and_peers() {
         .unwrap();
     let target_id = binding.target_id();
 
-    sqlx::query(
-        "INSERT INTO router_session_peers (pop, target_id, peer_address, confirmed_down, down_state)
-         VALUES ('pop-b', $1, '192.0.2.1', false, NULL)",
-    )
-    .bind(target_id)
-    .execute(&pool)
-    .await
-    .expect("valid armed row");
+    for (addr, confirmed, state) in [
+        ("192.0.2.1", false, None),
+        ("192.0.2.4", true, None),
+        ("192.0.2.6", true, Some("max_prefix_latched")),
+    ] {
+        sqlx::query(
+            "INSERT INTO router_session_peers (pop, target_id, peer_address, confirmed_down, down_state)
+             VALUES ('pop-b', $1, $2, $3, $4)",
+        )
+        .bind(target_id)
+        .bind(addr)
+        .bind(confirmed)
+        .bind(state)
+        .execute(&pool)
+        .await
+        .expect("valid router_session_peers row");
+    }
 
     // Negative controls on router_session_peers CHECK and FK constraints.
     for (tid, addr, confirmed, state) in [
         (uuid::Uuid::new_v4(), "192.0.2.2", false, None),
         (target_id, "", false, None),
-        (target_id, "192.0.2.3", false, Some("idle")),
-        (target_id, "192.0.2.4", true, None),
+        (target_id, "192.0.2.3", false, Some("max_prefix_latched")),
         (target_id, "192.0.2.5", true, Some("")),
     ] {
         assert!(

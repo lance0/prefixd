@@ -147,13 +147,13 @@ describe("controller strip", () => {
         ...incident,
         kind: "controller",
         causes: ["router_session_down", "future_unknown_cause"],
-        detail: "Router sessions at test: 1 down (192.0.2.1 (edge-1): active)",
+        detail: "Router sessions at test: 1 down (192.0.2.1 (edge-1))",
       }],
     }
     await act(() => view.mutate()("health-detail"))
     await settle()
     expect(screen.getByRole("status")).toHaveTextContent(
-      /: router session down, future_unknown_cause\. Router sessions at test: 1 down \(192\.0\.2\.1 \(edge-1\): active\)$/,
+      /: router session down, future_unknown_cause\. Router sessions at test: 1 down \(192\.0\.2\.1 \(edge-1\)\)$/,
     )
   })
 

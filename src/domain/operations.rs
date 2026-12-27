@@ -195,7 +195,11 @@ impl RouterSessionPeerChanges {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouterSessionDownPeer {
     pub peer_address: String,
-    pub down_state: String,
+    /// Non-empty only when an administrative latch or prefix-count limit keeps
+    /// the session down (`max_prefix_latched`, `session_crash_latched`,
+    /// `pfx_ct`). Ordinary BGP FSM states are omitted; live state stays in
+    /// `router_sessions`.
+    pub down_state: Option<String>,
     pub description: Option<String>,
 }
 
@@ -238,8 +242,8 @@ pub fn sanitize_peer_description(description: Option<&str>) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-/// Format confirmed-down peers with count and up to 32 sorted peer addresses,
-/// descriptions (passed through `escape_description`) and states.
+/// Format confirmed-down peers with count, up to 32 sorted peer addresses,
+/// descriptions (passed through `escape_description`) and any latch state.
 pub fn format_router_sessions_down(
     pop: &str,
     down: &[RouterSessionDownPeer],
@@ -254,14 +258,19 @@ pub fn format_router_sessions_down(
     let remaining = sorted.len() - shown;
     let mut items: Vec<String> = sorted[..shown]
         .iter()
-        .map(|peer| match peer.description.as_deref() {
-            Some(description) if !description.is_empty() => format!(
-                "{} ({}): {}",
-                peer.peer_address,
-                escape_description(description),
-                peer.down_state
-            ),
-            _ => format!("{}: {}", peer.peer_address, peer.down_state),
+        .map(|peer| {
+            let identity = match peer.description.as_deref() {
+                Some(description) if !description.is_empty() => format!(
+                    "{} ({})",
+                    peer.peer_address,
+                    escape_description(description)
+                ),
+                _ => peer.peer_address.clone(),
+            };
+            match peer.down_state.as_deref() {
+                Some(state) if !state.is_empty() => format!("{identity}: {state}"),
+                _ => identity,
+            }
         })
         .collect();
     if remaining > 0 {
@@ -357,8 +366,8 @@ pub struct OperationsIncident {
     pub pop: String,
     pub kind: OperationsIncidentKind,
     pub causes: Vec<String>,
-    /// Operator detail for membership changes that do not page again (for
-    /// example, confirmed-down router peers and their states).
+    /// Operator detail for membership or latch changes that do not page again
+    /// (for example, confirmed-down router peers and any latch state).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     pub opened_at: Timestamp,

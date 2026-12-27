@@ -6957,7 +6957,7 @@ destinations:
             .rev()
             .map(|index| RouterSessionDownPeer {
                 peer_address: format!("192.0.2.{index:02}"),
-                down_state: "active".into(),
+                down_state: None,
                 description: None,
             })
             .collect();
@@ -6972,12 +6972,37 @@ destinations:
         assert!(
             capped
                 .message
-                .starts_with("Operations degraded at east: router session down. Router sessions at east: 35 down (192.0.2.00: active, "),
+                .starts_with("Operations degraded at east: router session down. Router sessions at east: 35 down (192.0.2.00, "),
             "{}",
             capped.message
         );
         assert!(capped.message.ends_with(", 3 more)"), "{}", capped.message);
         assert!(!capped.message.contains("192.0.2.32"), "{}", capped.message);
+
+        // Mixed peer without latch state + latched peer with untrusted description.
+        let mixed_down = Alert::operations_incident(
+            &incident,
+            &NO_NEWS,
+            &RouterSessionNews {
+                down: vec![
+                    RouterSessionDownPeer {
+                        peer_address: "192.0.2.2".into(),
+                        down_state: Some("max_prefix_latched".into()),
+                        description: None,
+                    },
+                    RouterSessionDownPeer {
+                        peer_address: "192.0.2.1".into(),
+                        down_state: None,
+                        description: Some("edge-1".into()),
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            mixed_down.message,
+            "Operations degraded at east: router session down. Router sessions at east: 2 down (192.0.2.1 (edge-1), 192.0.2.2: max_prefix_latched)"
+        );
 
         // Untrusted description with HTML, mentions, markdown links, backticks and control chars.
         let hostile = "edge-1 <!here> @everyone `[x](https://evil.example)` <b>&</b>\n\x1b[31m";
@@ -6987,7 +7012,7 @@ destinations:
             &RouterSessionNews {
                 down: vec![RouterSessionDownPeer {
                     peer_address: "192.0.2.1".into(),
-                    down_state: "max_prefix_latched".into(),
+                    down_state: Some("max_prefix_latched".into()),
                     description: Some(hostile.into()),
                 }],
                 ..Default::default()

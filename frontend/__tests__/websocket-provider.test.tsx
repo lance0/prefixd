@@ -661,7 +661,7 @@ describe("WebSocketProvider server frames", () => {
     const opened = testIncident({
       incident_id: "router-1",
       causes: ["router_session_down"],
-      detail: "Router sessions at test: 1 down (192.0.2.1: active)",
+      detail: "Router sessions at test: 1 down (192.0.2.1 (edge-1))",
     })
     act(() => socket.receive({ type: "operations_incident", incident: opened }))
     await screen.findByText("Controller incident open")
@@ -673,7 +673,7 @@ describe("WebSocketProvider server frames", () => {
       type: "operations_incident",
       incident: {
         ...opened,
-        detail: "Router sessions at test: 2 down (192.0.2.1: active, 192.0.2.2: connect)",
+        detail: "Router sessions at test: 2 down (192.0.2.1 (edge-1), 192.0.2.2: max_prefix_latched)",
       },
     }))
     await waitFor(() => expect(healthReads()).toBeGreaterThan(0))

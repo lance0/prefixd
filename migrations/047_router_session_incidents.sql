@@ -59,6 +59,6 @@ CREATE TABLE IF NOT EXISTS router_session_peers (
     PRIMARY KEY (pop, target_id, peer_address),
     CHECK (
         (NOT confirmed_down AND down_state IS NULL)
-        OR (confirmed_down AND down_state IS NOT NULL AND down_state <> '')
+        OR (confirmed_down AND (down_state IS NULL OR down_state <> ''))
     )
 );

@@ -89,14 +89,14 @@ describe("whether it is healthy", () => {
           opened_at: "2026-12-20T08:00:00Z",
           updated_at: "2026-12-20T09:00:00Z",
           causes: ["router_session_down", "future_cause"],
-          detail: "Router sessions at iad1: 2 down (192.0.2.1: active, 192.0.2.2: connect)",
+          detail: "Router sessions at iad1: 2 down (192.0.2.1 (edge-1), 192.0.2.2: max_prefix_latched)",
         },
       ],
     }
     await renderSystem()
     const controller = screen.getByLabelText("Open controller incident")
     expect(controller).toHaveTextContent("router session down, future_cause")
-    expect(controller).toHaveTextContent("Router sessions at iad1: 2 down (192.0.2.1: active, 192.0.2.2: connect)")
+    expect(controller).toHaveTextContent("Router sessions at iad1: 2 down (192.0.2.1 (edge-1), 192.0.2.2: max_prefix_latched)")
   })
 })
 

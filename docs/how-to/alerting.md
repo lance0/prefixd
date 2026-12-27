@@ -785,21 +785,26 @@ A router peer that prefixd has seen enabled and Established is remembered per
 POP and registered speaker target in PostgreSQL across controller restarts and
 takeovers. If that peer later leaves Established (including rustbgpd max-prefix
 or crash latches and GoBGP `pfx_ct`) across successive fresh reconciliation
-reads spanning at least 60 seconds or two reconciliation intervals, whichever
-is longer, prefixd adds `router_session_down` to the POP's `controller`
-incident even when no mitigation rule is active. A peer that never came up
-stays visible in health detail and `prefixdctl doctor`, but does not open an
-incident.
+reads spanning at least a minute (60 seconds or two reconciliation intervals,
+whichever is longer), prefixd adds `router_session_down` to the POP's
+`controller` incident even when no mitigation rule is active. A peer that
+never connected stays visible in health detail and `prefixdctl doctor`, but
+does not open an incident.
 
 One cause covers all confirmed-down peers at the POP and lists the count with
-up to 32 sorted peer addresses (and descriptions when reported) and states:
+up to 32 sorted peer addresses (and descriptions when reported). A state is
+shown only when a latch or prefix-count limit keeps the session down
+(`max_prefix_latched`, `session_crash_latched`, or `pfx_ct`); live BGP states
+such as `active`, `connect`, `idle` and `opensent` stay in `router_sessions`:
 
 ```text
-Operations degraded at east: router session down. Router sessions at east: 2 down (192.0.2.1 (edge-1): active, 192.0.2.2: connect)
+Operations degraded at east: router session down. Router sessions at east: 2 down (192.0.2.1 (edge-1), 192.0.2.2: max_prefix_latched)
 ```
 
-Additional routers going down or recovering while `router_session_down` is
-already open update the incident's `detail` text without sending another page.
+Additional routers going down, recovering, or entering a latch while
+`router_session_down` is already open update the incident's `detail` text
+without sending another page; ordinary BGP state changes do not update the
+incident.
 A failed, partial, stale or unsupported peer read, or an unrecognized admin
 state, neither opens nor clears an outage and leaves any open incident intact.
 Pausing automation does not mute router session alerts, and the alert makes no

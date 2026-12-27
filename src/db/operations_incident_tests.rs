@@ -796,13 +796,13 @@ async fn controller_commit_applies_peers_and_incident_atomically_and_enforces_fe
     let epoch = fence.epoch().unwrap();
     let held = (&fence, epoch);
 
-    // 1. Atomic open + peer upsert commits both.
+    // 1. Atomic open + peer upsert commits both (ordinary BGP state keeps down_state NULL).
     let peer_down = RouterSessionPeerChanges {
         target_id,
         upserts: vec![RouterSessionPeer {
             peer_address: "192.0.2.1".into(),
             confirmed_down: true,
-            down_state: Some("active".into()),
+            down_state: None,
             description: Some("edge-1".into()),
         }],
         deletes: Vec::new(),
@@ -814,7 +814,7 @@ async fn controller_commit_applies_peers_and_incident_atomically_and_enforces_fe
                 peer_changes: Some(&peer_down),
                 incident: ControllerIncidentWrite::Upsert {
                     causes: &causes(&[CAUSE_ROUTER_SESSION_DOWN]),
-                    detail: Some("Router sessions at pop-r: 1 down (192.0.2.1 (edge-1): active)"),
+                    detail: Some("Router sessions at pop-r: 1 down (192.0.2.1 (edge-1))"),
                     expected: None,
                 },
             },
@@ -829,7 +829,7 @@ async fn controller_commit_applies_peers_and_incident_atomically_and_enforces_fe
     assert!(open.opened && !open.updated && !open.detail_updated && !open.stale);
     assert_eq!(
         open.incident.detail.as_deref(),
-        Some("Router sessions at pop-r: 1 down (192.0.2.1 (edge-1): active)")
+        Some("Router sessions at pop-r: 1 down (192.0.2.1 (edge-1))")
     );
     assert_eq!(
         repo.router_session_peers("pop-r", target_id).await.unwrap(),
@@ -842,7 +842,7 @@ async fn controller_commit_applies_peers_and_incident_atomically_and_enforces_fe
         upserts: vec![RouterSessionPeer {
             peer_address: "192.0.2.2".into(),
             confirmed_down: true,
-            down_state: Some("connect".into()),
+            down_state: Some("max_prefix_latched".into()),
             description: None,
         }],
         deletes: Vec::new(),
@@ -855,7 +855,7 @@ async fn controller_commit_applies_peers_and_incident_atomically_and_enforces_fe
                 incident: ControllerIncidentWrite::Upsert {
                     causes: &causes(&[CAUSE_ROUTER_SESSION_DOWN]),
                     detail: Some(
-                        "Router sessions at pop-r: 2 down (192.0.2.1 (edge-1): active, 192.0.2.2: connect)",
+                        "Router sessions at pop-r: 2 down (192.0.2.1 (edge-1), 192.0.2.2: max_prefix_latched)",
                     ),
                     expected: Some((open.incident.incident_id, open.incident.causes.as_slice())),
                 },

@@ -4,10 +4,10 @@
 
 After 0.32.0, a router peer that prefixd previously saw enabled and Established
 opens `router_session_down` on the POP's `controller` operations incident when
-it stays down for at least `max(60 s, 2 × reconciliation_interval_seconds)`,
-even when no mitigation rule is active. A peer that never established stays
-visible in health detail and `prefixdctl doctor` without paging. No new
-configuration setting is added.
+it stays down for at least a minute (60 seconds or two reconciliation
+intervals, whichever is longer), even when no mitigation rule is active. A peer
+that never connected stays visible in health detail and `prefixdctl doctor`
+without paging. No new configuration setting is added.
 
 Migration 047 moves the database from schema 46 to schema 47:
 

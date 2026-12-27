@@ -312,10 +312,14 @@ action. No new configuration setting is added.
 Evaluate each complete `PeerObserver::session_status` result already passed
 from reconciliation (`src/scheduler/reconcile.rs`) to `operations::speaker`,
 without polling health, reading metrics, or using the truncated health `down`
-list. Classify peers with `PeerStatus::{is_admin_disabled,is_up,down_state}`:
+list. Classify peers with `PeerStatus::{is_admin_disabled,is_up}` and
+`PeerAdminState::down_state_name`:
 on rustbgpd, max-prefix and crash latches count as down; on GoBGP, `pfx_ct`
-counts as down. An unrecognized admin state (`AdminStateUnknown`) gives no
-reliable up/down evidence.
+counts as down. Store `down_state` only for those latch/limit states and `NULL`
+for ordinary BGP FSM states (`active`, `connect`, `idle`, `opensent`,
+`openconfirm`), so state churn during an outage causes no database writes or
+WebSocket frames; live FSM state stays in `router_sessions`. An unrecognized
+admin state (`AdminStateUnknown`) gives no reliable up/down evidence.
 
 Arm a peer only after observing it enabled and Established. Neither speaker
 can distinguish a new misconfigured neighbor from an unused example by FSM
@@ -356,8 +360,10 @@ extends both `operations_incidents` cause constraints to allow
 `router_session_down` in `controller`, adds an optional `detail` text column,
 and creates `router_session_peers`. One cause covers all confirmed peers. Show
 the count and up to 32 sorted peer addresses (with escaped descriptions when
-present) and states; update incident detail without paging on membership
-changes. Only clearing the last confirmed peer removes `router_session_down`,
+present) plus any latch state (`max_prefix_latched`, `session_crash_latched`,
+`pfx_ct`), omitting ordinary BGP FSM states (for example: `Router sessions at
+east: 2 down (192.0.2.1 (edge-1), 192.0.2.2: max_prefix_latched)`); update
+incident detail without paging on membership or latch changes. Only clearing the last confirmed peer removes `router_session_down`,
 sending `operations.degraded` if another controller cause remains and
 `operations.recovered` on resolution. Resolution text distinguishes peers that
 established again from disabled or removed peers (for example: `Router sessions
