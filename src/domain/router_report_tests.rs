@@ -379,9 +379,13 @@ fn a_clock_that_was_set_makes_the_report_unknown() {
         let before = page.wall;
         page.wall += SignedDuration::from_secs(seconds);
         assert_eq!(page.ask(&plain()), Unknown(Clock), "{seconds}");
-        // Setting it right again does not date the report.
-        page.load(&[("edge-1", &old)]);
+        // Setting it right again does not date the report, whoever noticed the step.
         page.wall = before;
+        assert_eq!(page.ask(&plain()), Unknown(Clock), "{seconds}");
+        let mut page = Page::of(&old);
+        page.wall += SignedDuration::from_secs(seconds);
+        page.load(&[("edge-1", &old)]);
+        page.wall -= SignedDuration::from_secs(seconds);
         page.load(&[("edge-1", &old)]);
         assert_eq!(page.ask(&plain()), Unknown(Clock), "{seconds}");
         page.load(&[("edge-1", &next)]);

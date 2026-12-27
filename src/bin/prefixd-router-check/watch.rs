@@ -99,16 +99,16 @@ pub fn empty(dir: &Path) -> io::Result<()> {
 
 /// Settings and many other files are also called NAME.json, so a finished report
 /// must say what it is, in this version or another. A temporary file may be cut
-/// off, so for that one the name must do.
+/// off, so its name says it.
 fn left_by_a_reader(path: &Path) -> bool {
     #[derive(serde::Deserialize)]
     struct Head {
         schema: String,
     }
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let stem = name.strip_suffix(".json").unwrap_or("");
-    let temporary = stem.strip_prefix('.');
-    if RouterName::try_from(temporary.unwrap_or(stem).to_owned()).is_err() {
+    let temporary = name.strip_prefix(TEMPORARY);
+    let router = temporary.or(name.strip_suffix(".json")).unwrap_or("");
+    if RouterName::try_from(router.to_owned()).is_err() {
         return false;
     }
     temporary.is_some()
@@ -140,9 +140,12 @@ pub async fn run(
     result
 }
 
+/// No other program uses this name. The controller skips a name with a dot in front.
+const TEMPORARY: &str = ".prefixd-router-report.";
+
 fn paths(out: &Path, name: &RouterName) -> [PathBuf; 2] {
     [
-        out.join(format!(".{name}.json")),
+        out.join(format!("{TEMPORARY}{name}")),
         out.join(format!("{name}.json")),
     ]
 }
@@ -159,10 +162,15 @@ pub fn publish(out: &Path, report: &RouterReport) -> io::Result<()> {
     let bytes = serde_json::to_vec(report)?;
     let [temporary, path] = paths(out, &report.router);
     let written = (|| {
+        // What stands there is from a read that was cut off. A new file never
+        // follows a link that somebody put there.
+        match fs::remove_file(&temporary) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
         let mut file = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o640)
             .open(&temporary)?;
         file.write_all(&bytes)?;

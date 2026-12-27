@@ -540,16 +540,39 @@ fn a_report_that_cannot_be_written_leaves_none() {
     let mode = fs::metadata(out.join("edge-1.json")).unwrap().permissions();
     assert_eq!(mode.mode() & 0o777, 0o640);
 
-    // Every write to this device fails as on a full disk.
-    symlink("/dev/full", out.join(".edge-1.json")).unwrap();
-    let error = publish(out, &good).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::StorageFull);
-    assert_eq!(names(out), [""; 0]);
-
-    publish(out, &good).unwrap();
-    fs::create_dir(out.join(".edge-1.json")).unwrap();
+    let temporary = out.join(".prefixd-router-report.edge-1");
+    fs::create_dir(&temporary).unwrap();
     publish(out, &good).unwrap_err();
     assert_eq!(load(out), None);
+    fs::remove_dir(temporary).unwrap();
+
+    // The new file is gone too when it cannot take its place.
+    fs::create_dir(out.join("edge-1.json")).unwrap();
+    publish(out, &good).unwrap_err();
+    assert_eq!(names(out), ["edge-1.json"]);
+}
+
+#[test]
+fn a_report_is_never_written_through_a_link() {
+    let out = tempfile::tempdir().unwrap();
+    let out = out.path();
+    let elsewhere = tempfile::NamedTempFile::new().unwrap();
+    fs::write(elsewhere.path(), "keep").unwrap();
+    let temporary = out.join(".prefixd-router-report.edge-1");
+    symlink(elsewhere.path(), &temporary).unwrap();
+    publish(out, &report()).unwrap();
+    assert_eq!(fs::read_to_string(elsewhere.path()).unwrap(), "keep");
+    assert!(
+        out.join("edge-1.json")
+            .symlink_metadata()
+            .unwrap()
+            .is_file()
+    );
+    // What an earlier read left does not stop the next one.
+    fs::write(&temporary, "cut o").unwrap();
+    publish(out, &report()).unwrap();
+    assert!(load(out).is_some());
+    assert_eq!(names(out), ["edge-1.json"]);
 }
 
 #[test]
@@ -636,7 +659,8 @@ fn a_start_removes_old_reports_and_nothing_else() {
     let out = out.path();
     let newer = r#"{"schema":"prefixd-router-report-v9","new":[1]}"#;
     fs::write(out.join("edge-1.json"), newer).unwrap();
-    fs::write(out.join(".edge-2.json"), r#"{"schema":"pre"#).unwrap();
+    let temporary = ".prefixd-router-report.edge-2";
+    fs::write(out.join(temporary), r#"{"schema":"pre"#).unwrap();
     publish(
         out,
         &RouterReport {
@@ -656,6 +680,9 @@ fn a_start_removes_old_reports_and_nothing_else() {
         ("cut-off.json", r#"{"schema":"prefixd-router-report-v1""#),
         ("notes.txt", newer),
         (".bashrc", newer),
+        (".edge-1.json", newer),
+        (".package.json", r#"{"name":"x"}"#),
+        (".prefixd-router-report.x.y", newer),
         ("Edge.json", newer),
         (".x.y.json", newer),
     ] {
@@ -669,7 +696,7 @@ fn a_start_removes_old_reports_and_nothing_else() {
     // A link could lead out of the folder, whatever it is called.
     let elsewhere = tempfile::NamedTempFile::new().unwrap();
     fs::write(elsewhere.path(), newer).unwrap();
-    for link in ["edge-1.json", ".edge-1.json"] {
+    for link in ["edge-1.json", temporary] {
         symlink(elsewhere.path(), out.join(link)).unwrap();
         empty(out).unwrap_err();
         assert_eq!(names(out), [link, "old.json"]);

@@ -225,7 +225,7 @@ fn table(
     reply_in(wire, [ANY_JUNOS, ROUTING], "route-information", |root| {
         let (mut rows, mut names) = (Vec::new(), BTreeSet::new());
         if !root.children().any(|n| n.is_element()) {
-            same(counts.total == 0 && from_speaker == [0, 0])?;
+            same([counts.total, counts.active, counts.hidden] == [0; 3] && from_speaker == [0; 2])?;
             return Ok((rows, names));
         }
         let table = one(root.children().filter(Node::is_element))?;
@@ -320,7 +320,7 @@ fn judge(
     if number(rt, "rt-entry-count") != Ok(1) {
         return Err(UnclearReason::SecondPath);
     }
-    if from_peer(path, speaker, id) != Ok(true) {
+    if text(path, "protocol-name") != Ok("BGP") || from_peer(path, speaker, id) != Ok(true) {
         return Err(UnclearReason::OtherPeer);
     }
     let read = only_rate(path).ok_or(UnclearReason::Action)?;

@@ -5,6 +5,7 @@ use std::{
     collections::HashMap,
     fmt,
     net::IpAddr,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -308,15 +309,20 @@ struct Held {
     first_seen_at: Timestamp,
     report: RouterReport,
     standing: Standing,
+    /// Once found, also after the clock was set right again.
+    clock_was_set: AtomicBool,
 }
 
 impl Held {
     /// The wall clock was set since the report was first seen. It then says nothing
-    /// about what came first, the read, the rule or the session.
+    /// about what came first, the read, the rule or the session. Setting it right
+    /// again does not cure that: a rule created in between would look older than the
+    /// read.
     fn clock_was_set(&self, wall: Timestamp, mono: Instant) -> bool {
         let by_mono = SignedDuration::try_from(mono.saturating_duration_since(self.first_seen));
         let by_wall = wall.duration_since(self.first_seen_at);
-        by_mono.is_ok_and(|by_mono| (by_wall - by_mono).abs() > CLOCKS_AGREE)
+        let is_set = by_mono.is_ok_and(|by_mono| (by_wall - by_mono).abs() > CLOCKS_AGREE);
+        self.clock_was_set.fetch_or(is_set, Ordering::Relaxed) || is_set
     }
 }
 
@@ -325,9 +331,7 @@ enum Standing {
     Usable,
     /// Already there at the first load. When it was written is not known.
     FromBefore,
-    /// Its times were in the future when first seen, or a clock was set since.
-    /// Waiting does not cure that: a rule created in between would look older than
-    /// the read.
+    /// Its times were in the future when first seen. Waiting does not cure that.
     Clock,
 }
 
@@ -398,10 +402,8 @@ impl RouterReports {
     pub fn load(&mut self, files: Vec<(String, Vec<u8>)>, wall: Timestamp, mono: Instant) {
         let mut next = HashMap::with_capacity(files.len());
         for (name, bytes) in files {
-            if let Some(mut same) = self.held.remove(&name).filter(|old| old.bytes == bytes) {
-                if same.standing == Standing::Usable && same.clock_was_set(wall, mono) {
-                    same.standing = Standing::Clock;
-                }
+            if let Some(same) = self.held.remove(&name).filter(|old| old.bytes == bytes) {
+                same.clock_was_set(wall, mono);
                 next.insert(name, same);
                 continue;
             }
@@ -426,6 +428,7 @@ impl RouterReports {
                     first_seen_at: wall,
                     report,
                     standing,
+                    clock_was_set: AtomicBool::new(false),
                 },
             );
         }

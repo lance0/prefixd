@@ -289,6 +289,20 @@ fn another_source_of_the_same_entry_is_unclear() {
 }
 
 #[test]
+fn only_a_bgp_route_can_be_from_the_speaker() {
+    let bgp = "<protocol-name>BGP</protocol-name>";
+    for other in ["", "<protocol-name>Static</protocol-name>"] {
+        let mut replies = read();
+        let at = replies[2].bytes.find("<current-active/>").unwrap();
+        let mut path = replies[2].bytes.split_off(at);
+        assert!(path.contains(bgp));
+        path = path.replacen(bgp, other, 1);
+        replies[2].bytes += &path;
+        assert_eq!(hit(&replies), (Unclear, Some(OtherPeer)), "{other}");
+    }
+}
+
+#[test]
 fn an_unreadable_match_keeps_its_destination() {
     for rest in [
         "*,proto=17,dstport>=9001",
@@ -375,17 +389,31 @@ fn a_family_whose_counts_differ_is_unknown() {
 
 #[test]
 fn no_rules_is_an_answer_only_with_zero_counts() {
-    let replies = [
-        "empty-peer",
-        "empty-rib",
-        "empty-routes4",
-        "empty-filter4",
-        "empty-routes4",
-        "empty-filter4",
-        "empty-peer",
-    ]
-    .map(fixture);
-    assert_eq!(both(&replies), [Ok(vec![]), Ok(vec![])]);
+    let empty = || {
+        [
+            "empty-peer",
+            "empty-rib",
+            "empty-routes4",
+            "empty-filter4",
+            "empty-routes4",
+            "empty-filter4",
+            "empty-peer",
+        ]
+        .map(fixture)
+    };
+    assert_eq!(both(&empty()), [Ok(vec![]), Ok(vec![])]);
+    for count in ["irib-route-count", "irib-active-count", "irib-hidden-count"] {
+        let mut replies = empty();
+        edit(
+            &mut replies,
+            1,
+            &format!("<{count}>0"),
+            &format!("<{count}>1"),
+        );
+        let [ipv4, ipv6] = both(&replies);
+        assert_eq!(ipv4.unwrap_err().error, CountsDiffer, "{count}");
+        assert_eq!(ipv6, Ok(vec![]));
+    }
 }
 
 #[test]
