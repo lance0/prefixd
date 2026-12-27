@@ -474,16 +474,36 @@ has a line **Reported by routers**, with the time of the read. It is optional, n
 rustbgpd and changes nothing about how rules are added or removed. If the router
 does not answer, the line says "Unknown" and everything else goes on.
 
-It uses the account, the key and the pinned host key from above. Only this container
-gets the key. It is not in the network of PostgreSQL and the controller, and the
+It uses the account and class from above, with a key of its own. Only this container
+gets that key. It is not in the network of PostgreSQL and the controller, and the
 controller can only read its reports. It can still reach ports that the host publishes,
-such as the dashboard, but has no login for them. In the prefixd folder, create one
-settings file per router. The file name names the router on the page:
+such as the dashboard, but has no login for them.
+
+In the prefixd folder, create the key and print its public half:
 
 ```bash
 mkdir -p .prefixd/routers
-sudo cp /etc/prefixd/observer .prefixd/routers/key
-cp /etc/prefixd/router_hosts .prefixd/routers/known_hosts
+ssh-keygen -q -t ed25519 -N '' -C prefixd -f .prefixd/routers/key
+cat .prefixd/routers/key.pub
+```
+
+Allow it on the router, with the printed line between the quotes:
+
+```text
+set system login user observer authentication ssh-ed25519 "ssh-ed25519 AAAA... prefixd"
+```
+
+Read the host key of the router and print its fingerprints. **Compare them with the
+router itself**, for example on its console, before going on:
+
+```bash
+ssh-keyscan -p 830 192.0.2.1 > .prefixd/routers/known_hosts
+ssh-keygen -lf .prefixd/routers/known_hosts
+```
+
+Create one settings file per router. The file name names the router on the page:
+
+```bash
 cat > .prefixd/routers/edge-1.json <<'JSON'
 {
   "router": "192.0.2.1",
@@ -507,14 +527,14 @@ Add the file to the end of `COMPOSE_FILE` in `.env` and start the container. Thi
 restarts the controller once; active rules stay:
 
 ```bash
+grep -q '^COMPOSE_FILE=' .env || echo 'COMPOSE_FILE=docker-compose.yml' >> .env
 sed -i 's/^COMPOSE_FILE=.*/&:docker-compose.router-check.yml/' .env
 docker compose up -d
 docker compose logs router-check
 ```
 
-Without a `COMPOSE_FILE` line, add
-`COMPOSE_FILE=docker-compose.yml:docker-compose.router-check.yml` instead. No output
-from the last command is good: the reader logs failures only. What the page says:
+No output from the last command is good: the reader logs failures only. What the page
+says:
 
 | Text | Meaning |
 | --- | --- |
