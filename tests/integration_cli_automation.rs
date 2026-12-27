@@ -593,6 +593,46 @@ async fn cli_automation_resume_conflict_with_unreadable_state_names_status_comma
 }
 
 #[tokio::test]
+async fn cli_automation_resume_fails_when_someone_else_resumed_after_the_review() {
+    let app = Router::new()
+        .route(
+            "/v1/automation/review",
+            get(|| async { Json(review_json(3, 2, 0)) }),
+        )
+        .route(
+            "/v1/automation/resume",
+            post(|| async {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "code": "conflict_automation_revision",
+                        "error": "conflict: automation revision is 4, not the expected 3; read GET /v1/automation and repeat"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/v1/automation",
+            get(|| async { Json(json!({"state": "active", "revision": 4})) }),
+        );
+    let (api, server) = serve(app).await;
+
+    let (code, _, stderr) = run(&api, "table", &["automation", "resume", "--yes"]).await;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("Nothing was changed. Automation is already active"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("another one than the one shown"),
+        "{stderr}"
+    );
+
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn cli_automation_resume_reviews_once_and_sends_the_reviewed_pause() {
     let review_calls = Arc::new(AtomicUsize::new(0));
     let post_bodies = Arc::new(Mutex::new(Vec::new()));
