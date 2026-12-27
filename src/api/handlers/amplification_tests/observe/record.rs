@@ -468,7 +468,7 @@ async fn paused_and_unowned_events_are_not_recorded() {
     unowned.victim_ip = "198.51.100.10".into();
     ban(&f, unowned).await.unwrap();
     let pop = &f.state.settings.pop;
-    let paused = f.repo.set_automation(pop, true, "admin", None, None);
+    let paused = f.repo.set_automation(pop, true, "admin", None, None, None);
     paused.await.unwrap();
     let answer = ban(&f, sized_event("p1", "a", Some(5))).await.unwrap();
     assert_eq!(answer.status, "paused");

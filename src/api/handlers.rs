@@ -9873,10 +9873,10 @@ mod tests {
             let interleave = async {
                 // The first rule is committed and its add is at the speaker.
                 speaker.flowspec_add_entered.notified().await;
-                repo.set_automation(&pop, true, "fixture-admin", Some("bad data"), None)
+                repo.set_automation(&pop, true, "fixture-admin", Some("bad data"), None, None)
                     .await
                     .unwrap();
-                repo.set_automation(&pop, false, "fixture-admin", None, None)
+                repo.set_automation(&pop, false, "fixture-admin", None, None, None)
                     .await
                     .unwrap();
                 speaker.release_flowspec_add.notify_one();

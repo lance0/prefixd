@@ -10,7 +10,7 @@ use axum::{
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
 use std::time::Duration;
@@ -401,53 +401,280 @@ async fn cli_automation_pause_handles_done_already_paused_partial_refused_and_lo
 }
 
 #[tokio::test]
-async fn cli_automation_resume_reviews_allows_growing_counts_and_checks_same_pause() {
+async fn cli_automation_resume_sends_reviewed_pause_revision_and_names_another_pause() {
     let review_calls = Arc::new(AtomicUsize::new(0));
-    let post_calls = Arc::new(AtomicUsize::new(0));
-    let change_on_second = Arc::new(AtomicUsize::new(0));
-
+    let status_calls = Arc::new(AtomicUsize::new(0));
+    let pause_bodies = Arc::new(Mutex::new(Vec::new()));
+    let resume_bodies = Arc::new(Mutex::new(Vec::new()));
     let r_calls = Arc::clone(&review_calls);
-    let p_calls = Arc::clone(&post_calls);
-    let change_mode = Arc::clone(&change_on_second);
+    let s_calls = Arc::clone(&status_calls);
+    let p_capture = Arc::clone(&pause_bodies);
+    let res_capture = Arc::clone(&resume_bodies);
     let app = Router::new()
         .route(
             "/v1/automation/review",
             get(move || {
                 let r_calls = Arc::clone(&r_calls);
-                let change_mode = Arc::clone(&change_mode);
                 async move {
-                    let n = r_calls.fetch_add(1, Ordering::SeqCst);
-                    let mode = change_mode.load(Ordering::SeqCst);
-                    let body = match (mode, n) {
-                        // Same pause (rev 3), held events grow 2 -> 5 between reads
-                        (1, k) if k % 2 == 1 => review_json(3, 5, 1),
-                        // Replaced by another pause (rev 3 -> rev 4)
-                        (2, k) if k % 2 == 1 => review_json(4, 2, 0),
-                        // Someone else resumed meanwhile (paused -> active)
-                        (3, k) if k % 2 == 1 => json!({
-                            "state": "active",
-                            "revision": 4,
-                            "paused_events_total": 0,
-                            "paused_events": [],
-                            "active_mitigations": 1,
-                            "expiring_soon": [],
-                            "deferred_unbans": [],
-                            "unprotected_attacks_total": 0,
-                            "unprotected_attacks": [],
-                            "notice": "Resume does not create rules for the events listed here."
-                        }),
-                        _ => review_json(3, 2, 0),
-                    };
-                    (StatusCode::OK, Json(body))
+                    r_calls.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, Json(review_json(3, 2, 0)))
                 }
             }),
         )
         .route(
             "/v1/automation/resume",
             post(move |Json(body): Json<Value>| {
-                let p_calls = Arc::clone(&p_calls);
+                let res_capture = Arc::clone(&res_capture);
                 async move {
-                    p_calls.fetch_add(1, Ordering::SeqCst);
+                    res_capture.lock().unwrap().push(body);
+                    (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "code": "conflict_automation_revision",
+                            "error": "conflict: automation revision is 5, not the expected 3; read GET /v1/automation and repeat"
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/automation",
+            get(move || {
+                let s_calls = Arc::clone(&s_calls);
+                async move {
+                    s_calls.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "state": "paused",
+                            "revision": 5,
+                            "paused_at": "2026-12-26T12:05:00Z",
+                            "paused_by": "token:bob",
+                            "reason": "second fault"
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/automation/pause",
+            post(move |Json(body): Json<Value>| {
+                let p_capture = Arc::clone(&p_capture);
+                async move {
+                    p_capture.lock().unwrap().push(body);
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "state": "paused",
+                            "revision": 1,
+                            "paused_at": "2026-12-26T12:00:00Z",
+                            "paused_by": "token:admin",
+                            "reason": "emergency",
+                            "changed": true,
+                            "durable": true,
+                            "local_drain": "finished"
+                        })),
+                    )
+                }
+            }),
+        );
+    let (api, server) = serve(app).await;
+
+    let (code, _, stderr) = run(
+        &api,
+        "table",
+        &["automation", "pause", "--reason", "emergency"],
+    )
+    .await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        *pause_bodies.lock().unwrap(),
+        [json!({"reason": "emergency"})]
+    );
+
+    let (code, _, stderr) = run(
+        &api,
+        "table",
+        &[
+            "automation",
+            "resume",
+            "--yes",
+            "--reason",
+            "detector fixed",
+        ],
+    )
+    .await;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("409 Conflict"), "{stderr}");
+    assert!(
+        stderr.contains("automation revision is 5, not the expected 3"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Nothing was changed"), "{stderr}");
+    assert!(
+        stderr.contains("the pause is another one than the one shown"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("token:bob"), "{stderr}");
+    assert!(stderr.contains("2026-12-26T12:05:00Z"), "{stderr}");
+    assert!(stderr.contains("second fault"), "{stderr}");
+    assert!(!stderr.contains("conflict: conflict"), "{stderr}");
+    assert!(!stderr.contains("outcome unknown"), "{stderr}");
+    assert_eq!(review_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(status_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *resume_bodies.lock().unwrap(),
+        [json!({"reason": "detector fixed", "expected_revision": 3})]
+    );
+
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn cli_automation_resume_conflict_with_unreadable_state_names_status_command() {
+    let review_calls = Arc::new(AtomicUsize::new(0));
+    let status_calls = Arc::new(AtomicUsize::new(0));
+    let r_calls = Arc::clone(&review_calls);
+    let s_calls = Arc::clone(&status_calls);
+    let app = Router::new()
+        .route(
+            "/v1/automation/review",
+            get(move || {
+                let r_calls = Arc::clone(&r_calls);
+                async move {
+                    r_calls.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, Json(review_json(3, 2, 0)))
+                }
+            }),
+        )
+        .route(
+            "/v1/automation/resume",
+            post(|| async {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "code": "conflict_automation_revision",
+                        "error": "conflict: automation revision is 5, not the expected 3; read GET /v1/automation and repeat"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/v1/automation",
+            get(move || {
+                let s_calls = Arc::clone(&s_calls);
+                async move {
+                    s_calls.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"state": "unknown", "code": "automation_state_unavailable"})),
+                    )
+                }
+            }),
+        );
+    let (api, server) = serve(app).await;
+
+    let (code, _, stderr) = run(&api, "table", &["automation", "resume", "--yes"]).await;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("Nothing was changed"), "{stderr}");
+    assert!(
+        stderr.contains("the pause is another one than the one shown"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("prefixdctl automation status"), "{stderr}");
+    assert!(!stderr.contains("conflict: conflict"), "{stderr}");
+    assert!(!stderr.contains("outcome unknown"), "{stderr}");
+    assert_eq!(review_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(status_calls.load(Ordering::SeqCst), 1);
+
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn cli_automation_resume_fails_when_someone_else_resumed_after_the_review() {
+    let app = Router::new()
+        .route(
+            "/v1/automation/review",
+            get(|| async { Json(review_json(3, 2, 0)) }),
+        )
+        .route(
+            "/v1/automation/resume",
+            post(|| async {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "code": "conflict_automation_revision",
+                        "error": "conflict: automation revision is 4, not the expected 3; read GET /v1/automation and repeat"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/v1/automation",
+            get(|| async { Json(json!({"state": "active", "revision": 4})) }),
+        );
+    let (api, server) = serve(app).await;
+
+    let (code, _, stderr) = run(&api, "table", &["automation", "resume", "--yes"]).await;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("Nothing was changed. Automation is already active"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("another one than the one shown"),
+        "{stderr}"
+    );
+
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn cli_automation_resume_reviews_once_and_sends_the_reviewed_pause() {
+    let review_calls = Arc::new(AtomicUsize::new(0));
+    let post_bodies = Arc::new(Mutex::new(Vec::new()));
+    let review_mode = Arc::new(AtomicUsize::new(0));
+    let r_calls = Arc::clone(&review_calls);
+    let p_bodies = Arc::clone(&post_bodies);
+    let r_mode = Arc::clone(&review_mode);
+    let app = Router::new()
+        .route(
+            "/v1/automation/review",
+            get(move || {
+                let r_calls = Arc::clone(&r_calls);
+                let r_mode = Arc::clone(&r_mode);
+                async move {
+                    r_calls.fetch_add(1, Ordering::SeqCst);
+                    if r_mode.load(Ordering::SeqCst) == 1 {
+                        return (
+                            StatusCode::OK,
+                            Json(json!({
+                                "state": "active",
+                                "revision": 4,
+                                "paused_events_total": 0,
+                                "paused_events": [],
+                                "active_mitigations": 1,
+                                "expiring_soon": [],
+                                "deferred_unbans": [],
+                                "unprotected_attacks_total": 0,
+                                "unprotected_attacks": [],
+                                "notice": "Resume does not create rules for the events listed here."
+                            })),
+                        );
+                    }
+                    (StatusCode::OK, Json(review_json(3, 2, 0)))
+                }
+            }),
+        )
+        .route(
+            "/v1/automation/resume",
+            post(move |Json(body): Json<Value>| {
+                let p_bodies = Arc::clone(&p_bodies);
+                async move {
+                    p_bodies.lock().unwrap().push(body.clone());
                     if body["reason"].as_str() == Some("wrong-role") {
                         return StatusCode::FORBIDDEN.into_response();
                     }
@@ -466,12 +693,12 @@ async fn cli_automation_resume_reviews_allows_growing_counts_and_checks_same_pau
         );
     let (api, server) = serve(app).await;
 
-    // Without --yes on non-TTY: shows review, exits 2, never calls POST
+    // Without --yes on non-TTY: shows review once, exits 2, never calls POST
     let (code, stdout, stderr) = run(&api, "table", &["automation", "resume"]).await;
     assert_eq!(code, Some(2), "{stderr}");
     assert!(stdout.contains("Held events:         2"), "{stdout}");
     assert!(stdout.contains("Resume does not create rules"), "{stdout}");
-    assert_eq!(post_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(post_bodies.lock().unwrap().len(), 0);
     assert_eq!(review_calls.load(Ordering::SeqCst), 1);
 
     // Without --yes with -f json: prints review JSON on stdout, exits 2, never calls POST
@@ -482,80 +709,13 @@ async fn cli_automation_resume_reviews_allows_growing_counts_and_checks_same_pau
     assert_eq!(v["review"]["paused_events_total"], 2);
     assert_eq!(v["review"]["revision"], 3);
     assert!(stderr.contains("--yes"), "{stderr}");
-    assert_eq!(post_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(post_bodies.lock().unwrap().len(), 0);
     assert_eq!(review_calls.load(Ordering::SeqCst), 1);
 
-    // Held events grow on the SAME pause (rev 3): prints updated numbers in one line and resumes
-    change_on_second.store(1, Ordering::SeqCst);
+    // With --yes: reads the review once and sends its revision
     for format in ["table", "json"] {
         review_calls.store(0, Ordering::SeqCst);
-        let before_posts = post_calls.load(Ordering::SeqCst);
-        let (code, stdout, stderr) = run(&api, format, &["automation", "resume", "--yes"]).await;
-        assert_eq!(code, Some(0), "{format}: {stderr}");
-        assert_eq!(post_calls.load(Ordering::SeqCst), before_posts + 1);
-        if format == "json" {
-            let v: Value = serde_json::from_str(&stdout).unwrap();
-            assert_eq!(v["review"]["paused_events_total"], 5);
-            assert_eq!(v["result"]["state"], "active");
-            assert!(
-                stderr.contains("Updated since review: 5 held events, 1 unprotected attacks"),
-                "{stderr}"
-            );
-        } else {
-            assert!(
-                stdout.contains("Updated since review: 5 held events, 1 unprotected attacks"),
-                "{stdout}"
-            );
-            assert!(
-                stdout.contains("Automation resumed (revision 4)."),
-                "{stdout}"
-            );
-            assert!(stderr.is_empty(), "{stderr}");
-        }
-    }
-
-    // Pause replaced by another pause (rev 3 -> rev 4): refused, exit 1, zero POSTs
-    change_on_second.store(2, Ordering::SeqCst);
-    for format in ["table", "json"] {
-        review_calls.store(0, Ordering::SeqCst);
-        let before_posts = post_calls.load(Ordering::SeqCst);
-        let (code, stdout, stderr) = run(&api, format, &["automation", "resume", "--yes"]).await;
-        assert_eq!(code, Some(1), "{format}: {stderr}");
-        assert!(stderr.contains("revision 3 -> 4"), "{format}: {stderr}");
-        assert_eq!(post_calls.load(Ordering::SeqCst), before_posts);
-        if format == "json" {
-            let v: Value = serde_json::from_str(&stdout).unwrap();
-            assert_eq!(v["review"]["revision"], 3);
-            assert_eq!(v["updated_review"]["revision"], 4);
-        }
-    }
-
-    // Someone else resumed meanwhile (paused -> active): "already active", exit 0, zero POSTs
-    change_on_second.store(3, Ordering::SeqCst);
-    for format in ["table", "json"] {
-        review_calls.store(0, Ordering::SeqCst);
-        let before_posts = post_calls.load(Ordering::SeqCst);
-        let (code, stdout, stderr) = run(&api, format, &["automation", "resume", "--yes"]).await;
-        assert_eq!(code, Some(0), "{format}: {stderr}");
-        assert!(stderr.is_empty(), "{format}: {stderr}");
-        assert_eq!(post_calls.load(Ordering::SeqCst), before_posts);
-        if format == "json" {
-            let v: Value = serde_json::from_str(&stdout).unwrap();
-            assert_eq!(v["changed"], false);
-            assert_eq!(v["updated_review"]["state"], "active");
-        } else {
-            assert!(
-                stdout.contains("Automation is already active (revision 4)."),
-                "{stdout}"
-            );
-        }
-    }
-
-    // Unchanged review with --yes: calls review twice then POST, exits 0, no "Updated since review"
-    review_calls.store(0, Ordering::SeqCst);
-    change_on_second.store(0, Ordering::SeqCst);
-    for format in ["table", "json"] {
-        let before_posts = post_calls.load(Ordering::SeqCst);
+        let before = post_bodies.lock().unwrap().len();
         let (code, stdout, stderr) = run(
             &api,
             format,
@@ -569,9 +729,8 @@ async fn cli_automation_resume_reviews_allows_growing_counts_and_checks_same_pau
         )
         .await;
         assert_eq!(code, Some(0), "{format}: {stderr}");
-        assert_eq!(post_calls.load(Ordering::SeqCst), before_posts + 1);
-        assert!(!stdout.contains("Updated since review"), "{stdout}");
-        assert!(!stderr.contains("Updated since review"), "{stderr}");
+        assert_eq!(review_calls.load(Ordering::SeqCst), 1, "{format}");
+        assert_eq!(post_bodies.lock().unwrap().len(), before + 1, "{format}");
         if format == "json" {
             let v: Value = serde_json::from_str(&stdout).unwrap();
             assert_eq!(v["review"]["paused_events_total"], 2);
@@ -584,8 +743,39 @@ async fn cli_automation_resume_reviews_allows_growing_counts_and_checks_same_pau
             );
         }
     }
+    assert_eq!(
+        *post_bodies.lock().unwrap(),
+        [
+            json!({"reason": "detector fixed", "expected_revision": 3}),
+            json!({"reason": "detector fixed", "expected_revision": 3}),
+        ]
+    );
+
+    // Already active from the first review: exits 0 without posting.
+    review_mode.store(1, Ordering::SeqCst);
+    review_calls.store(0, Ordering::SeqCst);
+    let before = post_bodies.lock().unwrap().len();
+    for format in ["table", "json"] {
+        let (code, stdout, stderr) = run(&api, format, &["automation", "resume", "--yes"]).await;
+        assert_eq!(code, Some(0), "{format}: {stderr}");
+        assert!(stderr.is_empty(), "{format}: {stderr}");
+        if format == "json" {
+            let v: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(v["changed"], false);
+            assert_eq!(v["review"]["state"], "active");
+        } else {
+            assert!(
+                stdout.contains("Automation is already active (revision 4)."),
+                "{stdout}"
+            );
+        }
+    }
+    assert_eq!(post_bodies.lock().unwrap().len(), before);
+    assert_eq!(review_calls.load(Ordering::SeqCst), 2);
 
     // Wrong role on resume POST -> exit 4 mentioning Admin
+    review_mode.store(0, Ordering::SeqCst);
+    review_calls.store(0, Ordering::SeqCst);
     let (code, _, stderr) = run(
         &api,
         "table",
@@ -594,6 +784,7 @@ async fn cli_automation_resume_reviews_allows_growing_counts_and_checks_same_pau
     .await;
     assert_eq!(code, Some(4), "{stderr}");
     assert!(stderr.contains("Admin"), "{stderr}");
+    assert_eq!(review_calls.load(Ordering::SeqCst), 1);
 
     server.abort();
     let _ = server.await;
@@ -2487,14 +2678,9 @@ async fn cli_automation_review_lists_deferred_unbans_and_truncation_counts() {
 async fn cli_automation_resume_refuses_incomplete_review_without_posting() {
     let payload: Arc<tokio::sync::Mutex<Value>> =
         Arc::new(tokio::sync::Mutex::new(review_json(3, 1, 0)));
-    let second_payload: Arc<tokio::sync::Mutex<Option<Value>>> =
-        Arc::new(tokio::sync::Mutex::new(None));
-    let review_calls = Arc::new(AtomicUsize::new(0));
     let post_calls = Arc::new(AtomicUsize::new(0));
 
     let p_read = Arc::clone(&payload);
-    let p_second = Arc::clone(&second_payload);
-    let r_calls = Arc::clone(&review_calls);
     let p_calls = Arc::clone(&post_calls);
 
     let app = Router::new()
@@ -2502,17 +2688,7 @@ async fn cli_automation_resume_refuses_incomplete_review_without_posting() {
             "/v1/automation/review",
             get(move || {
                 let p_read = Arc::clone(&p_read);
-                let p_second = Arc::clone(&p_second);
-                let r_calls = Arc::clone(&r_calls);
-                async move {
-                    let n = r_calls.fetch_add(1, Ordering::SeqCst);
-                    if n == 1
-                        && let Some(override_body) = p_second.lock().await.clone()
-                    {
-                        return (StatusCode::OK, Json(override_body));
-                    }
-                    (StatusCode::OK, Json(p_read.lock().await.clone()))
-                }
+                async move { (StatusCode::OK, Json(p_read.lock().await.clone())) }
             }),
         )
         .route(
@@ -2569,8 +2745,6 @@ async fn cli_automation_resume_refuses_incomplete_review_without_posting() {
 
     for (label, body) in incomplete_cases {
         *payload.lock().await = body;
-        *second_payload.lock().await = None;
-        review_calls.store(0, Ordering::SeqCst);
         post_calls.store(0, Ordering::SeqCst);
         let (code, _, stderr) = run(&api, "table", &["automation", "resume", "--yes"]).await;
         assert_eq!(code, Some(1), "{label}: {stderr}");
@@ -2585,29 +2759,12 @@ async fn cli_automation_resume_refuses_incomplete_review_without_posting() {
         );
     }
 
-    // Second review (right before POST) incomplete -> also refuses and sends nothing
-    *payload.lock().await = review_json(3, 1, 0);
-    let mut second_missing = review_json(3, 1, 0);
-    second_missing
-        .as_object_mut()
-        .unwrap()
-        .remove("deferred_unbans");
-    *second_payload.lock().await = Some(second_missing);
-    review_calls.store(0, Ordering::SeqCst);
-    post_calls.store(0, Ordering::SeqCst);
-    let (code, _, stderr) = run(&api, "json", &["automation", "resume", "--yes"]).await;
-    assert_eq!(code, Some(1), "{stderr}");
-    assert!(stderr.contains("the review is incomplete"), "{stderr}");
-    assert_eq!(post_calls.load(Ordering::SeqCst), 0);
-
     // Optional metadata (paused_at, paused_by, reason) may be omitted (e.g. Viewer role)
     let mut optional_omitted = review_json(3, 1, 0);
     for optional in ["paused_at", "paused_by", "reason"] {
         optional_omitted.as_object_mut().unwrap().remove(optional);
     }
     *payload.lock().await = optional_omitted;
-    *second_payload.lock().await = None;
-    review_calls.store(0, Ordering::SeqCst);
     post_calls.store(0, Ordering::SeqCst);
     let (code, _, stderr) = run(&api, "table", &["automation", "resume", "--yes"]).await;
     assert_eq!(code, Some(0), "{stderr}");

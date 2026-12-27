@@ -115,6 +115,7 @@ pub enum ApiErrorCode {
     ConflictScrubberState,
     ConflictResourceExists,
     ConflictConfigRevision,
+    ConflictAutomationRevision,
     TakeoverUnconfirmed,
     ProtectionLossUnconfirmed,
     ConflictLastAdmin,
@@ -235,6 +236,7 @@ impl ApiErrorCode {
         Self::ConflictScrubberState,
         Self::ConflictResourceExists,
         Self::ConflictConfigRevision,
+        Self::ConflictAutomationRevision,
         Self::TakeoverUnconfirmed,
         Self::ProtectionLossUnconfirmed,
         Self::ConflictLastAdmin,
@@ -446,6 +448,7 @@ impl ApiErrorCode {
             | Self::ConflictScrubberState
             | Self::ConflictResourceExists
             | Self::ConflictConfigRevision
+            | Self::ConflictAutomationRevision
             | Self::TakeoverUnconfirmed
             | Self::ProtectionLossUnconfirmed
             | Self::ConflictLastAdmin
@@ -474,6 +477,7 @@ pub enum ConflictCause {
     PairOverlap,
     ScrubberState,
     ResourceExists,
+    AutomationRevision,
     LastAdmin,
     /// The operations incident episode a scheduler step expected is gone.
     OperationsIncident,
@@ -497,6 +501,7 @@ impl ConflictCause {
         Self::PairOverlap,
         Self::ScrubberState,
         Self::ResourceExists,
+        Self::AutomationRevision,
         Self::LastAdmin,
         Self::OperationsIncident,
     ];
@@ -519,6 +524,7 @@ impl ConflictCause {
             Self::PairOverlap => ApiErrorCode::ConflictPairOverlap,
             Self::ScrubberState => ApiErrorCode::ConflictScrubberState,
             Self::ResourceExists => ApiErrorCode::ConflictResourceExists,
+            Self::AutomationRevision => ApiErrorCode::ConflictAutomationRevision,
             Self::LastAdmin => ApiErrorCode::ConflictLastAdmin,
             // Only the operations scheduler sees it; no route returns it.
             Self::OperationsIncident => ApiErrorCode::Conflict,
@@ -1559,6 +1565,9 @@ mod tests {
                 ApiErrorCode::ConflictConfigRevision => {
                     ("conflict_config_revision", StatusCode::CONFLICT)
                 }
+                ApiErrorCode::ConflictAutomationRevision => {
+                    ("conflict_automation_revision", StatusCode::CONFLICT)
+                }
                 ApiErrorCode::TakeoverUnconfirmed => ("takeover_unconfirmed", StatusCode::CONFLICT),
                 ApiErrorCode::ProtectionLossUnconfirmed => {
                     ("protection_loss_unconfirmed", StatusCode::CONFLICT)
@@ -1732,6 +1741,7 @@ mod tests {
                 ConflictCause::PairOverlap => ApiErrorCode::ConflictPairOverlap,
                 ConflictCause::ScrubberState => ApiErrorCode::ConflictScrubberState,
                 ConflictCause::ResourceExists => ApiErrorCode::ConflictResourceExists,
+                ConflictCause::AutomationRevision => ApiErrorCode::ConflictAutomationRevision,
                 ConflictCause::LastAdmin => ApiErrorCode::ConflictLastAdmin,
                 ConflictCause::OperationsIncident => ApiErrorCode::Conflict,
             };

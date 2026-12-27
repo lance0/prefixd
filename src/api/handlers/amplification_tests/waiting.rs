@@ -716,7 +716,7 @@ async fn a_fallback_rule_is_renewed_but_not_after_a_refusal() {
     assert_eq!(unsized_event.status, "awaiting_corroboration");
     let pop = &f.state.settings.pop;
     f.repo
-        .set_automation(pop, true, "admin", None, None)
+        .set_automation(pop, true, "admin", None, None, None)
         .await
         .unwrap();
     assert_eq!(grow(&f, "l1", "a").await.status, "paused");

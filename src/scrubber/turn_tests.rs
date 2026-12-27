@@ -1671,7 +1671,7 @@ async fn automation_pause_does_not_hold_a_due_diversion() {
     let saved = async |id| repo.get_diversion(id).await.unwrap().unwrap();
     let due_key = saved(due_id).await.rule.nlri.compute_hash();
     let live_key = saved(live_id).await.rule.nlri.compute_hash();
-    repo.set_automation(POP, true, "admin", Some("incident review"), None)
+    repo.set_automation(POP, true, "admin", Some("incident review"), None, None)
         .await
         .unwrap();
 
