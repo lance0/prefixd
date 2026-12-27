@@ -68,7 +68,7 @@ alert_deliveries
   index (location, destination_key, status, seq)
 ```
 
-`created_at` is the state-transition time (the state/alert timestamp), not the worker's insert time; a delayed enqueue still ages from the transition and may already be expired. `payload` is an explicit allowlist of existing `Alert` fields: event type, severity, title, message, source, timestamp, mitigation/victim/customer identities, vector, action, pop, dry-run, incident identity/kind, causes and their text, incident times and actor. No arbitrary extension, request data, headers, raw detail or config. Free-text fields are length-bounded and pass the secret redactor (URL userinfo/query, tokens, credentials); renderers read only these fields. No URL, token, routing key, secret, header or env value enters either table. Logs and `last_error` name IDs, destination key/type, attempt, HTTP status class and sanitised failure text; existing no-URL, no-response-body rules apply.
+`created_at` is the state-transition time (the state/alert timestamp), not the worker's insert time; a delayed enqueue still ages from the transition and may already be expired. `payload` is an explicit allowlist of existing `Alert` fields: event type, severity, title, message, source, timestamp, mitigation/victim/customer identities, vector, action, pop, dry-run, incident identity/kind, causes and their text, incident times, actor and router session peers (`router_session_news`). No arbitrary extension, request data, headers, raw audit detail or config; a router session incident's stored detail is carried as sanitized peer data and escaped per destination when the message is built. Free-text fields are length-bounded and pass the secret redactor (URL userinfo/query, tokens, credentials); renderers read only these fields. No URL, token, routing key, secret, header or env value enters either table. Logs and `last_error` name IDs, destination key/type, attempt, HTTP status class and sanitised failure text; existing no-URL, no-response-body rules apply.
 
 ### 3. Find committed changes without a notification
 
@@ -80,13 +80,17 @@ crash, failed insert or database outage costs time, not the only copy of the cha
 
 **Cutover.** Stop old controllers for all POPs before migration. Record `started_at` once from
 the database clock in the transaction creating the outbox. Give existing incidents `transition_seq`
-zero; start new incidents at one and increment only on a changed cause set or resolution, in the
-incident update itself. No change on stale, zero-row or unchanged writes. To exclude even old
+zero and backfill `transition_at` from `updated_at`; start new incidents at sequence one with
+`transition_at` set to the opening time, and increment both sequence and `transition_at` only on a
+changed cause set or resolution in the incident update itself. A `detail`-only edit moves only
+`updated_at`, leaving sequence and `transition_at` unchanged. No change on stale, zero-row or
+unchanged writes. To exclude even old
 future-dated receipts, give `audit_log` a constant false `post_cutover` default for existing rows,
 then change the insert default to true in that migration. This needs a short exclusive metadata
 lock, not a rewrite. Never reset the boundary on restart or run old senders alongside the worker.
 
-Scan transitions at or after `started_at` with `now() - interval '1 hour' < t AND t <= now()`.
+Scan transitions at or after `started_at` with `now() - interval '1 hour' < t AND t <= now()`;
+`t` is the audit timestamp for audit rule sources and `transition_at` for operations incidents.
 Use synchronized clocks: controller timestamps outside this window
 can delay or lose alerts. Repeat the whole window, not just rows newer than the last scan.
 Use short keyset pages with a stable ID tie-breaker, yielding between pages; skip keys already
@@ -114,13 +118,16 @@ the usual lifecycle text and dry-run marker. Use only the listed audit fields, n
   actor type and actor. Never infer completion from the deadline. Exclude offline system
   `retire-dry-run-intent` withdrawals. No lifecycle wording change when attribution is available.
 
-**Operations.** Read open rows by `operations_incidents_one_open_per_kind` (filter `updated_at`)
-and recent closed rows by `operations_incidents_resolved` (`resolved_at`), for this POP and
-positive sequence only. Key by event type, incident ID and sequence. `Alert::operations_incident`
-uses POP, kind, causes, incident ID and opening/update/resolution times. Send `operations.degraded`
-for an open row and `operations.recovered` for a resolved row, using the stored cause labels.
-Send the stored `detail` of a router session incident as it is. A change of `detail` alone keeps
-the sequence and sends nothing, as today.
+**Operations.** Read open rows through `operations_incidents_one_open_per_kind` and recent closed
+rows through a partial index on `(pop, transition_at) WHERE resolved_at IS NOT NULL`, for this POP
+and positive sequence only, filtering `transition_at` in the one-hour window. Key by event type,
+incident ID and sequence. `Alert::operations_incident` uses POP, kind, causes, incident ID and
+opening/resolution times, with notification `created_at` from `transition_at`. Send
+`operations.degraded` for an open row and `operations.recovered` for a resolved row, using the
+stored cause labels. Send the stored `detail` of a router session incident, escaping its
+speaker-provided peer descriptions for each destination when the message is built, as today
+through `router_session_news` and `message_with_escaped_descriptions`. A change of `detail` alone
+keeps the sequence and `transition_at`, moves only `updated_at`, and sends nothing, as today.
 Do not invent transient `DetectorNews`: omit source names, intervals and counts; on detector
 recovery say that individual detector recovery cannot be confirmed. If several transitions
 occur between reads, only the latest survives, possibly a recovery with no preceding page.
@@ -139,13 +146,13 @@ Only the active controller for a location drains its rows while holding its fenc
 
 `expires_at = created_at + 1 hour`. No attempt starts at or after it; a due row past it becomes terminal `expired`. An attempt already in flight at expiry may complete, but no message starts later than one hour after its state transition.
 
-Terminal statuses are `delivered`, `failed` and `expired`. Failure reasons include `queue_full`, `destination_removed`, `permanent_http`, `retries_exhausted` and `expired`. When a destination key or occurrence is removed or changed, unclaimed pending rows for that key/occurrence and location become terminal `failed(destination_removed)` without an HTTP request; any in-flight attempt may still complete first, and if absent it is not retried. `failed(destination_removed)` is cleaned like other failed rows, and its notification is deleted when no deliveries remain.
+Terminal statuses are `delivered`, `failed` and `expired`. Terminal rows record `delivered_at` or `failed_at` when they enter that status, including `expired`. Failure reasons include `queue_full`, `destination_removed`, `permanent_http`, `retries_exhausted` and `expired`. When a destination key or occurrence is removed or changed, unclaimed pending rows for that key/occurrence and location become terminal `failed(destination_removed)` without an HTTP request; any in-flight attempt may still complete first, and if absent it is not retried. `failed(destination_removed)` is cleaned like other failed rows, and its notification is deleted only after expiry and when no deliveries remain.
 
 Pending deliveries are capped at 1,000 per destination: overflow is inserted as terminal `failed(queue_full)`, never silently skipped, and the committed state change is unaffected. The cap limits pending rows, not terminal rows. Terminal failures are visible through a sanitised warning log, existing alert counters plus terminal-failure and oldest-pending gauges, and the retained rows queryable with SQL; the dashboard page and admin API are later additive changes. There is no digest or resend in v1.
 
 **One-day example.** A destination is down for 24 hours. Notifications older than an hour expire at their deadlines; notifications from the most recent hour before recovery can still be delivered when it returns. Once 1,000 are pending for that location and key, later deliveries are terminal `failed(queue_full)`. Delivered rows remain 7 days, failed/expired rows 30 days, then are deleted in batches; nothing older than an hour is sent.
 
-The active controller expires and cleans in bounded batches (for example 1,000 rows per transaction): return expired `sending` claims to `pending` or `expired`, mark pending rows past `expires_at` as `expired`, delete `delivered` rows after 7 days and `failed`/`expired` rows after 30 days, then delete notifications only with `NOT EXISTS (SELECT 1 FROM alert_deliveries ...)`. A notification with any pending or in-flight delivery is never removed; no cleanup statement scans the whole table.
+The active controller expires and cleans in bounded batches (for example, 1,000 rows per transaction): return expired `sending` claims to `pending` or `expired`, mark pending rows past `expires_at` as `expired`, delete `delivered` rows after 7 days and `failed`/`expired` rows after 30 days, then delete notifications only when expired (`expires_at <= now()`) and with `NOT EXISTS (SELECT 1 FROM alert_deliveries ...)`. A notification with any delivery left is never removed, and a notification with no deliveries is kept until expiry; no cleanup statement scans the whole table. Cleanup searches use partial indexes starting with `location`: `(location, claimed_until) WHERE status = 'sending'` for expired claims, `(location, delivered_at) WHERE status = 'delivered'` for delivered cleanup, and `(location, failed_at) WHERE status IN ('failed', 'expired')` for failed and expired cleanup.
 
 ### 6. V1 scope and what can arrive twice, late or never
 

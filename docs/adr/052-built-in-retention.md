@@ -92,13 +92,13 @@ one. Attacks are not exempt (open attacks are at most 24 hours old). Orphan `att
 `automation_paused_events` are removed in bounded batches.
 
 Audit rows older than `audit_days` are deleted only when that class is not `keep`. Never delete rollback receipts:
-exempt every row with `action = 'rollback.apply' OR target_type = 'rollback'` (their lookup in `src/bin/prefixdctl/rollback/receipt.rs` must stay intact). V1 never deletes any `withdrawal_requests`, `flowspec_announcements` or
+exempt every row with `action = 'rollback.apply' OR target_type = 'rollback'` (their lookup in `src/bin/prefixdctl/rollback/receipt.rs` must stay intact). Also exempt every safelist-removal row (`target_type = 'safelist' AND action = 'safelist_remove'`): `src/fence.rs` compares their count per prefix with the count at startup, so deleting an old removal and recording a new one can restore the same count and make a controller taking over import a removed entry again. Other audit readers work on retained rows: `src/bin/prefixdctl/rollback.rs` activity and fingerprint (`max(timestamp)`, `count(*)`) and the API audit list and action filter (`list_audit_filtered`, `audit_actions` in `src/db/repository.rs`) shrink with audit history; `automatic_withdrawals` (`src/db/repository.rs`) withholds the replacement reason from non-operators once its pre-ledger `withdraw` rows are gone, while new rows use `withdrawal_requests`. V1 never deletes any `withdrawal_requests`, `flowspec_announcements` or
 mitigation row.
 
 Candidates are locked with `FOR UPDATE SKIP LOCKED`; after taking row locks the batch rechecks every guard in a fresh READ
-COMMITTED snapshot. References without foreign keys (mitigation event columns, `signal_group_events`, `automation_paused_events`, `observed_rules.event_id`, event `outcome_mitigation_ids`)
-must be serialized: a writer adding one takes `FOR KEY SHARE` on the referenced row and does nothing if it is
-missing. A batch cursor `(time, id)` advances past examined/skipped rows and wraps to the oldest row when a pass
+COMMITTED snapshot. Real event references without foreign keys (mitigation event columns, `signal_group_events`, `automation_paused_events`, `observed_rules.event_id`, event `outcome_mitigation_ids`)
+are serialized: a writer adding one takes `FOR KEY SHARE` on the referenced row and does nothing if it is
+missing. Rules added by hand carry a made-up event ID with no `events` row (`src/api/handlers/manual_flowspec.rs:362`, `src/api/handlers.rs:5752`, `Mitigation::from_intent_at`); the intent and row mark that reference as synthetic (for example `EventReference::Synthetic` beside `EventReference::Stored`), so writers skip the lock and missing-row refusal for it instead of refusing valid rules. Real references keep the lock-and-refuse rule. A batch cursor `(time, id)` advances past examined/skipped rows and wraps to the oldest row when a pass
 exhausts; policy changes and restarts start oldest.
 
 ### Online index build
@@ -131,7 +131,7 @@ visible and `batch_size` lowered. Old PostgreSQL 18 proxy numbers are withdrawn.
 After cleanup, address history (`GET /v1/ip/{ip}/history`) and the incident report see only retained events. Reports of a rule
 (`GET /v1/events?mitigation_id=`) lose only events no kept rule names; only unprotected event links can disappear while events named
 by a kept rule stay. Outgoing reports last 90 days, other events default 7. Audit stays unless
-configured; rollback receipts remain, but older audit rows disappear if `audit_days` is set (mitigations stay in
+configured; rollback receipts and safelist-removal rows remain, but other older audit rows disappear if `audit_days` is set (mitigations stay in
 v1, so the audit list's mitigation IP join still resolves; rollback fingerprint/activity inputs shrink
 as audit history shrinks).
 
