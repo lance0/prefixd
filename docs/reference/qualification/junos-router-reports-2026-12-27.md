@@ -15,7 +15,7 @@ reader affects bans. **No packets were sent, so nothing here shows dropped traff
 | --- | --- |
 | Run | 2026-12-27, 00:25Z to 01:20Z on vJunos and 01:27Z to 01:37Z on cJunosEvolved, on a shared and busy host |
 | Build | Controller, reader and dashboard images built from the branch before release |
-| Repeated | 02:07Z to 02:42Z on vJunos after a review had changed how exports are dated and when the page calls a report earlier: every row for vJunos and for the files, except the ban times, "still adding it" and the rows before the first export and right after the rule |
+| Repeated | On vJunos after two reviews had changed the code. 02:07Z to 02:42Z: every row for vJunos and for the files, except the ban times, "still adding it" and the row for one read right after the rule. 03:21Z to 03:27Z with the final code: the rows for the kinds of rules, before the first export and for a waiting rule |
 | Router | vJunos-router 25.4R1.12, then cJunosEvolved 25.2R1.8-EVO; AS 64500, `198.51.100.9` |
 | Speaker | rustbgpd 0.90.3, AS 64501, `198.51.100.10`, one eBGP session over IPv4 with IPv4 and IPv6 FlowSpec |
 | Router policy and login | The [guarded recipe](../vendors.md#juniper-junos--guarded-recipe) and the key-only account from the [setup guide](../../how-to/juniper.md), over port 830 |
