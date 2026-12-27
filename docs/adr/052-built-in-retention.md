@@ -29,7 +29,8 @@ reload, POP registration/removal, takeover) and deletion batch serialize on a da
 advisory lock: a change holds it exclusive after writing; a batch holds it shared for its whole
 transaction and computes effective policy inside it. A new active controller overwrites its POP
 row before cleaning, so an old policy cannot survive takeover; an expired/unreadable row stays
-unknown and blocks that class.
+unknown and blocks that class. Log the blocking POP and reason and show both in authenticated health detail.
+For a permanently closed POP, drain its work, stop its controllers and mark its policy retired under both its free controller fence and the exclusive policy lock; exclude it until reactivation, preserving the speaker binding and history.
 
 ```yaml
 retention:
@@ -71,7 +72,7 @@ mitigation names the event in `triggering_event_id`, `last_event_id` or `deferre
 `signal_group_events` or referenced by `observed_rules.event_id`, and passes the pause guard. V1 keeps every mitigation, so a row any kept rule
 names in any column stays, including `outcome_mitigation_ids`. A paused event stays unless every `automation_paused_events` row for it has an `automation_controls`
 row with `revision > paused.revision` (its pause ended); a missing control row is unknown and keeps the event. Exact SQL,
-matching `docs/manual-cleanup`:
+matching the manual procedure in [Database Growth](../how-to/troubleshooting.md#database-growth):
 
 ```sql
 AND (
@@ -84,8 +85,7 @@ AND (
             WHERE c.pop = p.pop AND c.revision > p.revision))))
 ```
 
-The manual guide's SQL has the same missing-control gap; fixing it is a separate small docs change
-(`docs/manual-cleanup`). A negative-control test must prove a paused event with no control row survives and a resumed
+A negative-control test must prove a paused event with no control row survives and a resumed
 pause is eligible. Deleting a report forgets its event ID: a detector that sends the same ban or unban
 again after retention reports something new; the ban can create a rule and the unban can end a newer
 one. Attacks are not exempt (open attacks are at most 24 hours old). Orphan `attack_ends` and
